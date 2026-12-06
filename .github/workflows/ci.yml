@@ -34,7 +34,7 @@ jobs:
       - name: Set up Android SDK & NDK
         uses: android-actions/setup-android@v3
         with:
-          packages: "platforms;android-37 build-tools;37.0.0 cmake;3.22.1 ndk;28.2.13676358"
+          packages: "platforms;android-37.0 build-tools;37.0.0 cmake;3.22.1 ndk;28.2.13676358"
 
       - name: Set up Gradle cache
         uses: gradle/actions/setup-gradle@v4
@@ -62,7 +62,7 @@ jobs:
       - name: Set up Android SDK & NDK
         uses: android-actions/setup-android@v3
         with:
-          packages: "platforms;android-37 build-tools;37.0.0 cmake;3.22.1 ndk;28.2.13676358"
+          packages: "platforms;android-37.0 build-tools;37.0.0 cmake;3.22.1 ndk;28.2.13676358"
 
       - name: Set up Gradle cache
         uses: gradle/actions/setup-gradle@v4
@@ -95,7 +95,7 @@ jobs:
       - name: Set up Android SDK & NDK
         uses: android-actions/setup-android@v3
         with:
-          packages: "platforms;android-37 build-tools;37.0.0 cmake;3.22.1 ndk;28.2.13676358"
+          packages: "platforms;android-37.0 build-tools;37.0.0 cmake;3.22.1 ndk;28.2.13676358"
 
       - name: Set up Gradle cache
         uses: gradle/actions/setup-gradle@v4
@@ -135,7 +135,7 @@ jobs:
       - name: Set up Android SDK & NDK
         uses: android-actions/setup-android@v3
         with:
-          packages: "platforms;android-37 build-tools;37.0.0 cmake;3.22.1 ndk;28.2.13676358"
+          packages: "platforms;android-37.0 build-tools;37.0.0 cmake;3.22.1 ndk;28.2.13676358"
 
       - name: Set up Gradle cache
         uses: gradle/actions/setup-gradle@v4
