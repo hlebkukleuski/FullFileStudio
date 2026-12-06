@@ -20,6 +20,7 @@ package me.hlebkukleuski.fullfilestudio.bootstrap
 import android.content.Context
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.Stable
+import androidx.core.content.edit
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -52,7 +53,7 @@ class FirstLaunchEngineBootstrapper(
 
     fun skipFirstLaunch() {
         settingsManager.confirmInitialLanguageSelection()
-        prefs.edit().putBoolean(KEY_FIRST_LAUNCH_COMPLETE, true).apply()
+        prefs.edit { putBoolean(KEY_FIRST_LAUNCH_COMPLETE, true) }
         _state.value = _state.value.copy(isComplete = true)
     }
 

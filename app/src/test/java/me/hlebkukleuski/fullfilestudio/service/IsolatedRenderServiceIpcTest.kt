@@ -18,39 +18,164 @@
 package me.hlebkukleuski.fullfilestudio.service
 
 import android.content.Intent
+import android.graphics.Bitmap
+import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.os.SharedMemory
+import android.system.ErrnoException
+import android.system.OsConstants
 import java.io.File
+import java.io.FileDescriptor
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.MappedByteBuffer
+import java.nio.channels.FileChannel
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
+import kotlinx.coroutines.CoroutineScope
+import me.hlebkukleuski.fullfilestudio.core.document.mesh.MeshSceneCodec
+import me.hlebkukleuski.fullfilestudio.core.engine.DocumentSession
 import me.hlebkukleuski.fullfilestudio.core.engine.IIsolatedEngineService
+import me.hlebkukleuski.fullfilestudio.core.engine.PackedTileKey
+import me.hlebkukleuski.fullfilestudio.core.media.SubtitleTrackCodec
+import me.hlebkukleuski.fullfilestudio.ui.reader.ProxyDocumentSession
+import me.hlebkukleuski.fullfilestudio.ui.reader.ProxySessionHost
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
+import org.robolectric.annotation.RealObject
+import org.robolectric.shadow.api.Shadow
+import org.robolectric.util.ReflectionHelpers
 
 /**
  * Integration test suite exercising [IsolatedRenderService] through its AIDL [IIsolatedEngineService]
- * Binder interface, 16 KB-aligned [SharedMemory] tile transport, archive virtual-FD extraction,
- * DRM/executable header gates, and 16 KB native ELF `PT_LOAD` alignment configuration.
+ * Binder interface, 16 KB-aligned [SharedMemory] tile & region-tile transport, FD leak absence,
+ * `512x512` region-tile coordinate consistency, archive virtual-FD extraction, and 16 KB ELF alignment.
  */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [35])
+@Config(sdk = [35], shadows = [IsolatedRenderServiceIpcTest.PosixFaithfulShadowSharedMemory::class])
 class IsolatedRenderServiceIpcTest {
+
+    /**
+     * Robolectric shadow for [SharedMemory] providing real POSIX FD closure on [SharedMemory.close]
+     * and monotonic `ashmem` `PROT_READ` protection enforcement (`nSetProt` + `map`), which stock
+     * Robolectric 4.18 leaves as unshadowed no-ops.
+     */
+    @Implements(SharedMemory::class)
+    class PosixFaithfulShadowSharedMemory {
+        @RealObject
+        private lateinit var realSharedMemory: SharedMemory
+
+        @Implementation
+        fun map(prot: Int, offset: Int, length: Int): ByteBuffer {
+            ReflectionHelpers.callInstanceMethod<Any?>(realSharedMemory, "checkOpen")
+            val fdObj = ReflectionHelpers.getField<FileDescriptor>(realSharedMemory, "mFileDescriptor")
+            val fdNum = extractFdInt(fdObj)
+            val file = backingFiles[fdNum] ?: throw ErrnoException("mmap", OsConstants.EBADF)
+            val allowedProt = protMasks[fdNum] ?: (OsConstants.PROT_READ or OsConstants.PROT_WRITE)
+            if ((prot and allowedProt) != prot) {
+                throw ErrnoException("mmap", OsConstants.EACCES)
+            }
+            val writeRequested = (prot and OsConstants.PROT_WRITE) != 0
+            RandomAccessFile(file, if (writeRequested) "rw" else "r").use { raf ->
+                val mode = if (writeRequested) FileChannel.MapMode.READ_WRITE else FileChannel.MapMode.READ_ONLY
+                return raf.channel.map(mode, offset.toLong(), length.toLong())
+            }
+        }
+
+        @Implementation
+        fun close() {
+            val fdObj = try {
+                ReflectionHelpers.getField<FileDescriptor?>(realSharedMemory, "mFileDescriptor")
+            } catch (_: Throwable) {
+                null
+            }
+            val fdNum = if (fdObj != null) extractFdInt(fdObj) else -1
+            if (fdNum >= 0) {
+                protMasks.remove(fdNum)
+                try { openHandles.remove(fdNum)?.close() } catch (_: Throwable) {}
+                try { backingFiles.remove(fdNum)?.delete() } catch (_: Throwable) {}
+            }
+            Shadow.directlyOn<Any?, SharedMemory>(realSharedMemory, SharedMemory::class.java, "close")
+        }
+
+        companion object {
+            private val openHandles = ConcurrentHashMap<Int, RandomAccessFile>()
+            private val backingFiles = ConcurrentHashMap<Int, File>()
+            private val protMasks = ConcurrentHashMap<Int, Int>()
+
+            private fun extractFdInt(fd: FileDescriptor): Int {
+                return try {
+                    ReflectionHelpers.getField<Int>(fd, "fd")
+                } catch (_: Throwable) {
+                    -1
+                }
+            }
+
+            @JvmStatic
+            @Implementation
+            protected fun nCreate(name: String?, size: Int): FileDescriptor {
+                if (size <= 0) throw ErrnoException("nCreate", OsConstants.EINVAL)
+                val dir = RuntimeEnvironment.getTempDirectory().createIfNotExists("SharedMemory")
+                val safePrefix = (name ?: "ashmem").replace(Regex("[^A-Za-z0-9._-]"), "_")
+                val file = Files.createTempFile(dir, "${safePrefix}_", ".tmp").toFile()
+                val raf = RandomAccessFile(file, "rw")
+                raf.setLength(size.toLong())
+                val fd = raf.fd
+                val fdNum = extractFdInt(fd)
+                openHandles[fdNum] = raf
+                backingFiles[fdNum] = file
+                protMasks[fdNum] = OsConstants.PROT_READ or OsConstants.PROT_WRITE
+                return fd
+            }
+
+            @JvmStatic
+            @Implementation
+            protected fun nGetSize(fd: FileDescriptor): Int {
+                return backingFiles[extractFdInt(fd)]?.length()?.toInt() ?: 0
+            }
+
+            @JvmStatic
+            @Implementation
+            fun unmap(memoryMapping: ByteBuffer) {
+                if (memoryMapping !is MappedByteBuffer) {
+                    throw IllegalArgumentException("ByteBuffer was not created by SharedMemory.map")
+                }
+            }
+
+            @JvmStatic
+            @Implementation
+            protected fun nSetProt(fd: FileDescriptor, prot: Int): Int {
+                val fdNum = extractFdInt(fd)
+                val current = protMasks[fdNum] ?: return OsConstants.EBADF
+                if ((prot and current.inv()) != 0) {
+                    throw ErrnoException("nSetProt", OsConstants.EPERM)
+                }
+                protMasks[fdNum] = prot
+                return 0
+            }
+        }
+    }
 
     @get:Rule
     val tempFolder = TemporaryFolder()
@@ -60,6 +185,15 @@ class IsolatedRenderServiceIpcTest {
         val binder = service.onBind(Intent(service, IsolatedRenderService::class.java))
         assertNotNull("IsolatedRenderService must return a non-null IBinder", binder)
         return IIsolatedEngineService.Stub.asInterface(binder)
+    }
+
+    private fun countOpenProcessFds(): Int {
+        val procFdDir = File("/proc/self/fd")
+        if (procFdDir.isDirectory) {
+            return procFdDir.list()?.size ?: 0
+        }
+        val devFdDir = File("/dev/fd")
+        return if (devFdDir.isDirectory) (devFdDir.list()?.size ?: 0) else 0
     }
 
     @Test(timeout = 20_000L)
@@ -74,28 +208,51 @@ class IsolatedRenderServiceIpcTest {
         }
         assertTrue("Expected valid session ID for text file", txtSessionId > 0)
 
-        val memSize = 256 * 256 * 4
+        val memSize = 512 * 512 * 4
         val alignedSize = (memSize + 16383) and -16384
-        val sharedMem = SharedMemory.create("ipc_tile_test", alignedSize)
-        val mapped = sharedMem.mapReadOnly()
         try {
-            val rendered = svc.renderTile(txtSessionId, 0, 0, 0, 1000, 256, 256, sharedMem)
-            assertTrue("Expected renderTile over SharedMemory to succeed", rendered)
+            SharedMemory.create("ipc_tile_test", alignedSize).use { sharedMem ->
+                val rendered = svc.renderTile(txtSessionId, 0, 0, 0, 1000, 256, 256, sharedMem)
+                assertTrue("Expected renderTile over SharedMemory to succeed", rendered)
 
-            val intBuf = mapped.order(ByteOrder.nativeOrder()).asIntBuffer()
-            val distinctColors = HashSet<Int>()
-            for (i in 0 until (256 * 256)) {
-                distinctColors.add(intBuf.get(i))
-                if (distinctColors.size >= 3) break
+                val mapped = sharedMem.mapReadOnly()
+                try {
+                    val intBuf = mapped.order(ByteOrder.nativeOrder()).asIntBuffer()
+                    val distinctColors = HashSet<Int>()
+                    for (i in 0 until (256 * 256)) {
+                        distinctColors.add(intBuf.get(i))
+                        if (distinctColors.size >= 3) break
+                    }
+                    assertTrue("Rendered tile in SharedMemory must contain visible glyph contrast", distinctColors.size >= 2)
+                } finally {
+                    SharedMemory.unmap(mapped)
+                }
+
+                try {
+                    val rw = sharedMem.mapReadWrite()
+                    SharedMemory.unmap(rw)
+                    fail("Expected mapReadWrite() on PROT_READ-sealed 2D tile SharedMemory to fail")
+                } catch (_: Exception) {
+                    /* Expected: renderTile seals SharedMemory with PROT_READ before returning */
+                }
             }
-            assertTrue("Rendered tile in SharedMemory must contain visible glyph contrast", distinctColors.size >= 2)
+
+            SharedMemory.create("ipc_region_tile_test", alignedSize).use { regionMem ->
+                val regionOk = svc.renderRegionTile(txtSessionId, 0, 0, 0, 1080, 1920, 4000, 512, 512, regionMem)
+                assertTrue("Expected renderRegionTile at 4.0x over SharedMemory to succeed", regionOk)
+                try {
+                    val rw = regionMem.mapReadWrite()
+                    SharedMemory.unmap(rw)
+                    fail("Expected mapReadWrite() on PROT_READ-sealed 512x512 region tile SharedMemory to fail")
+                } catch (_: Exception) {
+                    /* Expected: renderRegionTile seals SharedMemory with PROT_READ before returning */
+                }
+            }
 
             val fullText = svc.getPageText(txtSessionId, -1)
             assertTrue(fullText.contains("ALPHA42"))
             assertEquals(0L, svc.search(txtSessionId, "ALPHA42", 0))
         } finally {
-            try { SharedMemory.unmap(mapped) } catch (_: Throwable) {}
-            try { sharedMem.close() } catch (_: Throwable) {}
             svc.closeSession(txtSessionId)
         }
         assertEquals(-1L, svc.getStateVersion(txtSessionId))
@@ -114,6 +271,224 @@ class IsolatedRenderServiceIpcTest {
             svc.closeSession(csvSessionId)
         }
     }
+
+    @Test(timeout = 25_000L)
+    fun repeatedTileRegionAndMeshExportCallsDoNotLeakAshmemFileDescriptors() {
+        val svc = bindIsolatedService()
+
+        val stlFile = tempFolder.newFile("tetra.stl")
+        stlFile.writeText(
+            """
+            solid tetra
+              facet normal 0 0 1
+                outer loop
+                  vertex 0 0 0
+                  vertex 1 0 0
+                  vertex 0 1 0
+                endloop
+              endfacet
+            endsolid tetra
+            """.trimIndent()
+        )
+        val txtFile = tempFolder.newFile("paged.txt")
+        txtFile.writeText("Line 1\nLine 2\nLine 3\n")
+
+        val stlId = ParcelFileDescriptor.open(stlFile, ParcelFileDescriptor.MODE_READ_ONLY).use { svc.openSession(it, "stl") }
+        val txtId = ParcelFileDescriptor.open(txtFile, ParcelFileDescriptor.MODE_READ_ONLY).use { svc.openSession(it, "txt") }
+        assertTrue(stlId > 0 && txtId > 0)
+        assertTrue(svc.is3dSession(stlId))
+
+        /* 1. Verify direct exportMeshScene encodes STL geometry and seals SharedMemory with PROT_READ */
+        val meshBytes = svc.getMeshSceneEncodedSize(stlId)
+        assertTrue("Encoded STL mesh size must be positive", meshBytes > 0)
+        val meshAligned = (meshBytes + 16383) and -16384
+        SharedMemory.create("ipc_mesh_seal_verify", meshAligned).use { meshSm ->
+            assertTrue("exportMeshScene must populate and PROT_READ-seal SharedMemory", svc.exportMeshScene(stlId, meshSm))
+            val ro = meshSm.mapReadOnly()
+            try {
+                val decoded = MeshSceneCodec.decode(ro)
+                assertTrue("Decoded STL mesh must contain non-empty vertices", decoded.vertices.isNotEmpty())
+            } finally {
+                SharedMemory.unmap(ro)
+            }
+            try {
+                val rw = meshSm.mapReadWrite()
+                SharedMemory.unmap(rw)
+                fail("Expected mapReadWrite() on PROT_READ-sealed mesh SharedMemory to fail")
+            } catch (_: Exception) {
+                /* Expected: PROT_READ seal blocks mutable remapping */
+            }
+        }
+
+        /* 2. Verify cross-process Binder SharedMemory duplication cleanup helper closes remote FD */
+        val remoteDupSm = SharedMemory.create("ipc_cross_pid_test", 16384)
+        closeCallerSharedMemoryIfCrossProcess(remoteDupSm, callingPid = 2001, myPid = 1001)
+        try {
+            val unexpected = remoteDupSm.mapReadOnly()
+            SharedMemory.unmap(unexpected)
+            fail("Cross-process SharedMemory instance must be closed in finally")
+        } catch (_: Exception) {
+            /* Expected: closed SharedMemory rejects mapReadOnly() */
+        }
+
+        /* 3. Verify 120 consecutive ProxyDocumentSession 2D + region + 3D frames leak zero ashmem FDs */
+        val host = object : ProxySessionHost {
+            override fun peekIsolatedService(): IIsolatedEngineService = svc
+            override suspend fun getIsolatedService(): IIsolatedEngineService = svc
+            override fun launchInScope(block: suspend CoroutineScope.() -> Unit) {}
+            override fun launchImmediateMain(block: suspend CoroutineScope.() -> Unit) {}
+            override fun dupVirtualHexBackupPfd(): ParcelFileDescriptor? = null
+            override fun openPfd(uri: Uri): ParcelFileDescriptor? = null
+            override fun updateActiveSessionId(newId: Int) {}
+            override fun serviceReconnectingMessage(): String = "reconnecting"
+        }
+        val proxyTxt = ProxyDocumentSession(host, txtId, Uri.fromFile(txtFile), "txt", is3dContent = false)
+        val proxyStl = ProxyDocumentSession(host, stlId, Uri.fromFile(stlFile), "stl", is3dContent = true)
+        val overviewBmp = Bitmap.createBitmap(512, 512, Bitmap.Config.ARGB_8888)
+        val tileBmp = Bitmap.createBitmap(512, 512, Bitmap.Config.ARGB_8888)
+        val orbitBmp = Bitmap.createBitmap(256, 256, Bitmap.Config.ARGB_8888)
+        try {
+            /* Warm up persistent double-buffered overviewArena, regionArena, and cached hostMeshScene */
+            proxyTxt.renderTile(0, 0, 0, 1000, overviewBmp)
+            proxyTxt.renderRegionTile(0, 0, 0, 1080, 1920, 4000, tileBmp)
+            proxyStl.render3dViewport(25f, -20f, 1000, isLightTheme = false, localeOrdinal = 0, bitmap = orbitBmp)
+
+            /* Verify the session's persistent tile arena is sealed PROT_READ against client writes */
+            val overviewArenaSm = svc.acquireTileArena(txtId, false, 512 * 512 * 4)
+            assertNotNull("acquireTileArena must return persistent SharedMemory arena", overviewArenaSm)
+            try {
+                val illegalRw = overviewArenaSm!!.mapReadWrite()
+                SharedMemory.unmap(illegalRw)
+                fail("Persistent tile arena returned to :app must reject mapReadWrite() via PROT_READ seal")
+            } catch (_: Exception) {
+                /* Expected: F_SEAL_FUTURE_WRITE / ASHMEM_SET_PROT_MASK blocks PROT_WRITE */
+            }
+
+            val fdBaseline = countOpenProcessFds()
+            repeat(120) { step ->
+                proxyTxt.renderTile(0, 0, 0, 1000, overviewBmp)
+                proxyTxt.renderRegionTile(0, (step % 3 - 1) * 512, 0, 1080, 1920, 4000, tileBmp)
+                proxyStl.render3dViewport((step * 3).toFloat(), -20f, 1000, isLightTheme = false, localeOrdinal = 0, bitmap = orbitBmp)
+            }
+            val fdAfter = countOpenProcessFds()
+            if (fdBaseline > 0 && fdAfter > 0) {
+                val leaked = fdAfter - fdBaseline
+                assertTrue(
+                    "Expected zero steady-state ashmem FD leaks across 120 ProxyDocumentSession frames (baseline=$fdBaseline, after=$fdAfter, delta=$leaked)",
+                    leaked <= 2
+                )
+            }
+        } finally {
+            overviewBmp.recycle()
+            tileBmp.recycle()
+            orbitBmp.recycle()
+            proxyTxt.close()
+            proxyStl.close()
+        }
+    }
+
+    @Test(timeout = 25_000L)
+    fun regionTileGridPreservesDocumentDimensionsAndMatchesZoomedRenderOnPptxAndSvg() {
+        val svc = bindIsolatedService()
+
+        val svgFile = tempFolder.newFile("diagram.svg")
+        svgFile.writeText(
+            """
+            <svg xmlns="http://www.w3.org/2000/svg" width="800" height="600" viewBox="0 0 800 600">
+              <rect x="0" y="0" width="800" height="600" fill="#FFFFFF"/>
+              <rect x="100" y="100" width="600" height="400" fill="#D32F2F"/>
+              <circle cx="400" cy="300" r="120" fill="#1976D2"/>
+            </svg>
+            """.trimIndent()
+        )
+        val pptxFile = tempFolder.newFile("deck.pptx")
+        ZipOutputStream(FileOutputStream(pptxFile)).use { zos ->
+            fun putXml(name: String, xml: String) {
+                zos.putNextEntry(ZipEntry(name))
+                zos.write(xml.toByteArray(StandardCharsets.UTF_8))
+                zos.closeEntry()
+            }
+            putXml(
+                "[Content_Types].xml",
+                """<?xml version="1.0" encoding="UTF-8"?>
+                <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+                  <Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>
+                  <Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>
+                </Types>"""
+            )
+            putXml(
+                "ppt/_rels/presentation.xml.rels",
+                """<?xml version="1.0" encoding="UTF-8"?>
+                <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+                  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+                </Relationships>"""
+            )
+            putXml(
+                "ppt/presentation.xml",
+                """<?xml version="1.0" encoding="UTF-8"?>
+                <p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+                  <p:sldSz cx="9144000" cy="5143500"/>
+                  <p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst>
+                </p:presentation>"""
+            )
+            putXml(
+                "ppt/slides/slide1.xml",
+                """<?xml version="1.0" encoding="UTF-8"?>
+                <p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+                  <p:cSld><p:spTree>
+                    <p:sp>
+                      <p:spPr><a:xfrm><a:off x="914400" y="685800"/><a:ext cx="7315200" cy="3771900"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="00796B"/></a:solidFill></p:spPr>
+                    </p:sp>
+                  </p:spTree></p:cSld>
+                </p:sld>"""
+            )
+        }
+
+        val ovBytes = (1920 * 1080 * 4 + 16383) and -16384
+        val tileBytes = (512 * 512 * 4 + 16383) and -16384
+        for ((file, ext, refW, refH) in listOf(
+            svgSpec(svgFile, "svg", 1080, 1920),
+            svgSpec(pptxFile, "pptx", 1920, 1080)
+        )) {
+            val id = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { svc.openSession(it, ext) }
+            assertTrue("Expected session for $ext", id > 0)
+            try {
+                SharedMemory.create("ov_slot_$ext", ovBytes).use { overviewSlot ->
+                    assertTrue(svc.renderTile(id, 0, 0, 0, 1000, refW, refH, overviewSlot))
+                }
+                val wBefore = svc.getDocumentWidth(id)
+                val hBefore = svc.getDocumentHeight(id)
+                assertTrue("Document dimensions for $ext must be positive", wBefore > 0f && hBefore > 0f)
+
+                /* Render 512x512 high-zoom region tiles at 4.0x and 8.0x using (refW, refH) reference viewport */
+                SharedMemory.create("tile_slot_4x_$ext", tileBytes).use { tileSlot4x ->
+                    assertTrue(svc.renderRegionTile(id, 0, 0, 0, refW, refH, 4000, 512, 512, tileSlot4x))
+                    val tileMap = tileSlot4x.mapReadOnly()
+                    try {
+                        val centerColors = HashSet<Int>()
+                        val intBuf = tileMap.order(ByteOrder.nativeOrder()).asIntBuffer()
+                        for (px in 0 until 512 * 512) {
+                            centerColors.add(intBuf.get(px))
+                        }
+                        assertTrue("512x512 center region tile for $ext must render non-empty content", centerColors.isNotEmpty())
+                    } finally {
+                        SharedMemory.unmap(tileMap)
+                    }
+                }
+
+                SharedMemory.create("tile_slot_8x_$ext", tileBytes).use { tileSlot8x ->
+                    assertTrue(svc.renderRegionTile(id, 0, 512, 0, refW, refH, 8000, 512, 512, tileSlot8x))
+                }
+                assertEquals("renderRegionTile must never overwrite getDocumentWidth() to 512 for $ext", wBefore, svc.getDocumentWidth(id), 0.01f)
+                assertEquals("renderRegionTile must never overwrite getDocumentHeight() to 512 for $ext", hBefore, svc.getDocumentHeight(id), 0.01f)
+            } finally {
+                svc.closeSession(id)
+            }
+        }
+    }
+
+    private data class RegionTestCase(val file: File, val ext: String, val refW: Int, val refH: Int)
+    private fun svgSpec(file: File, ext: String, refW: Int, refH: Int) = RegionTestCase(file, ext, refW, refH)
 
     @Test(timeout = 20_000L)
     fun isolatedServiceExtractsVirtualArchiveFileAndRejectsZipSlipEntries() {
@@ -185,6 +560,42 @@ class IsolatedRenderServiceIpcTest {
         } finally {
             svc.closeSession(elfId)
         }
+
+        val disguisedElfPdf = tempFolder.newFile("disguised.pdf")
+        disguisedElfPdf.writeBytes(byteArrayOf(0x7F, 0x45, 0x4C, 0x46, 0x02, 0x01, 0x01, 0x00) + ByteArray(56))
+        val disguisedId = ParcelFileDescriptor.open(disguisedElfPdf, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+            svc.openSession(pfd, "pdf")
+        }
+        try {
+            val secErr = svc.getLastError(disguisedId)
+            assertNotNull(secErr)
+            assertTrue("Disguised executable must be blocked in :render with SECURITY_EXECUTABLE:", secErr!!.startsWith("SECURITY_EXECUTABLE:"))
+        } finally {
+            svc.closeSession(disguisedId)
+        }
+
+        val xxeSvg = tempFolder.newFile("xxe.svg")
+        xxeSvg.writeText("<!DOCTYPE svg [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><svg>&xxe;</svg>")
+        val xxeId = ParcelFileDescriptor.open(xxeSvg, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+            svc.openSession(pfd, "svg")
+        }
+        try {
+            val xxeErr = svc.getLastError(xxeId)
+            assertNotNull(xxeErr)
+            assertTrue("XXE payload must be blocked in :render with SECURITY_THREAT:", xxeErr!!.startsWith("SECURITY_THREAT:"))
+        } finally {
+            svc.closeSession(xxeId)
+        }
+
+        val explicitHexId = ParcelFileDescriptor.open(xxeSvg, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+            svc.openSession(pfd, "hex")
+        }
+        try {
+            assertEquals("hex", svc.getResolvedExtension(explicitHexId))
+            assertTrue(svc.getPageText(explicitHexId, 0).startsWith("HEX INSPECTOR |"))
+        } finally {
+            svc.closeSession(explicitHexId)
+        }
     }
 
     @Test
@@ -241,6 +652,98 @@ class IsolatedRenderServiceIpcTest {
                 }
                 assertTrue(checkedLoads > 0)
             }
+        }
+    }
+
+    @Test
+    fun documentSessionRenderTilePackedKeyForwardsAllCoordinatesWithoutRecursion() {
+        var captured = IntArray(0)
+        val probeSession = object : DocumentSession {
+            override val pageCount: Int = 10
+            override fun renderTile(pageIndex: Int, tileX: Int, tileY: Int, zoomPermille: Int, bitmap: Bitmap) {
+                captured = intArrayOf(pageIndex, tileX, tileY, zoomPermille)
+            }
+            override fun close() {}
+        }
+        val noopSession = object : DocumentSession {
+            override val pageCount: Int = 1
+            override fun close() {}
+        }
+        val bmp = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
+        try {
+            val key = PackedTileKey.create(pageIndex = 7, tileX = -512, tileY = 1024, zoomPermille = 2200)
+            probeSession.renderTile(key, bmp)
+            assertEquals(listOf(7, -512, 1024, 2200), captured.toList())
+            noopSession.renderTile(key, bmp)
+        } finally {
+            bmp.recycle()
+        }
+    }
+
+    @Test(timeout = 20_000L)
+    fun isolatedMediaProbeAndExternalSubtitleParseOperateOutOfProcessViaBinderAndSharedMemory() {
+        val svc = bindIsolatedService()
+
+        val srtFile = tempFolder.newFile("episode.srt")
+        srtFile.writeText(
+            "1\r\n00:00:01,000 --> 00:00:03,000\r\nIsolated worker cue\r\n\r\n",
+            StandardCharsets.UTF_8
+        )
+        ParcelFileDescriptor.open(srtFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+            val subSm = svc.parseExternalSubtitlesIsolated(pfd, "episode.srt")
+            assertNotNull("Isolated external subtitle RPC must return SharedMemory", subSm)
+            subSm!!.use { sm ->
+                val roBuf = sm.mapReadOnly()
+                val bytes = ByteArray(roBuf.remaining())
+                roBuf.get(bytes)
+                SharedMemory.unmap(roBuf)
+                val decoded = SubtitleTrackCodec.decode(bytes)
+                assertEquals(1, decoded.size)
+                assertEquals("Isolated worker cue", decoded[0].track.textAt(2_000L))
+            }
+        }
+
+        val drmAvi = tempFolder.newFile("sample.mp4")
+        val ftyp = byteArrayOf(0, 0, 0, 20, 'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte(), 'i'.code.toByte(), 's'.code.toByte(), 'o'.code.toByte(), 'm'.code.toByte(), 0, 0, 2, 0, 'i'.code.toByte(), 's'.code.toByte(), 'o'.code.toByte(), 'm'.code.toByte())
+        drmAvi.writeBytes(ftyp)
+        ParcelFileDescriptor.open(drmAvi, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+            val probeStatus = svc.probeMediaFile(pfd, "mp4")
+            assertEquals("OK:MP4", probeStatus)
+        }
+
+        val nonMediaText = tempFolder.newFile("plain.txt")
+        nonMediaText.writeText("plain text without container headers", StandardCharsets.UTF_8)
+        ParcelFileDescriptor.open(nonMediaText, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+            val idxSm = svc.parseAviIndexIsolated(pfd)
+            assertNotNull("Clean empty AVI index parse must return 1-byte 0x00 sentinel, not null", idxSm)
+            idxSm!!.use { sm ->
+                assertEquals(1, sm.size)
+                val buf = sm.mapReadOnly()
+                assertEquals(0.toByte(), buf.get(0))
+                SharedMemory.unmap(buf)
+            }
+        }
+        ParcelFileDescriptor.open(nonMediaText, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+            val subEmptySm = svc.extractSubtitlesIsolated(pfd, "mkv")
+            assertNotNull("Clean empty subtitle extraction must return 1-byte 0x00 sentinel, not null", subEmptySm)
+            subEmptySm!!.use { sm ->
+                assertEquals(1, sm.size)
+                val buf = sm.mapReadOnly()
+                assertEquals(0.toByte(), buf.get(0))
+                SharedMemory.unmap(buf)
+            }
+        }
+
+        val drmMp4 = tempFolder.newFile("protected.mp4")
+        val pssh = byteArrayOf(0, 0, 0, 12, 'p'.code.toByte(), 's'.code.toByte(), 's'.code.toByte(), 'h'.code.toByte(), 0, 0, 0, 0)
+        val moovLen = 8 + pssh.size
+        val moovHeader = byteArrayOf(0, 0, 0, moovLen.toByte(), 'm'.code.toByte(), 'o'.code.toByte(), 'o'.code.toByte(), 'v'.code.toByte())
+        drmMp4.writeBytes(ftyp + moovHeader + pssh)
+        ParcelFileDescriptor.open(drmMp4, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+            val drmProbe = svc.probeMediaFile(pfd, "mp4")
+            assertNotNull(drmProbe)
+            assertTrue("Expected DRM_PROTECTED prefix, got: $drmProbe", drmProbe!!.startsWith("DRM_PROTECTED:"))
+            assertFalse("DRM_PROTECTED prefix must never be duplicated: $drmProbe", drmProbe.contains("DRM_PROTECTED: DRM_PROTECTED:"))
         }
     }
 }

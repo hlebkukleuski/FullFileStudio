@@ -33,7 +33,6 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import me.hlebkukleuski.fullfilestudio.core.engine.DocumentSession
-import me.hlebkukleuski.fullfilestudio.core.engine.PackedTileKey
 import me.hlebkukleuski.fullfilestudio.core.engine.grid.SpreadsheetCoordinateUtils
 
 data class SheetBorder(val style: Int, val color: Int? = null) {
@@ -239,6 +238,86 @@ abstract class SpreadsheetGridSession : DocumentSession {
         val lastCol: Int
     )
 
+    class SparseSheetRow : AbstractList<String>() {
+        private val cells = HashMap<Int, String>()
+        private var maxCol = -1
+
+        override val size: Int get() = maxCol + 1
+
+        override fun get(index: Int): String {
+            if (index !in 0..maxCol) throw IndexOutOfBoundsException("Col $index")
+            return cells[index] ?: ""
+        }
+
+        fun cellOrEmpty(col: Int): String = if (col in 0..maxCol) cells[col] ?: "" else ""
+
+        fun putCell(col: Int, value: String) {
+            if (col < 0) return
+            if (col > maxCol) maxCol = col
+            if (value.isNotEmpty()) {
+                cells[col] = value
+            } else {
+                cells.remove(col)
+            }
+        }
+
+        fun touchCol(col: Int) {
+            if (col > maxCol) maxCol = col
+        }
+
+        fun containsQuery(query: String): Boolean =
+            cells.values.any { it.contains(query, ignoreCase = true) }
+
+        fun joinPopulated(): String {
+            if (maxCol < 0) return ""
+            val sb = StringBuilder()
+            for (c in 0..maxCol) {
+                if (c > 0) sb.append('\t')
+                sb.append(cells[c] ?: "")
+            }
+            return sb.toString()
+        }
+    }
+
+    class SparseSheetGrid : AbstractList<List<String>>() {
+        val populatedRows = java.util.TreeMap<Int, SparseSheetRow>()
+        private var maxRow = -1
+        var maxColCount: Int = 0
+            private set
+
+        override val size: Int get() = maxRow + 1
+
+        override fun get(index: Int): List<String> {
+            if (index !in 0..maxRow) throw IndexOutOfBoundsException("Row $index")
+            return populatedRows[index] ?: emptyList()
+        }
+
+        fun cellOrEmpty(row: Int, col: Int): String {
+            if (row !in 0..maxRow || col !in 0 until maxColCount) return ""
+            return populatedRows[row]?.cellOrEmpty(col) ?: ""
+        }
+
+        fun touchRow(row: Int) {
+            if (row > maxRow) maxRow = row
+        }
+
+        fun ensureBounds(needRows: Int, needCols: Int) {
+            if (needRows - 1 > maxRow) maxRow = needRows - 1
+            if (needCols > maxColCount) maxColCount = needCols
+        }
+
+        fun putCell(row: Int, col: Int, value: String) {
+            if (row < 0 || col < 0) return
+            if (row > maxRow) maxRow = row
+            if (col + 1 > maxColCount) maxColCount = col + 1
+            if (value.isNotEmpty()) {
+                populatedRows.getOrPut(row) { SparseSheetRow() }.putCell(col, value)
+            } else {
+                populatedRows[row]?.putCell(col, "")
+            }
+        }
+    }
+
     class SheetModel(
         val name: String,
         val rows: List<List<String>>,
@@ -261,10 +340,14 @@ abstract class SpreadsheetGridSession : DocumentSession {
         val extra: Any? = null,
         val conditional: SheetConditional = SheetConditional()
     ) {
-        val colCount: Int = maxOf(rows.maxOfOrNull { it.size } ?: 0, colWidthsPx?.size ?: 0)
+        val colCount: Int = maxOf(
+            if (rows is SparseSheetGrid) rows.maxColCount else (rows.maxOfOrNull { it.size } ?: 0),
+            colWidthsPx?.size ?: 0
+        )
         val rowCount: Int get() = rows.size
 
-        fun text(r: Int, c: Int): String = rows.getOrNull(r)?.getOrNull(c) ?: ""
+        fun text(r: Int, c: Int): String =
+            if (rows is SparseSheetGrid) rows.cellOrEmpty(r, c) else (rows.getOrNull(r)?.getOrNull(c) ?: "")
 
         fun style(r: Int, c: Int): SheetCellStyle? {
             val key = packCoord(r, c)
@@ -427,20 +510,64 @@ abstract class SpreadsheetGridSession : DocumentSession {
         return sb.toString()
     }
 
+    private fun collectDrawingText(sheet: SheetModel): String {
+        if (sheet.drawings.isEmpty()) return ""
+        val sb = StringBuilder()
+        fun walk(node: DmlNode, depth: Int) {
+            if (depth > 32) return
+            val txt = node.text.trim()
+            if (txt.isNotEmpty() && (node.name == "t" || node.name == "v")) {
+                if (sb.isNotEmpty()) sb.append('\n')
+                sb.append(txt)
+            }
+            for (c in node.children) walk(c, depth + 1)
+        }
+        for (anchor in sheet.drawings) {
+            walk(anchor.element, 0)
+        }
+        return sb.toString()
+    }
+
     @Synchronized
     override fun getPageText(pageIndex: Int): String {
         val cleanIdx = pageIndex and PAGE_INDEX_MASK
         val targetIdx = if (cleanIdx in sheets.indices) cleanIdx else activeSheetIdx
         val sheet = sheets.getOrNull(targetIdx) ?: return ""
-        return sheet.rows.joinToString("\n") { it.joinToString("\t") }
+        val rows = sheet.rows
+        val gridText = if (rows is SparseSheetGrid) {
+            val sb = StringBuilder()
+            var emitted = 0
+            for ((rowIdx, sparseRow) in rows.populatedRows.entries) {
+                if (emitted > 0) sb.append('\n')
+                sb.append("[SP_ROW:").append(rowIdx).append(']').append(sparseRow.joinPopulated())
+                if (++emitted >= 2000) break
+            }
+            sb.toString()
+        } else {
+            rows.take(2000).joinToString("\n") { it.joinToString("\t") }
+        }
+        val drawingText = collectDrawingText(sheet)
+        return when {
+            gridText.isNotBlank() && drawingText.isNotBlank() -> "$gridText\n$drawingText"
+            gridText.isNotBlank() -> gridText
+            else -> drawingText
+        }
     }
 
     @Synchronized
     override fun search(query: String, startPage: Int): Long {
         if (query.isBlank() || isClosed) return -1L
         for (sIdx in startPage.coerceAtLeast(0) until sheets.size) {
-            val found = sheets[sIdx].rows.any { row -> row.any { it.contains(query, ignoreCase = true) } }
-            if (found) return sIdx.toLong()
+            val sheet = sheets[sIdx]
+            val rows = sheet.rows
+            val found = if (rows is SparseSheetGrid) {
+                rows.populatedRows.values.any { it.containsQuery(query) }
+            } else {
+                rows.any { row -> row.any { it.contains(query, ignoreCase = true) } }
+            }
+            if (found || collectDrawingText(sheet).contains(query, ignoreCase = true)) {
+                return sIdx.toLong()
+            }
         }
         return -1L
     }
@@ -521,6 +648,25 @@ abstract class SpreadsheetGridSession : DocumentSession {
         }
     }
 
+    protected fun padGridForDrawings(grid: SparseSheetGrid, drawings: List<DmlCellAnchor>, maxRows: Int, maxCols: Int) {
+        val rowEmu = 15L * 12700L
+        val colEmu = (SpreadsheetCoordinateUtils.BASE_CELL_WIDTH / (SpreadsheetCoordinateUtils.BASE_CELL_HEIGHT / (15f * 12700f))).toLong().coerceAtLeast(1L)
+        var needRows = 0
+        var needCols = 0
+        for (a in drawings) {
+            val r: Long
+            val c: Long
+            when (a.kind) {
+                DmlCellAnchor.TWO_CELL -> { r = a.toRow.toLong(); c = a.toCol.toLong() }
+                DmlCellAnchor.ONE_CELL -> { r = a.fromRow + a.cy / rowEmu + 1; c = a.fromCol + a.cx / colEmu + 1 }
+                else -> { r = (a.y + a.cy) / rowEmu; c = (a.x + a.cx) / colEmu }
+            }
+            needRows = maxOf(needRows, (r + 2).coerceAtMost(maxRows.toLong()).toInt())
+            needCols = maxOf(needCols, (c + 2).coerceAtMost(maxCols.toLong()).toInt())
+        }
+        grid.ensureBounds(needRows, needCols)
+    }
+
     @Synchronized
     override fun getDocumentWidth(): Float {
         val sheet = sheets.getOrNull(activeSheetIdx) ?: return 0f
@@ -544,9 +690,6 @@ abstract class SpreadsheetGridSession : DocumentSession {
         return SpreadsheetCoordinateUtils.BASE_HEADER_HEIGHT + cacheFor(sheet).rowPrefix[sheet.rowCount]
     }
 
-    override fun renderTile(key: PackedTileKey, bitmap: Bitmap) {
-        renderTile(key.zoom, key.x, key.y, 1000, bitmap)
-    }
 
     private fun typeface(name: String?, bold: Boolean, italic: Boolean): Typeface {
         val key = "${name ?: ""}|$bold|$italic"

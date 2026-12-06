@@ -34,7 +34,7 @@ If any entity institutes patent litigation against You or any other entity alleg
 You represent that:
 1. You are legally entitled to grant the above licenses. If your employer(s) has rights to intellectual property that you create that includes your Contributions, you represent that you have received permission to make Contributions on behalf of that employer, or that your employer has waived such rights for your Contributions to the Project.
 2. Each of Your Contributions is Your original creation. You represent that Your Contribution submissions include complete details of any third-party license or other restriction (including, but not limited to, related patents and trademarks) of which you are personally aware and which are associated with any part of Your Contributions.
-3. You will **not** introduce third-party copyleft-derived code (GPL, LGPL, AGPL, MPL) into the clean-room modules (`:core:engine-api` excluding `svg/*.kt`, `:features:office`, `:features:archives`, `:features:cadvector`). Any GPL-derived engine code belongs strictly in `:features:gpl-engines`.
+3. You will **not** introduce third-party copyleft-derived code (GPL, LGPL, AGPL, MPL) into the non-GPL modules (`:core:engine-api`, `:core:security`, `:core:engine-media`, `:core:engine-database`, `:core:engine-document` excluding `svg/*.kt`, `:features:office`, `:features:archives`, `:features:cadvector`). Any GPL-derived engine code belongs strictly in `:features:gpl-engines`.
 
 ## 5. No Obligation & Disclaimer
 

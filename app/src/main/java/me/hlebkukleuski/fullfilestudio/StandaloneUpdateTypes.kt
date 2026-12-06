@@ -20,7 +20,7 @@ package me.hlebkukleuski.fullfilestudio
 import androidx.compose.runtime.Immutable
 
 @Immutable
-internal data class StandaloneReleaseInfo(
+data class StandaloneReleaseInfo(
     val versionCode: Int,
     val versionName: String,
     val apkUrl: String,
@@ -29,7 +29,7 @@ internal data class StandaloneReleaseInfo(
 )
 
 @Immutable
-internal data class StandaloneUpdateUiState(
+data class StandaloneUpdateUiState(
     val isChecking: Boolean = false,
     val isUpToDate: Boolean = false,
     val availableRelease: StandaloneReleaseInfo? = null,

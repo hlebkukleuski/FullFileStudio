@@ -103,35 +103,31 @@ bool g_seccomp_installed = false;
 
 bool VerifySeccompDenyList() {
     errno = 0;
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd >= 0) {
-        close(fd);
+    int inet_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (inet_fd >= 0) {
+        close(inet_fd);
         return false;
     }
-    return errno == EPERM;
-}
-
-void WipeBufferNeon(void* buffer, size_t size) {
-    if (!buffer || size == 0) return;
-#if defined(__aarch64__)
-    uint8_t* ptr = static_cast<uint8_t*>(buffer);
-    size_t chunks = size / 64;
-    uint8x16_t zero = vdupq_n_u8(0);
-    for (size_t i = 0; i < chunks; ++i) {
-        vst1q_u8(ptr, zero);
-        vst1q_u8(ptr + 16, zero);
-        vst1q_u8(ptr + 32, zero);
-        vst1q_u8(ptr + 48, zero);
-        ptr += 64;
+    if (errno != EPERM) {
+        return false;
     }
-    size_t rem = size % 64;
-    if (rem > 0) {
-        std::memset(ptr, 0, rem);
+    errno = 0;
+    int unix_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (unix_fd >= 0) {
+        close(unix_fd);
+        return false;
     }
-#else
-    std::memset(buffer, 0, size);
-#endif
-    asm volatile("" : : "r"(buffer) : "memory");
+    if (errno != EPERM) {
+        return false;
+    }
+    errno = 0;
+    struct sockaddr dummy_addr {};
+    dummy_addr.sa_family = AF_UNSPEC;
+    int rc = connect(-1, &dummy_addr, sizeof(dummy_addr));
+    if (rc == 0 || errno != EPERM) {
+        return false;
+    }
+    return true;
 }
 
 constexpr jlong FIND_NOT_FOUND = -1;
@@ -153,7 +149,11 @@ jlong FindSequenceInFd(JNIEnv* env, int fd, jlong startOffset, jlong size, jbyte
     }
 
     const size_t CHUNK_SIZE = 256 * 1024;
-    void* temp_mmap = mmap(nullptr, CHUNK_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    const size_t remaining_span = static_cast<size_t>(
+        std::min<jlong>(static_cast<jlong>(CHUNK_SIZE), size - startOffset)
+    );
+    const size_t mmap_size = std::max<size_t>(4096, (remaining_span + 4095) & ~static_cast<size_t>(4095));
+    void* temp_mmap = mmap(nullptr, mmap_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (temp_mmap == MAP_FAILED) {
         return FIND_UNAVAILABLE;
     }
@@ -168,7 +168,7 @@ jlong FindSequenceInFd(JNIEnv* env, int fd, jlong startOffset, jlong size, jbyte
     bool io_error = false;
 
     while (current_offset < size) {
-        size_t to_read = static_cast<size_t>(std::min<jlong>(static_cast<jlong>(CHUNK_SIZE), size - current_offset));
+        size_t to_read = static_cast<size_t>(std::min<jlong>(static_cast<jlong>(mmap_size), size - current_offset));
         if (to_read < static_cast<size_t>(seq_len)) break;
 
         ssize_t bytes_read;
@@ -218,8 +218,7 @@ jlong FindSequenceInFd(JNIEnv* env, int fd, jlong startOffset, jlong size, jbyte
         current_offset += (bytes_read - seq_len + 1);
     }
 
-    WipeBufferNeon(temp_mmap, CHUNK_SIZE);
-    munmap(temp_mmap, CHUNK_SIZE);
+    munmap(temp_mmap, mmap_size);
     return (found_offset < 0 && io_error) ? FIND_UNAVAILABLE : found_offset;
 }
 
@@ -231,6 +230,10 @@ Java_me_hlebkukleuski_fullfilestudio_core_security_SecurityArena_setupSeccompBPF
     std::lock_guard<std::mutex> lock(g_seccomp_mutex);
     if (g_seccomp_installed) return VerifySeccompDenyList() ? JNI_TRUE : JNI_FALSE;
 
+    /* Pre-warm Android liblog before installing the filter so its /dev/socket/logdw descriptor
+     * is already connected and subsequent log writes use writev() without needing socket/connect. */
+    LOGI("seccomp: pre-warming logd channel and installing thread-sync syscall filter");
+
     struct sock_filter filter[] = {
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, FFS_AUDIT_ARCH, 1, 0),
@@ -240,11 +243,29 @@ Java_me_hlebkukleuski_fullfilestudio_core_security_SecurityArena_setupSeccompBPF
         BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x40000000, 0, 1),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
 #endif
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_socket, 0, 3),
-        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0])),
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_UNIX, 1, 0),
-        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
-        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        /* Isolated render process uses Binder ioctl + ashmem/memfd mmap exclusively;
+         * block ALL socket creation (including AF_UNIX and socketpair) and ALL socket I/O uniformly. */
+        FFS_DENY(__NR_socket),
+        FFS_DENY(__NR_socketpair),
+        FFS_DENY(__NR_connect),
+        FFS_DENY(__NR_bind),
+        FFS_DENY(__NR_listen),
+        FFS_DENY(__NR_accept4),
+#if defined(__NR_accept)
+        FFS_DENY(__NR_accept),
+#endif
+        FFS_DENY(__NR_sendto),
+        FFS_DENY(__NR_recvfrom),
+        FFS_DENY(__NR_sendmsg),
+        FFS_DENY(__NR_recvmsg),
+#if defined(__NR_sendmmsg)
+        FFS_DENY(__NR_sendmmsg),
+#endif
+#if defined(__NR_recvmmsg)
+        FFS_DENY(__NR_recvmmsg),
+#endif
+        FFS_DENY(__NR_setsockopt),
+        FFS_DENY(__NR_getsockopt),
         FFS_DENY(__NR_ptrace),
         FFS_DENY(__NR_process_vm_readv),
         FFS_DENY(__NR_process_vm_writev),
@@ -293,7 +314,7 @@ Java_me_hlebkukleuski_fullfilestudio_core_security_SecurityArena_setupSeccompBPF
     }
     g_seccomp_installed = true;
     bool verified = VerifySeccompDenyList();
-    LOGI("seccomp: deny-list installed, socket(AF_INET) blocked=%d", verified ? 1 : 0);
+    LOGI("seccomp: deny-list active, socket/connect verified=%d", verified ? 1 : 0);
     return verified ? JNI_TRUE : JNI_FALSE;
 #else
     return JNI_FALSE;

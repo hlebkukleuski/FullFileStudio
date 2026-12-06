@@ -1279,16 +1279,7 @@ internal class UsdaParser(private val s: String, private val layer: UsdLayer) {
 
 internal object UsdMtlx {
     fun build(bytes: ByteArray, layer: UsdLayer): Boolean {
-        val f = javax.xml.parsers.DocumentBuilderFactory.newInstance()
-        try {
-            f.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
-        } catch (_: Throwable) {}
-        try {
-            f.setFeature("http://xml.org/sax/features/external-general-entities", false)
-            f.setFeature("http://xml.org/sax/features/external-parameter-entities", false)
-        } catch (_: Throwable) {}
-        f.isExpandEntityReferences = false
-        val doc = f.newDocumentBuilder().parse(java.io.ByteArrayInputStream(bytes))
+        val doc = me.hlebkukleuski.fullfilestudio.core.security.XmlSecurity.parseSecureDom(bytes, namespaceAware = false)
         val root = doc.documentElement ?: return false
         if (root.tagName != "materialx") return false
         val pseudo = UsdSpec(UsdSpecType.PSEUDO_ROOT)

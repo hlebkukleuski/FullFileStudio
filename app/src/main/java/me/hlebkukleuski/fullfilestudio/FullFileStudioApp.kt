@@ -21,6 +21,8 @@ import android.app.Application
 import android.content.ComponentCallbacks2
 import android.os.Process
 import android.os.StrictMode
+import android.webkit.WebView
+import me.hlebkukleuski.fullfilestudio.browser.BrowserProcess
 import me.hlebkukleuski.fullfilestudio.core.document.OfficeFonts
 import me.hlebkukleuski.fullfilestudio.core.engine.AdaptiveRingBitmapPool
 import me.hlebkukleuski.fullfilestudio.di.AppContainer
@@ -38,6 +40,10 @@ class FullFileStudioApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        if (BrowserProcess.isBrowserProcess(getProcessName())) {
+            WebView.setDataDirectorySuffix(BrowserProcess.WEBVIEW_DATA_SUFFIX)
+            return
+        }
         val isolated = Process.isIsolated()
         if (!isolated) {
             container = DefaultAppContainer(this)

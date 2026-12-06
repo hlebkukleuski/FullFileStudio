@@ -1,8 +1,9 @@
 {
   "applicationId": "me.hlebkukleuski.fullfilestudio",
   "license": "GPL-3.0-or-later",
-  "versionCode": 4,
-  "versionName": "0.9.9",
-  "apkUrl": "https://github.com/hlebkukleuski/FullFileStudio/releases/download/v0.9.9/fullfilestudio-v0.9.9-imp-release.apk",
-  "releaseNotes": "Massive architectural update: production-ready DuckDB & AVI engines, hardware audio detection, and critical core stability improvements."
+  "versionCode": 5,
+  "versionName": "1.0.0",
+  "apkUrl": "https://github.com/hlebkukleuski/FullFileStudio/releases/download/v1.0.0/fullfilestudio-v1.0.0-imp-release.apk",
+  "sha256": "0f1fbb1c42b5fcfac03e6d974846e699fac2c55656e74cbf45fec9d4169b673d",
+  "releaseNotes": "Selectable OCR text, safer link handling, project support and a Google Play build with no Google libraries."
 }

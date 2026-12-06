@@ -6,6 +6,10 @@
 
 - [ ] `:app`
 - [ ] `:core:engine-api`
+- [ ] `:core:security`
+- [ ] `:core:engine-media`
+- [ ] `:core:engine-database`
+- [ ] `:core:engine-document`
 - [ ] `:features:office`
 - [ ] `:features:cadvector`
 - [ ] `:features:archives`
@@ -14,8 +18,8 @@
 
 ## Verification
 
-- [ ] Unit tests pass locally (`./gradlew testDebugUnitTest`)
-- [ ] No third-party GPL/LGPL/MPL code was added to clean-room modules (`:core:engine-api` excl. `svg/*.kt`, `:features:office`, `:features:archives`, `:features:cadvector`)
+- [ ] Unit tests pass locally across all 10 modules and both `:app` flavors (`./gradlew testDebugUnitTest :app:testGooglePlayDebugUnitTest :app:testStandaloneDebugUnitTest`)
+- [ ] No third-party GPL/LGPL/MPL code was added to non-GPL modules (`:core:engine-api`, `:core:security`, `:core:engine-media`, `:core:engine-database`, `:core:engine-document` excluding `svg/*.kt`, `:features:office`, `:features:archives`, `:features:cadvector`)
 
 ## Contributor License Agreement (Required)
 

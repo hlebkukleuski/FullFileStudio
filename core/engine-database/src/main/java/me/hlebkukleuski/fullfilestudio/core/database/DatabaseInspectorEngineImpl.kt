@@ -29,7 +29,6 @@ import android.system.Os
 import android.text.TextPaint
 import android.text.TextUtils
 import java.io.BufferedReader
-import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileDescriptor
 import java.io.FileOutputStream
@@ -50,7 +49,6 @@ import me.hlebkukleuski.fullfilestudio.core.engine.DatabaseSessionLocal
 import me.hlebkukleuski.fullfilestudio.core.engine.DetectedFormat
 import me.hlebkukleuski.fullfilestudio.core.engine.DocumentSession
 import me.hlebkukleuski.fullfilestudio.core.engine.FileSignatureDetector
-import me.hlebkukleuski.fullfilestudio.core.engine.PackedTileKey
 import me.hlebkukleuski.fullfilestudio.core.engine.bridge.GplCoreEngineBridgeLoader
 import me.hlebkukleuski.fullfilestudio.core.engine.modules.DatabaseInspectorEngine
 import me.hlebkukleuski.fullfilestudio.core.engine.modules.DatabaseSession
@@ -198,7 +196,7 @@ class DatabaseInspectorEngineImpl : DatabaseInspectorEngineLocal, DatabaseInspec
 }
 
 /*
- * Shared base class for in-memory Clean-Room tabular database sessions (Access, DBF, Parquet, BSON, JSONL, DuckDB, Realm).
+ * Shared base class for tabular database sessions (Access, DBF, Parquet, BSON, JSONL, DuckDB, Realm).
  */
 abstract class BaseInMemoryTableDatabaseSession(
     protected val pfd: ParcelFileDescriptor
@@ -265,16 +263,26 @@ abstract class BaseInMemoryTableDatabaseSession(
         val cleanIdx = pageIndex and LIGHT_THEME_PAGE_FLAG.inv()
         val targetIdx = if (cleanIdx in tables.indices) cleanIdx else getActiveSheetIndex()
         val tbl = tables.getOrNull(targetIdx) ?: return ""
-        return tbl.rows.joinToString("\n") { it.joinToString("\t") }
+        val sb = StringBuilder(tbl.columnNames.joinToString("\t"))
+        val cap = minOf(tbl.rows.size, 2000)
+        for (i in 0 until cap) {
+            sb.append('\n').append(tbl.rows[i].joinToString("\t"))
+        }
+        return sb.toString()
     }
 
     override fun search(query: String, startPage: Int): Long {
         if (query.isBlank() || isClosed) return -1L
         for (i in startPage.coerceAtLeast(0) until tables.size) {
-            if (tables[i].rows.any { row -> row.any { it.contains(query, ignoreCase = true) } } ||
-                tables[i].columnNames.any { it.contains(query, ignoreCase = true) }
-            ) {
+            val tbl = tables[i]
+            if (tbl.columnNames.any { it.contains(query, ignoreCase = true) }) {
                 return i.toLong()
+            }
+            val scanLimit = minOf(tbl.rows.size, 5000)
+            for (r in 0 until scanLimit) {
+                if (tbl.rows[r].any { it.contains(query, ignoreCase = true) }) {
+                    return i.toLong()
+                }
             }
         }
         return -1L
@@ -410,9 +418,6 @@ abstract class BaseInMemoryTableDatabaseSession(
         canvas.drawLine(0f, headerHeight, headerWidth, headerHeight, paintGrid)
     }
 
-    override fun renderTile(key: PackedTileKey, bitmap: Bitmap) {
-        renderTile(key.zoom, key.x, key.y, 1000, bitmap)
-    }
 
     @Synchronized
     override fun close() {
@@ -424,7 +429,7 @@ abstract class BaseInMemoryTableDatabaseSession(
 }
 
 /*
- * Clean-Room read-only inspector for dBase III / IV / V & Visual FoxPro (.dbf) tables.
+ * Read-only inspector for dBase III / IV / V & Visual FoxPro (.dbf) tables.
  */
 class DbfDatabaseSession(
     pfd: ParcelFileDescriptor
@@ -460,14 +465,120 @@ class DbfDatabaseSession(
         }
     }
 
+    private class DbfWindowedRowList(
+        private val source: ZeroCacheReadableSource,
+        private val headerLen: Long,
+        private val recordLen: Int,
+        private val fields: List<DbfFieldDesc>,
+        private val charset: Charset,
+        private val activePhysIndices: IntArray?,
+        totalLogicalRows: Int,
+        private val decoder: (ByteArray, ByteBuffer, Int, DbfFieldDesc, Charset) -> String
+    ) : AbstractList<List<String>>() {
+        companion object {
+            private const val BLOCK_ROWS = 128
+        }
+
+        override val size: Int = totalLogicalRows
+
+        private val blockCache = object : LinkedHashMap<Int, List<List<String>>>(16, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, List<List<String>>>?): Boolean = size > 16
+        }
+
+        override fun get(index: Int): List<String> {
+            if (index !in 0 until size) throw IndexOutOfBoundsException("DBF row $index out of 0 until $size")
+            val blockId = index / BLOCK_ROWS
+            val block = synchronized(blockCache) { blockCache[blockId] } ?: loadBlock(blockId).also {
+                synchronized(blockCache) { blockCache[blockId] = it }
+            }
+            val inBlock = index - blockId * BLOCK_ROWS
+            return block.getOrElse(inBlock) { List(fields.size) { "" } }
+        }
+
+        private fun loadBlock(blockId: Int): List<List<String>> {
+            val startRow = blockId * BLOCK_ROWS
+            val count = minOf(BLOCK_ROWS, size - startRow)
+            if (count <= 0) return emptyList()
+
+            if (activePhysIndices == null) {
+                val byteLen = count * recordLen
+                val direct = ByteBuffer.allocateDirect(byteLen)
+                val got = try { source.readAt(headerLen + startRow.toLong() * recordLen.toLong(), direct) } catch (_: Throwable) { 0 }
+                if (got <= 0) return List(count) { List(fields.size) { "" } }
+                direct.flip()
+                val raw = ByteArray(got).also { direct.get(it) }
+                val bb = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN)
+                val out = ArrayList<List<String>>(count)
+                for (i in 0 until count) {
+                    val recPos = i * recordLen
+                    if (recPos + recordLen > raw.size) {
+                        out.add(List(fields.size) { "" })
+                    } else {
+                        out.add(decodeSingleRecord(raw, bb, recPos))
+                    }
+                }
+                return out
+            }
+
+            val firstPhys = activePhysIndices[startRow]
+            val lastPhys = activePhysIndices[startRow + count - 1]
+            val spanRecords = (lastPhys - firstPhys + 1).coerceAtLeast(1)
+            if (spanRecords <= BLOCK_ROWS * 4 && spanRecords.toLong() * recordLen <= 512 * 1024L) {
+                val byteLen = spanRecords * recordLen
+                val direct = ByteBuffer.allocateDirect(byteLen)
+                val got = try { source.readAt(headerLen + firstPhys.toLong() * recordLen.toLong(), direct) } catch (_: Throwable) { 0 }
+                direct.flip()
+                val raw = ByteArray(got.coerceAtLeast(0)).also { if (got > 0) direct.get(it) }
+                val bb = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN)
+                return List(count) { i ->
+                    val recPos = (activePhysIndices[startRow + i] - firstPhys) * recordLen
+                    if (recPos >= 0 && recPos + recordLen <= raw.size) decodeSingleRecord(raw, bb, recPos) else List(fields.size) { "" }
+                }
+            }
+
+            val singleDirect = ByteBuffer.allocateDirect(recordLen)
+            val singleRaw = ByteArray(recordLen)
+            val singleBb = ByteBuffer.wrap(singleRaw).order(ByteOrder.LITTLE_ENDIAN)
+            return List(count) { i ->
+                singleDirect.clear()
+                val phys = activePhysIndices[startRow + i]
+                val got = try { source.readAt(headerLen + phys.toLong() * recordLen.toLong(), singleDirect) } catch (_: Throwable) { 0 }
+                if (got < recordLen) {
+                    List(fields.size) { "" }
+                } else {
+                    singleDirect.flip()
+                    singleDirect.get(singleRaw, 0, recordLen)
+                    decodeSingleRecord(singleRaw, singleBb, 0)
+                }
+            }
+        }
+
+        private fun decodeSingleRecord(raw: ByteArray, bb: ByteBuffer, recPos: Int): List<String> {
+            val rowCells = ArrayList<String>(fields.size)
+            var fldOffset = recPos + 1
+            val recEnd = recPos + recordLen
+            for (fld in fields) {
+                if (fldOffset + fld.length > recEnd || fldOffset + fld.length > raw.size) {
+                    rowCells.add("")
+                    break
+                }
+                rowCells.add(decoder(raw, bb, fldOffset, fld, charset))
+                fldOffset += fld.length
+            }
+            return rowCells
+        }
+    }
+
     private fun parseDbfTable() {
         try {
-            val fileSize = minOf(source.size, 64L * 1024L * 1024L).toInt()
-            if (fileSize < 32) {
+            val totalFileSize = source.size
+            if (totalFileSize < 32L) {
                 lastErrorMsg = "dBase (.dbf) file is empty or truncated (< 32 bytes)."
                 return
             }
-            val buf = ByteBuffer.allocateDirect(fileSize).order(ByteOrder.LITTLE_ENDIAN)
+            /* DBF header length is an unsigned 16-bit integer (<= 65535); read header + 4 KB charset sample only */
+            val probeBytesCount = minOf(totalFileSize, 70_000L).toInt()
+            val buf = ByteBuffer.allocateDirect(probeBytesCount).order(ByteOrder.LITTLE_ENDIAN)
             val got = source.readAt(0L, buf)
             if (got < 32) {
                 lastErrorMsg = "Unable to read dBase (.dbf) header."
@@ -478,17 +589,18 @@ class DbfDatabaseSession(
             buf.get(bytes)
             val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
 
-            val numRecords = (bb.getInt(4).toLong() and 0xFFFFFFFFL).coerceAtMost(25_000L).toInt()
+            val declaredRecords = bb.getInt(4).toLong() and 0xFFFFFFFFL
             val headerLen = bb.getShort(8).toInt() and 0xFFFF
             val recordLen = bb.getShort(10).toInt() and 0xFFFF
             val ldid = bytes[29].toInt() and 0xFF
 
-            if (headerLen < 32 || recordLen < 1 || headerLen > bytes.size) {
+            if (headerLen < 32 || recordLen < 1 || headerLen > got) {
                 lastErrorMsg = "Corrupted dBase (.dbf) table header."
                 return
             }
 
-            val charset = resolveDbfCharset(ldid, bytes.copyOfRange(minOf(headerLen, bytes.size), minOf(bytes.size, headerLen + 4096)))
+            val sampleSlice = bytes.copyOfRange(minOf(headerLen, bytes.size), minOf(bytes.size, headerLen + 4096))
+            val charset = resolveDbfCharset(ldid, sampleSlice)
 
             val fields = ArrayList<DbfFieldDesc>()
             var pos = 32
@@ -512,33 +624,71 @@ class DbfDatabaseSession(
                 return
             }
 
-            val rows = ArrayList<List<String>>(minOf(numRecords, 15_000))
-            var recPos = headerLen
-            for (r in 0 until numRecords) {
-                if (recPos + recordLen > bytes.size || rows.size >= 15_000) break
-                val delFlag = bytes[recPos].toInt() and 0xFF
-                if (delFlag != 0x2A) {
-                    val rowCells = ArrayList<String>(fields.size)
-                    var fldOffset = recPos + 1
-                    for (fld in fields) {
-                        if (fldOffset + fld.length > recPos + recordLen || fldOffset + fld.length > bytes.size) {
-                            rowCells.add("")
-                            break
-                        }
-                        val formatted = decodeDbfField(bytes, bb, fldOffset, fld, charset)
-                        rowCells.add(formatted)
-                        fldOffset += fld.length
+            val maxPhysRecords = ((totalFileSize - headerLen.toLong()).coerceAtLeast(0L) / recordLen.toLong())
+            val physRecords = minOf(declaredRecords, maxPhysRecords).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+
+            var activeIndices: IntArray? = null
+            var logicalRows = physRecords
+            if (physRecords in 1..500_000 && physRecords.toLong() * recordLen.toLong() <= 64L * 1024L * 1024L) {
+                /* Stream deletion marker bytes in 64 KB chunks without materializing row strings */
+                val chunkBuf = ByteBuffer.allocateDirect(65536)
+                val chunkArr = ByteArray(65536)
+                var hasDeleted = false
+                var keptCount = 0
+                var tempKept: IntArray? = null
+                var byteCursor = headerLen.toLong()
+                var chunkStartOff = -1L
+                var chunkValidLen = 0
+                for (r in 0 until physRecords) {
+                    if (byteCursor < chunkStartOff || byteCursor >= chunkStartOff + chunkValidLen) {
+                        chunkBuf.clear()
+                        val rGot = source.readAt(byteCursor, chunkBuf)
+                        if (rGot <= 0) break
+                        chunkBuf.flip()
+                        chunkBuf.get(chunkArr, 0, rGot)
+                        chunkStartOff = byteCursor
+                        chunkValidLen = rGot
                     }
-                    rows.add(rowCells)
+                    val delFlag = chunkArr[(byteCursor - chunkStartOff).toInt()].toInt() and 0xFF
+                    if (delFlag == 0x2A) {
+                        if (!hasDeleted) {
+                            hasDeleted = true
+                            val alloc = IntArray(physRecords)
+                            for (prev in 0 until r) alloc[prev] = prev
+                            keptCount = r
+                            tempKept = alloc
+                        }
+                    } else if (hasDeleted) {
+                        tempKept!![keptCount++] = r
+                    } else {
+                        keptCount++
+                    }
+                    byteCursor += recordLen
                 }
-                recPos += recordLen
+                if (hasDeleted && tempKept != null) {
+                    activeIndices = tempKept.copyOf(keptCount)
+                    logicalRows = keptCount
+                } else {
+                    logicalRows = keptCount
+                }
             }
+
+            val lazyRows = DbfWindowedRowList(
+                source = source,
+                headerLen = headerLen.toLong(),
+                recordLen = recordLen,
+                fields = fields,
+                charset = charset,
+                activePhysIndices = activeIndices,
+                totalLogicalRows = logicalRows,
+                decoder = ::decodeDbfField
+            )
 
             tables.add(
                 InMemoryTable(
-                    name = "DBF Table (${rows.size} rows)",
+                    name = "DBF Table (${lazyRows.size} rows)",
                     columnNames = fields.map { "${it.name} (${it.type})" },
-                    rows = rows
+                    rows = lazyRows
                 )
             )
         } catch (e: Exception) {
@@ -577,7 +727,7 @@ class DbfDatabaseSession(
 }
 
 /*
- * Clean-Room read-only tabular inspector for Apache Parquet (PAR1), JSON Lines (.jsonl / .ndjson),
+ * Read-only tabular inspector for Apache Parquet (PAR1), JSON Lines (.jsonl / .ndjson),
  * MongoDB Binary JSON (.bson), DuckDB (DUCK) & Realm (T-DB).
  */
 class ColumnarAndNoSqlDatabaseSession(
@@ -596,33 +746,33 @@ class ColumnarAndNoSqlDatabaseSession(
                 lastErrorMsg = "Database file (${formatHint.uppercase(Locale.ROOT)}) is empty (0 bytes)."
                 return
             }
-            val maxRead = if (formatHint == "parquet" || formatHint == "duckdb") minOf(fileSize, 64L).toInt() else minOf(fileSize, 32L * 1024L * 1024L).toInt()
-            val buf = ByteBuffer.allocateDirect(maxRead)
+            val probeLen = minOf(fileSize, 4096L).toInt()
+            val buf = ByteBuffer.allocateDirect(probeLen)
             val got = source.readAt(0L, buf)
             if (got <= 0) {
                 lastErrorMsg = "Unable to read database file."
                 return
             }
             buf.flip()
-            val bytes = ByteArray(got)
-            buf.get(bytes)
+            val probeBytes = ByteArray(got)
+            buf.get(probeBytes)
 
-            val headMagic = if (got >= 4) String(bytes, 0, 4, StandardCharsets.US_ASCII) else ""
+            val headMagic = if (got >= 4) String(probeBytes, 0, 4, StandardCharsets.US_ASCII) else ""
             if (headMagic == "PARE") {
                 lastErrorMsg = "UNSUPPORTED_ENCRYPTION: Password decryption for encrypted Apache Parquet files is not supported in this version."
                 return
             }
             val isParquet = headMagic == "PAR1" || formatHint == "parquet"
-            val isDuckDb = DuckDbReader.isDuckDbHeader(bytes) || formatHint == "duckdb"
-            val isRealm = RealmReader.isRealmHeader(bytes) || formatHint == "realm"
-            val isBson = formatHint == "bson" || (!isParquet && !isDuckDb && !isRealm && isLikelyBsonDocument(bytes))
+            val isDuckDb = DuckDbReader.isDuckDbHeader(probeBytes) || formatHint == "duckdb"
+            val isRealm = RealmReader.isRealmHeader(probeBytes) || formatHint == "realm"
+            val isBson = formatHint == "bson" || (!isParquet && !isDuckDb && !isRealm && isLikelyBsonProbe(probeBytes, fileSize))
 
             when {
-                isParquet -> parseParquetFile(bytes, fileSize)
-                isBson -> parseBsonDocuments(bytes)
-                isDuckDb -> parseDuckDb(bytes)
-                isRealm -> parseRealm(bytes)
-                else -> parseJsonLines(bytes)
+                isParquet -> parseParquetFile(probeBytes, fileSize)
+                isBson -> parseBsonDocumentsStreaming(fileSize)
+                isDuckDb -> parseDuckDb(probeBytes)
+                isRealm -> parseRealm(probeBytes)
+                else -> parseJsonLinesStreaming(fileSize)
             }
         } catch (uoe: UnsupportedOperationException) {
             val msg = uoe.message.orEmpty()
@@ -632,184 +782,622 @@ class ColumnarAndNoSqlDatabaseSession(
                 "Database parse error (${formatHint.uppercase(Locale.ROOT)}): $msg"
             }
         } catch (e: Exception) {
-            lastErrorMsg = "Database parse error (${formatHint.uppercase(Locale.ROOT)}): ${e.localizedMessage}"
+            lastErrorMsg = "Database parse error (${formatHint.uppercase(Locale.ROOT)}): ${e.localizedMessage ?: e.message}"
         }
     }
 
-    private fun isLikelyBsonDocument(bytes: ByteArray): Boolean {
-        if (bytes.size < 5) return false
-        val firstTrimmed = bytes.firstOrNull { it != ' '.code.toByte() && it != '\n'.code.toByte() && it != '\r'.code.toByte() }
+    private fun isLikelyBsonProbe(probeBytes: ByteArray, totalFileSize: Long): Boolean {
+        if (probeBytes.size < 5) return false
+        val firstTrimmed = probeBytes.firstOrNull { it != ' '.code.toByte() && it != '\n'.code.toByte() && it != '\r'.code.toByte() }
         if (firstTrimmed == '{'.code.toByte() || firstTrimmed == '['.code.toByte()) return false
-        val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        val bb = ByteBuffer.wrap(probeBytes).order(ByteOrder.LITTLE_ENDIAN)
         val docLen = bb.getInt(0)
-        return docLen in 5..bytes.size && bytes[docLen - 1].toInt() == 0
+        if (docLen < 5 || docLen > 16 * 1024 * 1024 || docLen.toLong() > totalFileSize) return false
+        if (docLen <= probeBytes.size) {
+            return probeBytes[docLen - 1].toInt() == 0
+        }
+        val endByte = ByteBuffer.allocateDirect(1)
+        return source.readAt(docLen.toLong() - 1L, endByte) == 1 && endByte.get(0).toInt() == 0
     }
 
-    private fun parseJsonLines(bytes: ByteArray) {
-        val columnsSet = LinkedHashSet<String>()
-        val parsedRecords = ArrayList<LinkedHashMap<String, String>>()
+    private fun openStreamingSourceInputStream(totalSize: Long): java.io.InputStream {
+        return object : java.io.InputStream() {
+            private var offset = 0L
+            private val oneByte = ByteArray(1)
+            private val direct = ByteBuffer.allocateDirect(64 * 1024)
 
-        BufferedReader(InputStreamReader(ByteArrayInputStream(bytes), StandardCharsets.UTF_8)).use { reader ->
-            var line = reader.readLine()
-            while (line != null && parsedRecords.size < 10_000) {
-                val trimmed = line.trim()
-                if (trimmed.isNotEmpty()) {
-                    try {
-                        if (trimmed.startsWith("{")) {
+            override fun read(): Int {
+                val r = read(oneByte, 0, 1)
+                return if (r == 1) (oneByte[0].toInt() and 0xFF) else -1
+            }
+
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                if (len == 0) return 0
+                if (offset >= totalSize) return -1
+                val chunk = minOf(len.toLong(), totalSize - offset, direct.capacity().toLong()).toInt()
+                direct.clear()
+                direct.limit(chunk)
+                val got = source.readAt(offset, direct)
+                if (got <= 0) return -1
+                direct.flip()
+                direct.get(b, off, got)
+                offset += got
+                return got
+            }
+        }
+    }
+
+    private class GrowableLongArray(initialCapacity: Int = 256) {
+        private var data = LongArray(initialCapacity)
+        var size: Int = 0
+            private set
+
+        fun add(value: Long) {
+            if (size == data.size) {
+                data = data.copyOf(data.size * 2)
+            }
+            data[size++] = value
+        }
+
+        fun toArray(): LongArray = data.copyOf(size)
+    }
+
+    private class GrowableIntArray(initialCapacity: Int = 256) {
+        private var data = IntArray(initialCapacity)
+        var size: Int = 0
+            private set
+
+        fun add(value: Int) {
+            if (size == data.size) {
+                data = data.copyOf(data.size * 2)
+            }
+            data[size++] = value
+        }
+
+        fun toArray(): IntArray = data.copyOf(size)
+    }
+
+    private class JsonLinesWindowedRowList(
+        private val source: ZeroCacheReadableSource,
+        private val lineOffsets: LongArray,
+        private val lineLengths: IntArray,
+        private val colList: List<String>
+    ) : AbstractList<List<String>>() {
+        companion object {
+            private const val BLOCK_ROWS = 128
+            private const val MAX_LINE_BYTES = 4 * 1024 * 1024
+        }
+
+        override val size: Int = lineOffsets.size
+
+        private val blockCache = object : LinkedHashMap<Int, List<List<String>>>(16, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, List<List<String>>>?): Boolean = size > 16
+        }
+
+        override fun get(index: Int): List<String> {
+            if (index !in 0 until size) throw IndexOutOfBoundsException("JSONL row $index out of 0 until $size")
+            val blockId = index / BLOCK_ROWS
+            val block = synchronized(blockCache) { blockCache[blockId] } ?: loadBlock(blockId).also {
+                synchronized(blockCache) { blockCache[blockId] = it }
+            }
+            val inBlock = index - blockId * BLOCK_ROWS
+            return block.getOrElse(inBlock) { List(colList.size) { "" } }
+        }
+
+        private fun loadBlock(blockId: Int): List<List<String>> {
+            val startRow = blockId * BLOCK_ROWS
+            val count = minOf(BLOCK_ROWS, size - startRow)
+            if (count <= 0) return emptyList()
+            val out = ArrayList<List<String>>(count)
+            val firstOff = lineOffsets[startRow]
+            val lastEnd = lineOffsets[startRow + count - 1] + lineLengths[startRow + count - 1].toLong()
+            val spanBytes = (lastEnd - firstOff).coerceAtLeast(0L)
+
+            if (spanBytes in 1L..(4L * 1024L * 1024L)) {
+                val direct = ByteBuffer.allocateDirect(spanBytes.toInt())
+                val got = try { source.readAt(firstOff, direct) } catch (_: Throwable) { 0 }
+                if (got > 0) {
+                    direct.flip()
+                    val chunk = ByteArray(got)
+                    direct.get(chunk)
+                    for (i in 0 until count) {
+                        val rel = (lineOffsets[startRow + i] - firstOff).toInt()
+                        val len = lineLengths[startRow + i].coerceAtMost(MAX_LINE_BYTES)
+                        if (rel >= 0 && len > 0 && rel + len <= chunk.size) {
+                            out.add(decodeJsonLine(String(chunk, rel, len, StandardCharsets.UTF_8)))
+                        } else {
+                            out.add(List(colList.size) { "" })
+                        }
+                    }
+                    return out
+                }
+            }
+
+            for (i in 0 until count) {
+                val len = lineLengths[startRow + i].coerceIn(0, MAX_LINE_BYTES)
+                if (len <= 0) {
+                    out.add(List(colList.size) { "" })
+                    continue
+                }
+                val direct = ByteBuffer.allocateDirect(len)
+                val got = try { source.readAt(lineOffsets[startRow + i], direct) } catch (_: Throwable) { 0 }
+                if (got <= 0) {
+                    out.add(List(colList.size) { "" })
+                } else {
+                    direct.flip()
+                    val raw = ByteArray(got)
+                    direct.get(raw)
+                    out.add(decodeJsonLine(String(raw, StandardCharsets.UTF_8)))
+                }
+            }
+            return out
+        }
+
+        private fun decodeJsonLine(rawLine: String): List<String> {
+            val trimmed = rawLine.trim()
+            if (trimmed.isEmpty()) return List(colList.size) { "" }
+            return try {
+                if (trimmed.startsWith("{")) {
+                    val obj = JSONObject(trimmed)
+                    colList.map { col ->
+                        val v = obj.opt(col)
+                        when {
+                            v == null -> ""
+                            v === JSONObject.NULL -> "NULL"
+                            else -> v.toString()
+                        }
+                    }
+                } else {
+                    List(colList.size) { idx -> if (idx == 0 && colList[0] == "_raw") trimmed else "" }
+                }
+            } catch (_: Throwable) {
+                List(colList.size) { "" }
+            }
+        }
+    }
+
+    private fun parseJsonLinesStreaming(totalFileSize: Long) {
+        val maxWindowedRows = 2_000_000
+        val maxSchemaSampleRows = 2_048
+        val maxColumns = 512
+        val columnsSet = LinkedHashSet<String>()
+        val offsets = GrowableLongArray(1024)
+        val lengths = GrowableIntArray(1024)
+
+        val bufSize = 64 * 1024
+        val direct = ByteBuffer.allocateDirect(bufSize)
+        val chunk = ByteArray(bufSize)
+        var filePos = 0L
+        var lineStart = 0L
+        var lineByteLen = 0
+        var hasNonWsOnLine = false
+        var firstNonWsByte = -1
+
+        fun acceptLine(startOff: Long, byteLen: Int) {
+            if (byteLen <= 0 || offsets.size >= maxWindowedRows) return
+            if (offsets.size < maxSchemaSampleRows && byteLen <= 4 * 1024 * 1024) {
+                val sampleBuf = ByteBuffer.allocateDirect(byteLen)
+                val got = try { source.readAt(startOff, sampleBuf) } catch (_: Throwable) { 0 }
+                if (got > 0) {
+                    sampleBuf.flip()
+                    val raw = ByteArray(got)
+                    sampleBuf.get(raw)
+                    val trimmed = String(raw, StandardCharsets.UTF_8).trim()
+                    if (trimmed.startsWith("{")) {
+                        try {
                             val obj = JSONObject(trimmed)
-                            val rowMap = LinkedHashMap<String, String>()
                             val keys = obj.keys()
-                            while (keys.hasNext()) {
-                                val k = keys.next()
+                            while (keys.hasNext() && columnsSet.size < maxColumns) {
+                                columnsSet.add(keys.next())
+                            }
+                            offsets.add(startOff)
+                            lengths.add(byteLen)
+                        } catch (_: Throwable) {}
+                        return
+                    }
+                }
+            }
+            offsets.add(startOff)
+            lengths.add(byteLen)
+        }
+
+        while (filePos < totalFileSize && offsets.size < maxWindowedRows) {
+            direct.clear()
+            val toRead = minOf(bufSize.toLong(), totalFileSize - filePos).toInt()
+            direct.limit(toRead)
+            val got = try { source.readAt(filePos, direct) } catch (_: Throwable) { -1 }
+            if (got <= 0) break
+            direct.flip()
+            direct.get(chunk, 0, got)
+            for (i in 0 until got) {
+                val b = chunk[i].toInt() and 0xFF
+                if (firstNonWsByte < 0 && b != ' '.code && b != '\t'.code && b != '\r'.code && b != '\n'.code) {
+                    firstNonWsByte = b
+                }
+                if (b == '\n'.code) {
+                    if (hasNonWsOnLine) {
+                        acceptLine(lineStart, lineByteLen)
+                        if (offsets.size >= maxWindowedRows) break
+                    }
+                    lineStart = filePos + i + 1L
+                    lineByteLen = 0
+                    hasNonWsOnLine = false
+                } else {
+                    if (b != ' '.code && b != '\t'.code && b != '\r'.code) {
+                        hasNonWsOnLine = true
+                    }
+                    if (lineByteLen < Int.MAX_VALUE - 1) {
+                        lineByteLen++
+                    }
+                }
+            }
+            filePos += got
+        }
+        if (hasNonWsOnLine && offsets.size < maxWindowedRows) {
+            acceptLine(lineStart, lineByteLen)
+        }
+
+        /* Fallback when a .jsonl/.ndjson file actually holds a single top-level JSON array "[{...}, ...]" */
+        if (columnsSet.isEmpty() && firstNonWsByte == '['.code) {
+            val arrayRecords = ArrayList<LinkedHashMap<String, String>>()
+            BufferedReader(InputStreamReader(openStreamingSourceInputStream(totalFileSize), StandardCharsets.UTF_8), 64 * 1024).use { reader ->
+                val text = reader.readText()
+                try {
+                    val arr = JSONArray(text.trim())
+                    for (i in 0 until minOf(arr.length(), 100_000)) {
+                        val elem = arr.optJSONObject(i) ?: continue
+                        val rowMap = LinkedHashMap<String, String>()
+                        val keys = elem.keys()
+                        while (keys.hasNext()) {
+                            val k = keys.next()
+                            if (columnsSet.size < maxColumns || k in columnsSet) {
                                 columnsSet.add(k)
-                                val v = obj.opt(k)
+                                val v = elem.opt(k)
                                 rowMap[k] = if (v == null || v === JSONObject.NULL) "NULL" else v.toString()
                             }
-                            if (rowMap.isNotEmpty()) parsedRecords.add(rowMap)
-                        } else if (trimmed.startsWith("[")) {
-                            val arr = JSONArray(trimmed)
-                            for (i in 0 until minOf(arr.length(), 10_000 - parsedRecords.size)) {
-                                val elem = arr.optJSONObject(i)
-                                if (elem != null) {
-                                    val rowMap = LinkedHashMap<String, String>()
-                                    val keys = elem.keys()
-                                    while (keys.hasNext()) {
-                                        val k = keys.next()
-                                        columnsSet.add(k)
-                                        val v = elem.opt(k)
-                                        rowMap[k] = if (v == null || v === JSONObject.NULL) "NULL" else v.toString()
-                                    }
-                                    if (rowMap.isNotEmpty()) parsedRecords.add(rowMap)
-                                }
-                            }
                         }
-                    } catch (_: Throwable) {}
-                }
-                line = reader.readLine()
+                        if (rowMap.isNotEmpty()) arrayRecords.add(rowMap)
+                    }
+                } catch (_: Throwable) {}
+            }
+            if (columnsSet.isNotEmpty() && arrayRecords.isNotEmpty()) {
+                val colList = columnsSet.toList()
+                val rows = arrayRecords.map { rec -> colList.map { col -> rec[col] ?: "" } }
+                tables.add(InMemoryTable("JSONL Records (${rows.size})", colList, rows))
+                return
             }
         }
 
-        if (columnsSet.isEmpty() || parsedRecords.isEmpty()) {
+        if (columnsSet.isEmpty() || offsets.size == 0) {
             lastErrorMsg = "JSONL/NDJSON file contains no valid JSON object records."
             return
         }
 
         val colList = columnsSet.toList()
-        val rows = parsedRecords.map { rec -> colList.map { col -> rec[col] ?: "" } }
-        tables.add(InMemoryTable("JSONL Records (${rows.size})", colList, rows))
+        val windowedRows = JsonLinesWindowedRowList(
+            source = source,
+            lineOffsets = offsets.toArray(),
+            lineLengths = lengths.toArray(),
+            colList = colList
+        )
+        tables.add(InMemoryTable("JSONL Records (${windowedRows.size})", colList, windowedRows))
     }
 
-    private fun parseBsonDocuments(bytes: ByteArray) {
-        val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+    private class BsonWindowedRowList(
+        private val source: ZeroCacheReadableSource,
+        private val docOffsets: LongArray,
+        private val docLengths: IntArray,
+        private val colList: List<String>
+    ) : AbstractList<List<String>>() {
+        companion object {
+            private const val BLOCK_ROWS = 128
+
+            fun decodeBsonDocumentFields(
+                bytes: ByteArray,
+                bb: ByteBuffer,
+                baseOffset: Int,
+                docLen: Int,
+                isoFmt: SimpleDateFormat,
+                columnsOut: LinkedHashSet<String>?,
+                maxColumns: Int = 512
+            ): Map<String, String> {
+                val rowMap = LinkedHashMap<String, String>()
+                var pos = baseOffset + 4
+                val docEnd = baseOffset + docLen - 1
+                if (docEnd >= bytes.size || bytes[docEnd].toInt() != 0) return rowMap
+
+                while (pos < docEnd) {
+                    val elemType = bytes[pos++].toInt() and 0xFF
+                    if (elemType == 0) break
+                    val nameStart = pos
+                    while (pos < docEnd && bytes[pos].toInt() != 0) pos++
+                    if (pos >= docEnd) break
+                    val keyName = String(bytes, nameStart, pos - nameStart, StandardCharsets.UTF_8)
+                    pos++
+
+                    val valueStr: String = when (elemType) {
+                        0x01 -> {
+                            if (pos + 8 > docEnd) break
+                            val d = bb.getDouble(pos)
+                            pos += 8
+                            d.toString()
+                        }
+                        0x02, 0x0D, 0x0E -> {
+                            if (pos + 4 > docEnd) break
+                            val sLen = bb.getInt(pos)
+                            pos += 4
+                            if (sLen < 1 || pos + sLen > docEnd) break
+                            val s = String(bytes, pos, sLen - 1, StandardCharsets.UTF_8)
+                            pos += sLen
+                            s
+                        }
+                        0x03, 0x04 -> {
+                            if (pos + 4 > docEnd) break
+                            val subLen = bb.getInt(pos)
+                            if (subLen < 5 || pos + subLen > docEnd) break
+                            pos += subLen
+                            if (elemType == 0x03) "{Object}" else "[Array]"
+                        }
+                        0x05 -> {
+                            if (pos + 5 > docEnd) break
+                            val bLen = bb.getInt(pos)
+                            if (bLen < 0 || pos + 5 + bLen > docEnd) break
+                            pos += 5 + bLen
+                            "[BLOB $bLen B]"
+                        }
+                        0x06 -> "undefined"
+                        0x07 -> {
+                            if (pos + 12 > docEnd) break
+                            val hexSb = StringBuilder(24)
+                            for (k in 0 until 12) {
+                                hexSb.append(String.format(Locale.US, "%02x", bytes[pos + k].toInt() and 0xFF))
+                            }
+                            pos += 12
+                            hexSb.toString()
+                        }
+                        0x08 -> {
+                            if (pos + 1 > docEnd) break
+                            val b = bytes[pos++].toInt() != 0
+                            if (b) "true" else "false"
+                        }
+                        0x09 -> {
+                            if (pos + 8 > docEnd) break
+                            val ms = bb.getLong(pos)
+                            pos += 8
+                            isoFmt.format(Date(ms))
+                        }
+                        0x0A -> "NULL"
+                        0x0B -> {
+                            val patStart = pos
+                            while (pos < docEnd && bytes[pos].toInt() != 0) pos++
+                            if (pos >= docEnd) break
+                            val pattern = String(bytes, patStart, pos - patStart, StandardCharsets.UTF_8)
+                            pos++
+                            val optStart = pos
+                            while (pos < docEnd && bytes[pos].toInt() != 0) pos++
+                            if (pos >= docEnd) break
+                            val opts = String(bytes, optStart, pos - optStart, StandardCharsets.UTF_8)
+                            pos++
+                            "/$pattern/$opts"
+                        }
+                        0x0C -> {
+                            if (pos + 4 > docEnd) break
+                            val sLen = bb.getInt(pos)
+                            pos += 4
+                            if (sLen < 1 || pos + sLen + 12 > docEnd) break
+                            val ns = String(bytes, pos, sLen - 1, StandardCharsets.UTF_8)
+                            pos += sLen + 12
+                            "DBPointer($ns)"
+                        }
+                        0x0F -> {
+                            if (pos + 4 > docEnd) break
+                            val scopedLen = bb.getInt(pos)
+                            if (scopedLen < 14 || pos + scopedLen > docEnd) break
+                            val sLen = bb.getInt(pos + 4)
+                            val codeStr = if (sLen >= 1 && 8 + sLen <= scopedLen) {
+                                String(bytes, pos + 8, sLen - 1, StandardCharsets.UTF_8)
+                            } else "{Code}"
+                            pos += scopedLen
+                            codeStr
+                        }
+                        0x10 -> {
+                            if (pos + 4 > docEnd) break
+                            val v = bb.getInt(pos)
+                            pos += 4
+                            v.toString()
+                        }
+                        0x11 -> {
+                            if (pos + 8 > docEnd) break
+                            val inc = bb.getInt(pos).toLong() and 0xFFFFFFFFL
+                            val sec = bb.getInt(pos + 4).toLong() and 0xFFFFFFFFL
+                            pos += 8
+                            "Timestamp($sec, $inc)"
+                        }
+                        0x12 -> {
+                            if (pos + 8 > docEnd) break
+                            val v = bb.getLong(pos)
+                            pos += 8
+                            v.toString()
+                        }
+                        0x13 -> {
+                            if (pos + 16 > docEnd) break
+                            val lo = bb.getLong(pos)
+                            val hi = bb.getLong(pos + 8)
+                            pos += 16
+                            formatBsonDecimal128(lo, hi)
+                        }
+                        0xFF -> "MinKey"
+                        0x7F -> "MaxKey"
+                        else -> break
+                    }
+
+                    if (keyName.isNotEmpty()) {
+                        if (columnsOut != null && columnsOut.size < maxColumns) {
+                            columnsOut.add(keyName)
+                        }
+                        if (columnsOut == null) {
+                            rowMap[keyName] = valueStr
+                        }
+                    }
+                }
+                return rowMap
+            }
+
+            private fun formatBsonDecimal128(lo: Long, hi: Long): String {
+                val sign = (hi ushr 63) != 0L
+                val comb = ((hi ushr 58) and 0x1FL).toInt()
+                if (comb == 0x1F) return "NaN"
+                if (comb == 0x1E) return if (sign) "-Infinity" else "Infinity"
+                val isTwoBit = (comb and 0x18) == 0x18
+                if (isTwoBit) {
+                    return if (sign) "-0" else "0"
+                }
+                val expBiased = ((hi ushr 49) and 0x3FFFL).toInt()
+                val exp = expBiased - 6176
+                val sigHi = hi and 0x0001FFFFFFFFFFFFL
+                val sig = (java.math.BigInteger.valueOf(sigHi).shiftLeft(64))
+                    .or(java.math.BigInteger.valueOf(lo).and(java.math.BigInteger("FFFFFFFFFFFFFFFF", 16)))
+                val bd = java.math.BigDecimal(if (sign) sig.negate() else sig, -exp)
+                return bd.stripTrailingZeros().toPlainString()
+            }
+        }
+
+        override val size: Int = docOffsets.size
+
+        private val blockCache = object : LinkedHashMap<Int, List<List<String>>>(16, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, List<List<String>>>?): Boolean = size > 16
+        }
+
+        override fun get(index: Int): List<String> {
+            if (index !in 0 until size) throw IndexOutOfBoundsException("BSON row $index out of 0 until $size")
+            val blockId = index / BLOCK_ROWS
+            val block = synchronized(blockCache) { blockCache[blockId] } ?: loadBlock(blockId).also {
+                synchronized(blockCache) { blockCache[blockId] = it }
+            }
+            val inBlock = index - blockId * BLOCK_ROWS
+            return block.getOrElse(inBlock) { List(colList.size) { "" } }
+        }
+
+        private fun loadBlock(blockId: Int): List<List<String>> {
+            val startRow = blockId * BLOCK_ROWS
+            val count = minOf(BLOCK_ROWS, size - startRow)
+            if (count <= 0) return emptyList()
+            val isoFmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).apply {
+                timeZone = TimeZone.getTimeZone("UTC")
+            }
+            val out = ArrayList<List<String>>(count)
+            val firstOff = docOffsets[startRow]
+            val lastEnd = docOffsets[startRow + count - 1] + docLengths[startRow + count - 1].toLong()
+            val spanBytes = (lastEnd - firstOff).coerceAtLeast(0L)
+
+            if (spanBytes in 5L..(4L * 1024L * 1024L)) {
+                val direct = ByteBuffer.allocateDirect(spanBytes.toInt())
+                val got = try { source.readAt(firstOff, direct) } catch (_: Throwable) { 0 }
+                if (got > 0) {
+                    direct.flip()
+                    val chunk = ByteArray(got)
+                    direct.get(chunk)
+                    val bb = ByteBuffer.wrap(chunk).order(ByteOrder.LITTLE_ENDIAN)
+                    for (i in 0 until count) {
+                        val rel = (docOffsets[startRow + i] - firstOff).toInt()
+                        val len = docLengths[startRow + i]
+                        if (rel >= 0 && len >= 5 && rel + len <= chunk.size) {
+                            val rowMap = decodeBsonDocumentFields(chunk, bb, rel, len, isoFmt, columnsOut = null)
+                            out.add(colList.map { c -> rowMap[c] ?: "" })
+                        } else {
+                            out.add(List(colList.size) { "" })
+                        }
+                    }
+                    return out
+                }
+            }
+
+            for (i in 0 until count) {
+                val len = docLengths[startRow + i]
+                if (len < 5 || len > 16 * 1024 * 1024) {
+                    out.add(List(colList.size) { "" })
+                    continue
+                }
+                val direct = ByteBuffer.allocateDirect(len)
+                val got = try { source.readAt(docOffsets[startRow + i], direct) } catch (_: Throwable) { 0 }
+                if (got < len) {
+                    out.add(List(colList.size) { "" })
+                } else {
+                    direct.flip()
+                    val bytes = ByteArray(len)
+                    direct.get(bytes)
+                    val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+                    val rowMap = decodeBsonDocumentFields(bytes, bb, 0, len, isoFmt, columnsOut = null)
+                    out.add(colList.map { c -> rowMap[c] ?: "" })
+                }
+            }
+            return out
+        }
+    }
+
+    private fun parseBsonDocumentsStreaming(totalFileSize: Long) {
+        val maxWindowedDocs = 2_000_000
+        val maxSchemaSampleDocs = 2_048
         val columnsSet = LinkedHashSet<String>()
-        val records = ArrayList<LinkedHashMap<String, String>>()
+        val offsets = GrowableLongArray(1024)
+        val lengths = GrowableIntArray(1024)
         val isoFmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).apply {
             timeZone = TimeZone.getTimeZone("UTC")
         }
+        val lenBuf = ByteBuffer.allocateDirect(4).order(ByteOrder.LITTLE_ENDIAN)
+        var scratchDirect: ByteBuffer? = null
+        var scratchBytes: ByteArray? = null
 
-        var docStart = 0
-        while (docStart + 5 <= bytes.size && records.size < 10_000) {
-            val docLen = bb.getInt(docStart)
-            if (docLen < 5 || docStart + docLen > bytes.size || bytes[docStart + docLen - 1].toInt() != 0) break
+        var docOffset = 0L
+        while (docOffset + 5L <= totalFileSize && offsets.size < maxWindowedDocs) {
+            lenBuf.clear()
+            if (source.readAt(docOffset, lenBuf) < 4) break
+            lenBuf.flip()
+            val docLen = lenBuf.getInt(0)
+            if (docLen < 5 || docLen > 16 * 1024 * 1024 || docOffset + docLen.toLong() > totalFileSize) break
 
-            val rowMap = LinkedHashMap<String, String>()
-            var pos = docStart + 4
-            val docEnd = docStart + docLen - 1
-
-            while (pos < docEnd) {
-                val elemType = bytes[pos++].toInt() and 0xFF
-                if (elemType == 0) break
-                val nameStart = pos
-                while (pos < docEnd && bytes[pos].toInt() != 0) pos++
-                if (pos >= docEnd) break
-                val keyName = String(bytes, nameStart, pos - nameStart, StandardCharsets.UTF_8)
-                pos++
-
-                val valueStr: String = when (elemType) {
-                    0x01 -> {
-                        if (pos + 8 > docEnd) break
-                        val d = bb.getDouble(pos)
-                        pos += 8
-                        d.toString()
+            if (offsets.size < maxSchemaSampleDocs) {
+                val dBuf = if (scratchDirect != null && scratchDirect.capacity() >= docLen) {
+                    scratchDirect.clear()
+                    scratchDirect.limit(docLen)
+                    scratchDirect
+                } else {
+                    ByteBuffer.allocateDirect(maxOf(docLen, 64 * 1024)).also {
+                        scratchDirect = it
+                        it.limit(docLen)
                     }
-                    0x02, 0x0D, 0x0E -> {
-                        if (pos + 4 > docEnd) break
-                        val sLen = bb.getInt(pos)
-                        pos += 4
-                        if (sLen < 1 || pos + sLen > docEnd) break
-                        val s = String(bytes, pos, sLen - 1, StandardCharsets.UTF_8)
-                        pos += sLen
-                        s
-                    }
-                    0x03, 0x04 -> {
-                        if (pos + 4 > docEnd) break
-                        val subLen = bb.getInt(pos)
-                        if (subLen < 5 || pos + subLen > docEnd) break
-                        pos += subLen
-                        if (elemType == 0x03) "{Object}" else "[Array]"
-                    }
-                    0x05 -> {
-                        if (pos + 5 > docEnd) break
-                        val bLen = bb.getInt(pos)
-                        pos += 5 + bLen.coerceAtLeast(0)
-                        "[BLOB $bLen B]"
-                    }
-                    0x07 -> {
-                        if (pos + 12 > docEnd) break
-                        val hexSb = StringBuilder(24)
-                        for (k in 0 until 12) {
-                            hexSb.append(String.format(Locale.US, "%02x", bytes[pos + k].toInt() and 0xFF))
-                        }
-                        pos += 12
-                        hexSb.toString()
-                    }
-                    0x08 -> {
-                        if (pos + 1 > docEnd) break
-                        val b = bytes[pos++].toInt() != 0
-                        if (b) "true" else "false"
-                    }
-                    0x09 -> {
-                        if (pos + 8 > docEnd) break
-                        val ms = bb.getLong(pos)
-                        pos += 8
-                        isoFmt.format(Date(ms))
-                    }
-                    0x0A -> "NULL"
-                    0x10 -> {
-                        if (pos + 4 > docEnd) break
-                        val v = bb.getInt(pos)
-                        pos += 4
-                        v.toString()
-                    }
-                    0x11, 0x12 -> {
-                        if (pos + 8 > docEnd) break
-                        val v = bb.getLong(pos)
-                        pos += 8
-                        v.toString()
-                    }
-                    else -> break
                 }
-
-                if (keyName.isNotEmpty()) {
-                    columnsSet.add(keyName)
-                    rowMap[keyName] = valueStr
+                val got = source.readAt(docOffset, dBuf)
+                if (got < docLen) break
+                dBuf.flip()
+                val arr = if (scratchBytes != null && scratchBytes.size >= docLen) {
+                    scratchBytes
+                } else {
+                    ByteArray(maxOf(docLen, 64 * 1024)).also { scratchBytes = it }
                 }
+                dBuf.get(arr, 0, docLen)
+                if (arr[docLen - 1].toInt() != 0) break
+                val bb = ByteBuffer.wrap(arr, 0, docLen).order(ByteOrder.LITTLE_ENDIAN)
+                BsonWindowedRowList.decodeBsonDocumentFields(arr, bb, 0, docLen, isoFmt, columnsOut = columnsSet)
             }
-
-            if (rowMap.isNotEmpty()) {
-                records.add(rowMap)
-            }
-            docStart += docLen
+            offsets.add(docOffset)
+            lengths.add(docLen)
+            docOffset += docLen.toLong()
         }
 
-        if (columnsSet.isEmpty() || records.isEmpty()) {
+        if (columnsSet.isEmpty() || offsets.size == 0) {
             lastErrorMsg = "BSON file is empty or contains no valid BSON documents."
             return
         }
 
         val colList = columnsSet.toList()
-        val rows = records.map { rec -> colList.map { c -> rec[c] ?: "" } }
-        tables.add(InMemoryTable("BSON Collection (${rows.size})", colList, rows))
+        val windowedRows = BsonWindowedRowList(
+            source = source,
+            docOffsets = offsets.toArray(),
+            docLengths = lengths.toArray(),
+            colList = colList
+        )
+        tables.add(InMemoryTable("BSON Collection (${windowedRows.size})", colList, windowedRows))
     }
 
     private class ParquetRowList(private val reader: ParquetReader) : AbstractList<List<String>>() {
@@ -880,10 +1468,10 @@ class ColumnarAndNoSqlDatabaseSession(
         }
     }
 
-    private fun parseRealm(bytes: ByteArray) {
-        val parsed = RealmReader.parse(bytes)
+    private fun parseRealm(probeBytes: ByteArray) {
+        val parsed = RealmReader.parse(source)
         if (parsed == null || parsed.tables.isEmpty()) {
-            lastErrorMsg = if (bytes.size >= 4096 && !RealmReader.isRealmHeader(bytes)) {
+            lastErrorMsg = if (source.size >= 4096L && !RealmReader.isRealmHeader(probeBytes)) {
                 "UNSUPPORTED_ENCRYPTION: Password decryption for encrypted Realm databases is not supported in this version."
             } else {
                 "Realm database header or group structure is invalid."
@@ -897,8 +1485,7 @@ class ColumnarAndNoSqlDatabaseSession(
 }
 
 /*
- * Clean-Room read-only inspector for Microsoft Access Jet 3.x / Jet 4.0 (.mdb) and ACE 12/14/16 (.accdb)
- * databases without using closed Microsoft ACE drivers.
+ * Unavailable fallback session when the GPL-isolated Microsoft Access (`.mdb` / `.accdb`) engine is not bundled.
  */
 private class UnavailableGplDatabaseSession(
     pfd: ParcelFileDescriptor,
@@ -980,7 +1567,9 @@ internal data class TableMeta(
     val name: String,
     val isView: Boolean,
     val columns: List<String>,
-    val rowCount: Long
+    val rowCount: Long,
+    val hasRowId: Boolean = false,
+    val contiguousMinRowId: Long? = null
 )
 
 internal data class SessionStateSnapshot(
@@ -1021,6 +1610,19 @@ class SqliteDatabaseSession(
     private val metadataExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "sqlite-meta-loader").apply { isDaemon = true }
     }
+
+    private val rowWindowLock = Any()
+    private var cachedWindowToken: Long = -1L
+    private var cachedWindowStart: Long = -1L
+    private var cachedWindowRows: List<List<String>> = emptyList()
+    /* WAL-consistent sparse _rowid_ milestone array (milestone[k] = _rowid_ at rank k * SQL_MILESTONE_STRIDE) */
+    private var sqlMilestoneRowIds: LongArray = LongArray(0)
+    private var sqlMilestoneCount: Int = 0
+    private var sqlMilestoneExhausted: Boolean = false
+    private var walHeaderDetected: Boolean = false
+    private var providedWalPfd: ParcelFileDescriptor? = null
+    private var walApplied: Boolean = false
+    private var activeTempWalFile: File? = null
 
     override val isSchemaTrustedStatus: Boolean = false
 
@@ -1072,6 +1674,11 @@ class SqliteDatabaseSession(
                     throw IllegalArgumentException("Failed to read SQLite schema: ${e.message}", e)
                 }
             } else if (pfd != null) {
+                val hdr24 = ByteArray(24)
+                val hdrRead = try { android.system.Os.pread(pfd.fileDescriptor, hdr24, 0, hdr24.size, 0L) } catch (_: Throwable) { 0 }
+                if (hdrRead >= 20 && ((hdr24[18].toInt() and 0xFF) == 2 || (hdr24[19].toInt() and 0xFF) == 2)) {
+                    walHeaderDetected = true
+                }
                 var openedConn: SqliteDbConnection? = null
                 var directOpenError: Throwable? = null
 
@@ -1195,7 +1802,8 @@ class SqliteDatabaseSession(
     }
 
     companion object {
-        private const val FAST_ROWID_PAGINATION_THRESHOLD = 50_000
+        private const val CELL_CACHE_WINDOW_ROWS = 128
+        private const val SQL_MILESTONE_STRIDE = 4096L
         fun escapeIdentifier(name: String): String = "\"" + name.replace("\"", "\"\"") + "\""
     }
 
@@ -1272,6 +1880,73 @@ class SqliteDatabaseSession(
         return published
     }
 
+    private fun appendSqlMilestoneLocked(rowid: Long) {
+        if (sqlMilestoneCount == sqlMilestoneRowIds.size) {
+            val nextCap = if (sqlMilestoneRowIds.isEmpty()) 64 else sqlMilestoneRowIds.size * 2
+            sqlMilestoneRowIds = sqlMilestoneRowIds.copyOf(nextCap)
+        }
+        sqlMilestoneRowIds[sqlMilestoneCount++] = rowid
+    }
+
+    private fun resolveWalConsistentMilestone(
+        conn: SqliteDbConnection,
+        escapedTable: String,
+        targetSlot: Int
+    ): Pair<Long, Long>? {
+        val startCount: Int
+        val lastKnownRowId: Long
+        synchronized(rowWindowLock) {
+            if (sqlMilestoneCount == 0) return null
+            if (targetSlot < sqlMilestoneCount) {
+                return (targetSlot.toLong() * SQL_MILESTONE_STRIDE) to sqlMilestoneRowIds[targetSlot]
+            }
+            if (sqlMilestoneExhausted) {
+                val last = sqlMilestoneCount - 1
+                return (last.toLong() * SQL_MILESTONE_STRIDE) to sqlMilestoneRowIds[last]
+            }
+            startCount = sqlMilestoneCount
+            lastKnownRowId = sqlMilestoneRowIds[startCount - 1]
+        }
+
+        /* Advance WAL-consistent key-only cursor via C-engine index hops (1 JNI row per 4,096 keys) */
+        val newlyDiscovered = ArrayList<Long>()
+        var needed = targetSlot - startCount + 1
+        var curRowId = lastKnownRowId
+        var hitEnd = false
+        while (needed > 0) {
+            var nextMilestone: Long? = null
+            conn.query(
+                "SELECT _rowid_ FROM $escapedTable WHERE _rowid_ > $curRowId ORDER BY _rowid_ ASC LIMIT 1 OFFSET ${SQL_MILESTONE_STRIDE - 1L};"
+            ).use { kc ->
+                if (kc.moveToFirst()) {
+                    nextMilestone = kc.getLong(0)
+                }
+            }
+            val found = nextMilestone
+            if (found == null) {
+                hitEnd = true
+                break
+            }
+            newlyDiscovered.add(found)
+            curRowId = found
+            needed--
+        }
+
+        synchronized(rowWindowLock) {
+            if (sqlMilestoneCount == startCount) {
+                for (id in newlyDiscovered) {
+                    appendSqlMilestoneLocked(id)
+                }
+                if (hitEnd) {
+                    sqlMilestoneExhausted = true
+                }
+            }
+            if (sqlMilestoneCount == 0) return null
+            val chosen = minOf(targetSlot, sqlMilestoneCount - 1)
+            return (chosen.toLong() * SQL_MILESTONE_STRIDE) to sqlMilestoneRowIds[chosen]
+        }
+    }
+
     private fun openRangeCursor(
         conn: SqliteDbConnection,
         meta: TableMeta,
@@ -1279,12 +1954,42 @@ class SqliteDatabaseSession(
         limitCount: Int
     ): SqliteCursor {
         val escaped = escapeIdentifier(meta.name)
-        return conn.query("SELECT * FROM $escaped LIMIT $limitCount OFFSET $offsetRow;")
+        val safeOffset = offsetRow.coerceAtLeast(0L)
+        if (meta.contiguousMinRowId != null) {
+            val targetRowId = meta.contiguousMinRowId + safeOffset
+            return conn.query("SELECT * FROM $escaped WHERE _rowid_ >= $targetRowId LIMIT $limitCount;")
+        }
+        /* In isolated :render (SqliteConnection), LIMIT/OFFSET delegates to SqliteReader's sparse
+         * LeafMilestoneIndex (O(P_leaf / 64) memory, <= 64 leaf-header hops per seek). */
+        if (conn is SqliteConnection) {
+            return conn.query("SELECT * FROM $escaped LIMIT $limitCount OFFSET $safeOffset;")
+        }
+        if (meta.hasRowId) {
+            val targetSlot = (safeOffset / SQL_MILESTONE_STRIDE).toInt().coerceAtLeast(0)
+            val milestone = resolveWalConsistentMilestone(conn, escaped, targetSlot)
+            if (milestone != null) {
+                val deltaOffset = (safeOffset - milestone.first).coerceAtLeast(0L)
+                return if (deltaOffset == 0L) {
+                    conn.query("SELECT * FROM $escaped WHERE _rowid_ >= ${milestone.second} ORDER BY _rowid_ ASC LIMIT $limitCount;")
+                } else {
+                    conn.query("SELECT * FROM $escaped WHERE _rowid_ >= ${milestone.second} ORDER BY _rowid_ ASC LIMIT $limitCount OFFSET $deltaOffset;")
+                }
+            }
+        }
+        return conn.query("SELECT * FROM $escaped LIMIT $limitCount OFFSET $safeOffset;")
     }
 
     private fun scheduleTableMetaLoad(targetIndex: Int) {
         val tokenToLoad: Long
         val listenerToNotify: Runnable?
+        synchronized(rowWindowLock) {
+            cachedWindowToken = -1L
+            cachedWindowStart = -1L
+            cachedWindowRows = emptyList()
+            sqlMilestoneRowIds = LongArray(0)
+            sqlMilestoneCount = 0
+            sqlMilestoneExhausted = false
+        }
         synchronized(stateLock) {
             if (isClosed || targetIndex !in tables.indices) return
             activeTableIdx = targetIndex
@@ -1315,6 +2020,8 @@ class SqliteDatabaseSession(
 
         var isView = false
         var count = 0L
+        var hasRowId = false
+        var contiguousMinRowId: Long? = null
         val cols = mutableListOf<String>()
         var errorOccurred = false
         var errorText: String? = null
@@ -1350,25 +2057,52 @@ class SqliteDatabaseSession(
                 }
 
                 if (cols.isEmpty()) {
-                    throw IllegalStateException("Не удалось прочитать схему таблицы \"$tableName\"")
+                    throw IllegalStateException("Failed to read schema for table \"$tableName\"")
                 }
 
-                conn.query("SELECT COUNT(*) FROM ${escapeIdentifier(tableName)};").use { c ->
+                val escaped = escapeIdentifier(tableName)
+                conn.query("SELECT COUNT(*) FROM $escaped;").use { c ->
                     if (c.moveToFirst()) {
                         count = c.getLong(0)
                     } else {
-                        throw IllegalStateException("Не удалось получить количество строк таблицы \"$tableName\"")
+                        throw IllegalStateException("Failed to count rows in table \"$tableName\"")
                     }
+                }
+
+                if (!isView && count > 0L && cols.none { it.equals("_rowid_", ignoreCase = true) }) {
+                    try {
+                        conn.query("SELECT MIN(_rowid_), MAX(_rowid_) FROM $escaped;").use { c ->
+                            if (c.moveToFirst() && c.getType(0) == SqliteFieldType.INTEGER && c.getType(1) == SqliteFieldType.INTEGER) {
+                                val minId = c.getLong(0)
+                                val maxId = c.getLong(1)
+                                hasRowId = true
+                                if (maxId >= minId && (maxId - minId + 1L) == count) {
+                                    contiguousMinRowId = minId
+                                } else {
+                                    synchronized(rowWindowLock) {
+                                        sqlMilestoneRowIds = LongArray(64)
+                                        sqlMilestoneRowIds[0] = minId
+                                        sqlMilestoneCount = 1
+                                        sqlMilestoneExhausted = count <= SQL_MILESTONE_STRIDE
+                                    }
+                                }
+                            }
+                        }
+                    } catch (_: Exception) {}
                 }
             }
         } catch (_: StaleTableOperationException) {
             return
         } catch (e: Exception) {
             errorOccurred = true
-            errorText = "Не удалось прочитать схему таблицы \"$tableName\": ${e.message}"
+            errorText = "Failed to read schema for table \"$tableName\": ${e.message}"
         }
 
-        val meta = if (!errorOccurred) TableMeta(tableName, isView, cols, count) else null
+        val meta = if (!errorOccurred) {
+            TableMeta(tableName, isView, cols, count, hasRowId, contiguousMinRowId)
+        } else {
+            null
+        }
 
         val listenerToNotify: Runnable?
         val shouldNotify = synchronized(stateLock) {
@@ -1506,29 +2240,53 @@ class SqliteDatabaseSession(
         val meta = snap.meta ?: throw IllegalStateException("Table metadata is unavailable")
         if (row < 0 || row >= meta.rowCount || col < 0 || col >= meta.columns.size) return ""
 
+        synchronized(rowWindowLock) {
+            if (cachedWindowToken == snap.token &&
+                row.toLong() >= cachedWindowStart &&
+                row.toLong() < cachedWindowStart + cachedWindowRows.size
+            ) {
+                val cachedRow = cachedWindowRows[(row.toLong() - cachedWindowStart).toInt()]
+                if (col < cachedRow.size) return cachedRow[col]
+            }
+        }
+
+        val blockStart = (row.toLong() / CELL_CACHE_WINDOW_ROWS) * CELL_CACHE_WINDOW_ROWS
+        val blockLimit = minOf(CELL_CACHE_WINDOW_ROWS.toLong(), meta.rowCount - blockStart).toInt().coerceAtLeast(1)
         val tableName = meta.name
         return try {
-            withActiveConnection(snap.token, snap.tableIndex) { conn ->
-                openRangeCursor(conn, meta, row.toLong(), 1).use { c ->
-                    if (synchronized(stateLock) { activeTableToken != snap.token || activeTableIdx != snap.tableIndex || isClosed }) {
-                        return ""
-                    }
-                    if (c.moveToFirst() && col < c.columnCount) {
-                        val formatted = formatCursorValue(c, col)
+            val fetchedRows = withActiveConnection(snap.token, snap.tableIndex) { conn ->
+                val out = ArrayList<List<String>>(blockLimit)
+                openRangeCursor(conn, meta, blockStart, blockLimit).use { c ->
+                    while (c.moveToNext()) {
                         if (synchronized(stateLock) { activeTableToken != snap.token || activeTableIdx != snap.tableIndex || isClosed }) {
-                            ""
-                        } else {
-                            formatted
+                            return ""
                         }
-                    } else {
-                        throw IllegalStateException("Row $row is missing from cursor of table \"$tableName\"")
+                        val rowVals = ArrayList<String>(c.columnCount)
+                        for (cIdx in 0 until c.columnCount) {
+                            rowVals.add(formatCursorValue(c, cIdx))
+                        }
+                        out.add(rowVals)
                     }
                 }
+                out
             }
+            if (synchronized(stateLock) { activeTableToken != snap.token || activeTableIdx != snap.tableIndex || isClosed }) {
+                return ""
+            }
+            val relIdx = (row.toLong() - blockStart).toInt()
+            if (relIdx !in fetchedRows.indices || col >= fetchedRows[relIdx].size) {
+                throw IllegalStateException("Row $row is missing from cursor of table \"$tableName\"")
+            }
+            synchronized(rowWindowLock) {
+                cachedWindowToken = snap.token
+                cachedWindowStart = blockStart
+                cachedWindowRows = fetchedRows
+            }
+            fetchedRows[relIdx][col]
         } catch (_: StaleTableOperationException) {
             ""
         } catch (e: Exception) {
-            val errorMsg = "Не удалось прочитать ячейку [$row, $col] таблицы \"$tableName\": ${e.message}"
+            val errorMsg = "Failed to read cell [$row, $col] in table \"$tableName\": ${e.message}"
             val isCurrent = publishQueryErrorIfCurrent(snap.token, snap.tableIndex, errorMsg)
             if (!isCurrent) return ""
             throw IllegalArgumentException(errorMsg, e)
@@ -1585,7 +2343,7 @@ class SqliteDatabaseSession(
         } catch (_: StaleTableOperationException) {
             ""
         } catch (e: Exception) {
-            val errorMsg = "Не удалось прочитать диапазон таблицы \"$tableName\": ${e.message}"
+            val errorMsg = "Failed to read cell range in table \"$tableName\": ${e.message}"
             val isCurrent = publishQueryErrorIfCurrent(snap.token, snap.tableIndex, errorMsg)
             if (!isCurrent) return ""
             throw IllegalArgumentException(errorMsg, e)
@@ -1630,12 +2388,17 @@ class SqliteDatabaseSession(
             if (synchronized(stateLock) { activeTableToken != snap.token || activeTableIdx != snap.tableIndex || isClosed }) {
                 emptyList()
             } else {
+                synchronized(rowWindowLock) {
+                    cachedWindowToken = snap.token
+                    cachedWindowStart = safeOffset
+                    cachedWindowRows = result
+                }
                 result
             }
         } catch (_: StaleTableOperationException) {
             emptyList()
         } catch (e: Exception) {
-            val errorMsg = "Не удалось прочитать строки таблицы \"$tableName\": ${e.message}"
+            val errorMsg = "Failed to fetch rows from table \"$tableName\": ${e.message}"
             val isCurrent = publishQueryErrorIfCurrent(snap.token, snap.tableIndex, errorMsg)
             if (!isCurrent) return emptyList()
             throw IllegalArgumentException(errorMsg, e)
@@ -1768,7 +2531,7 @@ class SqliteDatabaseSession(
             } catch (_: StaleTableOperationException) {
                 return
             } catch (e: Exception) {
-                val errorMsg = "Не удалось прочитать строки таблицы \"${metaSnap.name}\": ${e.message}"
+                val errorMsg = "Failed to render rows from table \"${metaSnap.name}\": ${e.message}"
                 publishQueryErrorIfCurrent(snap.token, snap.tableIndex, errorMsg)
                 val canvas = Canvas(bitmap)
                 canvas.drawColor(if (isLightTheme) LIGHT_SHEET_BG_COLOR else DARK_SHEET_BG_COLOR)
@@ -1867,13 +2630,123 @@ class SqliteDatabaseSession(
         canvas.drawLine(0f, headerHeight, headerWidth, headerHeight, paintGrid)
     }
 
-    override fun renderTile(key: PackedTileKey, bitmap: Bitmap) {
-        renderTile(key.zoom, key.x, key.y, 1000, bitmap)
+
+    override fun getMissingResources(): List<String> = synchronized(stateLock) {
+        if (!isClosed && pfd != null && walHeaderDetected && !walApplied && (dbConn is SqliteConnection || activeTempFile != null)) {
+            listOf("-wal")
+        } else {
+            emptyList()
+        }
+    }
+
+    override fun provideResource(name: String, fd: FileDescriptor): Boolean {
+        val norm = name.trim().lowercase(Locale.ROOT)
+        if (norm != "-wal" && !norm.endsWith("-wal")) return false
+        val dup = try { ParcelFileDescriptor.dup(fd) } catch (_: Throwable) { return false }
+        synchronized(stateLock) {
+            if (isClosed) {
+                try { dup.close() } catch (_: Throwable) {}
+                return false
+            }
+            try { providedWalPfd?.close() } catch (_: Throwable) {}
+            providedWalPfd = dup
+        }
+        return true
+    }
+
+    override fun applyProvidedResources(): Boolean {
+        val mainPfd: ParcelFileDescriptor
+        val walDup: ParcelFileDescriptor
+        val usePureReader: Boolean
+        val tempDbFile: File?
+        synchronized(stateLock) {
+            if (isClosed || walApplied) return false
+            mainPfd = pfd ?: return false
+            walDup = providedWalPfd ?: return false
+            usePureReader = dbConn is SqliteConnection || (activeTempFile == null && android.os.Process.isIsolated())
+            tempDbFile = activeTempFile
+        }
+
+        val newConn: SqliteDbConnection
+        var createdWalTemp: File? = null
+        try {
+            if (usePureReader) {
+                val mainSize = android.system.Os.fstat(mainPfd.fileDescriptor).st_size
+                val walSize = android.system.Os.fstat(walDup.fileDescriptor).st_size
+                if (walSize <= 32L) return false
+                val reader = SqliteReader(
+                    source = SqlitePageSource { offset, dst, length ->
+                        android.system.Os.pread(mainPfd.fileDescriptor, dst, 0, length, offset)
+                    },
+                    fileSize = mainSize,
+                    walSource = SqlitePageSource { offset, dst, length ->
+                        android.system.Os.pread(walDup.fileDescriptor, dst, 0, length, offset)
+                    },
+                    walSize = walSize
+                )
+                newConn = SqliteConnection(reader)
+            } else if (tempDbFile != null) {
+                val walFile = File("${tempDbFile.absolutePath}-wal")
+                copyDescriptorViaPread(walDup.fileDescriptor, walFile)
+                createdWalTemp = walFile
+                val params = OpenParams.Builder()
+                    .setOpenFlags(SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS)
+                    .build()
+                newConn = AndroidSqliteConnection(SQLiteDatabase.openDatabase(tempDbFile, params))
+            } else {
+                return false
+            }
+        } catch (_: Throwable) {
+            me.hlebkukleuski.fullfilestudio.core.engine.ScratchFiles.delete(createdWalTemp)
+            return false
+        }
+
+        val oldConn: SqliteDbConnection?
+        val targetSheet: Int
+        synchronized(stateLock) {
+            if (isClosed) {
+                try { newConn.close() } catch (_: Throwable) {}
+                me.hlebkukleuski.fullfilestudio.core.engine.ScratchFiles.delete(createdWalTemp)
+                return false
+            }
+            val deadline = System.currentTimeMillis() + 2000L
+            while (inFlightOperations > 0) {
+                val rem = deadline - System.currentTimeMillis()
+                if (rem <= 0L) break
+                try { stateLock.wait(rem) } catch (_: InterruptedException) { break }
+            }
+            oldConn = dbConn
+            dbConn = newConn
+            activeTempWalFile = createdWalTemp
+            walApplied = true
+            try {
+                applySecurityPragmasAndReadTables(newConn)
+            } catch (_: Throwable) {}
+            targetSheet = activeTableIdx.coerceIn(0, (tables.size - 1).coerceAtLeast(0))
+            stateVersionCounter++
+            stateLock.notifyAll()
+        }
+        try { oldConn?.close() } catch (_: Throwable) {}
+        if (synchronized(stateLock) { tables.isNotEmpty() }) {
+            scheduleTableMetaLoad(targetSheet)
+        } else {
+            val listener = synchronized(stateLock) {
+                isLoadingMeta = false
+                activeTableMeta = null
+                stateVersionCounter++
+                stateLock.notifyAll()
+                onMetaLoadedListener
+            }
+            listener?.run()
+        }
+        return true
     }
 
     override fun close() {
         val connToClose: SqliteDbConnection?
         val tempToDelete: File?
+        val tempWalToDelete: File?
+        val walPfdToClose: ParcelFileDescriptor?
         synchronized(stateLock) {
             if (isClosed) return
             isClosed = true
@@ -1897,6 +2770,10 @@ class SqliteDatabaseSession(
             dbConn = null
             tempToDelete = activeTempFile
             activeTempFile = null
+            tempWalToDelete = activeTempWalFile
+            activeTempWalFile = null
+            walPfdToClose = providedWalPfd
+            providedWalPfd = null
         }
 
         try {
@@ -1907,7 +2784,9 @@ class SqliteDatabaseSession(
             connToClose?.close()
         } catch (_: Throwable) {
         } finally {
+            try { walPfdToClose?.close() } catch (_: Throwable) {}
             try { pfd?.close() } catch (_: Throwable) {}
+            me.hlebkukleuski.fullfilestudio.core.engine.ScratchFiles.delete(tempWalToDelete)
             me.hlebkukleuski.fullfilestudio.core.engine.ScratchFiles.delete(tempToDelete)
         }
     }

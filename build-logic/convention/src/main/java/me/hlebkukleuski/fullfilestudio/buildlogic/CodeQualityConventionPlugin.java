@@ -32,6 +32,8 @@ import java.util.List;
 import java.util.stream.Stream;
 
 public final class CodeQualityConventionPlugin implements Plugin<Project> {
+    private static final String ROOT_NAMESPACE = "me.hlebkukleuski.fullfilestudio";
+
     @Override
     public void apply(Project project) {
         String projectPath = project.getPath();
@@ -39,7 +41,7 @@ public final class CodeQualityConventionPlugin implements Plugin<Project> {
 
         TaskProvider<?> verifyTask = project.getTasks().register("verifyModuleArchitecture", task -> {
             task.setGroup("verification");
-            task.setDescription("Verifies package-directory alignment, namespace hygiene, and licensing naming boundaries.");
+            task.setDescription("Verifies package-directory alignment, namespace conventions, and flavor/license boundaries.");
             task.doLast(t -> {
                 List<String> violations = new ArrayList<>();
                 File srcDir = new File(projectDir, "src");
@@ -51,16 +53,18 @@ public final class CodeQualityConventionPlugin implements Plugin<Project> {
                     return;
                 }
                 for (File sourceSet : sourceSets) {
-                    File javaRoot = new File(sourceSet, "java");
-                    if (!javaRoot.isDirectory()) {
-                        continue;
-                    }
-                    Path rootPath = javaRoot.toPath();
-                    try (Stream<Path> walk = Files.walk(rootPath)) {
-                        walk.filter(p -> Files.isRegularFile(p) && (p.toString().endsWith(".kt") || p.toString().endsWith(".java")))
-                            .forEach(file -> inspectSourceFile(projectPath, rootPath, sourceSet.getName(), file, violations));
-                    } catch (IOException e) {
-                        throw new GradleException("Failed scanning " + javaRoot, e);
+                    for (String langDir : new String[]{"java", "kotlin"}) {
+                        File langRoot = new File(sourceSet, langDir);
+                        if (!langRoot.isDirectory()) {
+                            continue;
+                        }
+                        Path rootPath = langRoot.toPath();
+                        try (Stream<Path> walk = Files.walk(rootPath)) {
+                            walk.filter(p -> Files.isRegularFile(p) && (p.toString().endsWith(".kt") || p.toString().endsWith(".java")))
+                                .forEach(file -> inspectSourceFile(projectPath, rootPath, sourceSet.getName(), file, violations));
+                        } catch (IOException e) {
+                            throw new GradleException("Failed scanning " + langRoot, e);
+                        }
                     }
                 }
                 if (!violations.isEmpty()) {
@@ -96,33 +100,35 @@ public final class CodeQualityConventionPlugin implements Plugin<Project> {
             if (!declaredPkg.equals(expectedPkg)) {
                 violations.add(file.getFileName() + " declares package '" + declaredPkg + "' but resides in '" + expectedPkg + "'");
             }
-            if (declaredPkg.startsWith("com.omnireader")) {
-                violations.add(file.getFileName() + " uses legacy 'com.omnireader' namespace: " + declaredPkg);
+            if (!declaredPkg.equals(ROOT_NAMESPACE) && !declaredPkg.startsWith(ROOT_NAMESPACE + ".")) {
+                violations.add(file.getFileName() + " declares package outside '" + ROOT_NAMESPACE + "': " + declaredPkg);
             }
             String fullContent = String.join("\n", lines);
-            if (fullContent.contains("com.omnireader.")) {
-                violations.add(file.getFileName() + " contains legacy 'com.omnireader.' reference");
-            }
-            if (sourceSetName.equals("main")) {
+            if (sourceSetName.equals("main") || sourceSetName.equals("googlePlay") || sourceSetName.equals("standalone")) {
                 for (int idx = 0; idx < lines.size(); idx++) {
                     String trimmed = lines.get(idx).trim();
                     if (trimmed.startsWith("import ") && trimmed.endsWith(".*")) {
                         violations.add(file.getFileName() + ":" + (idx + 1) + " uses forbidden wildcard import: " + trimmed);
                     }
-                    if (trimmed.contains("printStackTrace()") || trimmed.contains("System.out.print")) {
+                    if (trimmed.contains("printStackTrace()") || trimmed.contains("System.out.print") || trimmed.contains("System.err.print")) {
                         violations.add(file.getFileName() + ":" + (idx + 1) + " uses forbidden console debug call in production source");
+                    }
+                    if (!file.getFileName().toString().equals("XmlSecurity.kt")) {
+                        if (trimmed.contains("XmlPullParserFactory") ||
+                            trimmed.contains("DocumentBuilderFactory") ||
+                            trimmed.contains("SAXParserFactory") ||
+                            trimmed.contains("XMLInputFactory") ||
+                            trimmed.contains("Xml.newPullParser")) {
+                            violations.add(file.getFileName() + ":" + (idx + 1) + " instantiates XML parser outside centralized XmlSecurity");
+                        }
                     }
                 }
             }
             if (projectPath.equals(":features:gpl-engines") && (file.getFileName().toString().contains("CleanRoom") || fullContent.contains("CleanRoom"))) {
-                violations.add(file.getFileName() + " in GPL module must not carry misleading 'CleanRoom' naming");
-            }
-            if (projectPath.equals(":app") && (fullContent.contains("PlayFeaturePluginManager") || fullContent.contains("PlayFeatureBundle"))) {
-                violations.add(file.getFileName() + " contains deprecated simulated Play Feature Delivery symbol");
+                violations.add(file.getFileName() + " in GPL copyleft module must not carry 'CleanRoom' naming");
             }
             if (projectPath.equals(":app") && (sourceSetName.equals("main") || sourceSetName.equals("googlePlay"))) {
-                String content = String.join("\n", lines);
-                if (content.contains("REQUEST_INSTALL_PACKAGES") || content.contains("Tls13Https")) {
+                if (fullContent.contains("REQUEST_INSTALL_PACKAGES") || fullContent.contains("Tls13Https")) {
                     violations.add(file.getFileName() + " in " + sourceSetName + " leaks standalone-only self-update symbols");
                 }
             }

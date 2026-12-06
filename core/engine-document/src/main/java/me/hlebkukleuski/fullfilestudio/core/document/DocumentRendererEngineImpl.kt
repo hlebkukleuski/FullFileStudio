@@ -38,7 +38,7 @@ internal class UnavailableGplDocumentSession(
 }
 
 /**
- * Clean-Room OpenType / TrueType / TTC / WOFF Font Specimen & Glyph Table Inspector (ISO/IEC 14496-22).
+ * Built-in OpenType / TrueType / TTC / WOFF Font Specimen & Glyph Table Inspector (ISO/IEC 14496-22).
  */
 
 class DocumentRendererEngineImpl : FileEngineProvider {

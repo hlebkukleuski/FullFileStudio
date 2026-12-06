@@ -16,14 +16,6 @@
     public *** createAccessSession(...);
     public *** renderDwg(...);
 }
--keep interface me.hlebkukleuski.fullfilestudio.core.engine.modules.ArchiveSession {
-    public *** getSanitizedFileEntries();
-    public *** openVirtualFile(java.lang.String);
-}
--keep class * implements me.hlebkukleuski.fullfilestudio.core.engine.modules.ArchiveSession {
-    public *** getSanitizedFileEntries();
-    public *** openVirtualFile(java.lang.String);
-}
 -keepnames class * implements me.hlebkukleuski.fullfilestudio.core.engine.DocumentSession
 -keep class me.hlebkukleuski.fullfilestudio.core.engine.IIsolatedEngineService* { *; }
 -keep class me.hlebkukleuski.fullfilestudio.core.engine.ISessionStateCallback* { *; }

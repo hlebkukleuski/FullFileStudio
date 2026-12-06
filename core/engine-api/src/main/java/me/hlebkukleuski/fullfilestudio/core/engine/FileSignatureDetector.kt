@@ -113,6 +113,56 @@ object FileSignatureDetector {
         return true
     }
 
+    private fun isValidMpegAudioSync(b0: Int, b1: Int, b2: Int): Boolean {
+        if (b0 != 0xFF || (b1 and 0xE0) != 0xE0) return false
+        if (b1 == 0xFE) return false
+        val versionBits = (b1 ushr 3) and 0x03
+        val layerBits = (b1 ushr 1) and 0x03
+        val bitrateIdx = (b2 ushr 4) and 0x0F
+        val sampleRateIdx = (b2 ushr 2) and 0x03
+        return versionBits != 1 && layerBits != 0 && bitrateIdx != 0x0F && sampleRateIdx != 3
+    }
+
+    private fun isAsfHeader(bytes: ByteArray): Boolean {
+        if (bytes.size < 16) return false
+        val guid = byteArrayOf(
+            0x30.toByte(), 0x26.toByte(), 0xB2.toByte(), 0x75.toByte(),
+            0x8E.toByte(), 0x66.toByte(), 0xCF.toByte(), 0x11.toByte(),
+            0xA6.toByte(), 0xD9.toByte(), 0x00.toByte(), 0xAA.toByte(),
+            0x00.toByte(), 0x62.toByte(), 0xCE.toByte(), 0x6C.toByte()
+        )
+        return matchesPrefix(bytes, guid)
+    }
+
+    private fun isVerifiedMpegTs(bytes: ByteArray): Boolean {
+        if (bytes.size >= 380 &&
+            bytes[0] == 0x47.toByte() &&
+            bytes[188] == 0x47.toByte() &&
+            bytes[376] == 0x47.toByte()
+        ) {
+            return true
+        }
+        if (bytes.size >= 392 &&
+            bytes[4] == 0x47.toByte() &&
+            bytes[196] == 0x47.toByte() &&
+            bytes[388] == 0x47.toByte()
+        ) {
+            return true
+        }
+        return false
+    }
+
+    private fun isQuickTimeContainerAtom(bytes: ByteArray): Boolean {
+        if (bytes.size < 8) return false
+        val size = ((bytes[0].toLong() and 0xFF) shl 24) or
+            ((bytes[1].toLong() and 0xFF) shl 16) or
+            ((bytes[2].toLong() and 0xFF) shl 8) or
+            (bytes[3].toLong() and 0xFF)
+        if (size < 8L) return false
+        val atom = String(bytes, 4, 4, StandardCharsets.US_ASCII)
+        return atom in setOf("moov", "mdat", "wide", "free", "skip")
+    }
+
     private fun isSfntFontHeader(bytes: ByteArray): Boolean {
         if (bytes.size < 16) return false
         val bb = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN)
@@ -497,13 +547,56 @@ object FileSignatureDetector {
                 return DetectedFormat.MP3
             }
 
-            // OGG audio: "OggS"
+            // OGG container: "OggS"
             if (b0 == 0x4F && b1 == 0x67 && b2 == 0x67 && b3 == 0x53) {
-                return DetectedFormat.MP3
+                return if (ext in setOf("ogv", "ogm")) DetectedFormat.MP4 else DetectedFormat.MP3
             }
 
             // Matroska / WebM video: 1A 45 DF A3
             if (b0 == 0x1A && b1 == 0x45 && b2 == 0xDF && b3 == 0xA3) {
+                return DetectedFormat.MP4
+            }
+
+            // ASF / WMV / WMA GUID: 30 26 B2 75 8E 66 CF 11 A6 D9 00 AA 00 62 CE 6C
+            if (isAsfHeader(bytes)) {
+                return if (ext == "wma") DetectedFormat.MP3 else DetectedFormat.MP4
+            }
+
+            // FLV video: "FLV\x01"
+            if (b0 == 0x46 && b1 == 0x4C && b2 == 0x56 && b3 == 0x01) {
+                return DetectedFormat.MP4
+            }
+
+            // MPEG Program Stream / Video elementary: 00 00 01 BA / 00 00 01 B3
+            if (b0 == 0x00 && b1 == 0x00 && b2 == 0x01 && (b3 == 0xBA || b3 == 0xB3)) {
+                return DetectedFormat.MP4
+            }
+
+            // Verified MPEG Transport Stream (188-byte TS or 192-byte M2TS sync 0x47)
+            if (isVerifiedMpegTs(bytes)) {
+                return DetectedFormat.MP4
+            }
+
+            // AIFF / AIFC: "FORM....AIFF" or "FORM....AIFC"
+            if (bytes.size >= 12 && b0 == 0x46 && b1 == 0x4F && b2 == 0x52 && b3 == 0x4D) {
+                val formType = String(bytes, 8, 4, StandardCharsets.US_ASCII)
+                if (formType == "AIFF" || formType == "AIFC") {
+                    return DetectedFormat.MP3
+                }
+            }
+
+            // Standard MIDI: "MThd"
+            if (b0 == 0x4D && b1 == 0x54 && b2 == 0x68 && b3 == 0x64) {
+                return DetectedFormat.MP3
+            }
+
+            // Adaptive Multi-Rate audio: "#!AMR"
+            if (bytes.size >= 5 && b0 == 0x23 && b1 == 0x21 && b2 == 0x41 && b3 == 0x4D && bytes[4] == 0x52.toByte()) {
+                return DetectedFormat.MP3
+            }
+
+            // QuickTime / MP4 top-level atoms without leading ftyp
+            if (bytes.size >= 8 && isQuickTimeContainerAtom(bytes)) {
                 return DetectedFormat.MP4
             }
 
@@ -555,9 +648,9 @@ object FileSignatureDetector {
                 return classifyIsoBmffFtyp(bytes, ext)
             }
 
-            // MP3 audio (ID3v2 or MPEG frame sync)
+            // MP3 / AAC / MP2 audio (ID3v2 or verified MPEG audio frame sync, rejecting UTF-16LE BOM FF FE)
             if ((b0 == 0x49 && b1 == 0x44 && b2 == 0x33) ||
-                (b0 == 0xFF && (b1 and 0xE0) == 0xE0 && ext in setOf("mp3", "aac", "mp2"))
+                (isValidMpegAudioSync(b0, b1, b2) && ext in setOf("mp3", "aac", "mp2", "mpa"))
             ) {
                 return DetectedFormat.MP3
             }
@@ -725,8 +818,8 @@ object FileSignatureDetector {
             "elf", "so" -> DetectedFormat.ELF
             "dex" -> DetectedFormat.DEX
             "db", "db3", "s3db", "sl3", "sqlite", "sqlite3" -> DetectedFormat.SQLITE
-            "mp4", "mkv", "webm", "mov", "avi", "m4v", "3gp" -> DetectedFormat.MP4
-            "mp3", "wav", "ogg", "flac", "m4a", "aac", "opus" -> DetectedFormat.MP3
+            "mp4", "mkv", "webm", "mov", "avi", "m4v", "3gp", "3g2", "wmv", "asf", "flv", "mpg", "mpeg", "vob", "m2ts", "mts", "ogv" -> DetectedFormat.MP4
+            "mp3", "wav", "ogg", "oga", "flac", "m4a", "m4b", "aac", "opus", "wma", "amr", "aif", "aiff", "mid", "midi" -> DetectedFormat.MP3
             "png" -> DetectedFormat.PNG
             "jpg", "jpeg", "jpe", "jfif" -> DetectedFormat.JPEG
             "webp" -> DetectedFormat.WEBP

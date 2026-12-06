@@ -36,17 +36,7 @@
     public *** parseFbx(...);
 }
 
-# 2. Keep ArchiveSession contract (invoked in IsolatedRenderService)
--keep interface me.hlebkukleuski.fullfilestudio.core.engine.modules.ArchiveSession {
-    public *** getSanitizedFileEntries();
-    public *** openVirtualFile(java.lang.String);
-}
--keep class * implements me.hlebkukleuski.fullfilestudio.core.engine.modules.ArchiveSession {
-    public *** getSanitizedFileEntries();
-    public *** openVirtualFile(java.lang.String);
-}
-
-# 3. Keep class names of DocumentSession implementations (used by UI heuristics)
+# 2. Keep class names of DocumentSession implementations (used by UI session type classification)
 -keepnames class * implements me.hlebkukleuski.fullfilestudio.core.engine.DocumentSession
 
 # 4. Keep native security arena JNI class (bound to native_security_arena.cpp)

@@ -102,28 +102,46 @@ object MeshSceneCodec {
 
     private const val MAGIC = 0x4D534646
     private const val VERSION = 3
+    const val MAX_ENCODED_SCENE_BYTES = 256L * 1024L * 1024L
 
     private fun utf8(s: String): ByteArray = s.toByteArray(StandardCharsets.UTF_8)
 
     fun encodedSize(scene: MeshScene): Int {
-        var size = 4 * 4 + 4 * 4 + 6 * 4
-        size += 4 + utf8(scene.modelType).size
-        size += 4
-        for (l in scene.labels) size += 4 + utf8(l.text).size + 6 * 4 + 4
-        size += 8
+        require(scene.vertexCount >= 0 && scene.polygonCount >= 0) { "Negative mesh geometry counts" }
+        var size = (4 * 4 + 4 * 4 + 6 * 4).toLong()
+        size += 4L + utf8(scene.modelType).size.toLong()
+        size += 4L
+        for (l in scene.labels) size += 4L + utf8(l.text).size.toLong() + 6L * 4L + 4L
+        size += 8L
         val p = scene.preview
-        if (p != null && !p.isRecycled) size += p.width * p.height * 4
-        size += scene.vertexCount * 4
-        size += scene.polygonCount * 4
-        val corners = scene.polygonCount * 3
-        if (scene.vertexColors != null) size += corners * 4
-        if (scene.uvs != null && scene.triTextures != null) size += corners * 2 * 4 + scene.polygonCount * 4
-        if (scene.vertexNormals != null) size += corners * 3 * 4
-        if (scene.triNormalTextures != null) size += scene.polygonCount * 4
-        scene.animation?.let { size += it.encodedSize() }
-        size += 4
-        for (t in scene.textures) size += 8 + (if (t.isRecycled) 0 else t.width * t.height * 4)
-        return size
+        if (p != null && !p.isRecycled) {
+            require(p.width >= 0 && p.height >= 0) { "Negative preview bitmap dimensions" }
+            size += p.width.toLong() * p.height.toLong() * 4L
+        }
+        size += scene.vertexCount.toLong() * 4L
+        size += scene.polygonCount.toLong() * 4L
+        val corners = scene.polygonCount.toLong() * 3L
+        if (scene.vertexColors != null) size += corners * 4L
+        if (scene.uvs != null && scene.triTextures != null) size += corners * 2L * 4L + scene.polygonCount.toLong() * 4L
+        if (scene.vertexNormals != null) size += corners * 3L * 4L
+        if (scene.triNormalTextures != null) size += scene.polygonCount.toLong() * 4L
+        scene.animation?.let {
+            val animBytes = it.encodedSize().toLong()
+            require(animBytes >= 0L) { "Animation encoded size overflow" }
+            size += animBytes
+        }
+        size += 4L
+        for (t in scene.textures) {
+            size += 8L
+            if (!t.isRecycled) {
+                require(t.width >= 0 && t.height >= 0) { "Negative texture dimensions" }
+                size += t.width.toLong() * t.height.toLong() * 4L
+            }
+        }
+        require(size in 28L..MAX_ENCODED_SCENE_BYTES) {
+            "Encoded MeshScene size ($size bytes) exceeds 256 MB shared-memory safety ceiling."
+        }
+        return size.toInt()
     }
 
     private fun putBitmap(out: ByteBuffer, bmp: Bitmap?) {
@@ -384,13 +402,93 @@ class MeshSceneRenderer {
     @Volatile var animationTime: Float = -1f
     @Volatile var animationClip: Int = 0
 
+    fun drawLabelsAndHudOverlay(
+        canvas: Canvas,
+        original: MeshScene,
+        width: Int,
+        height: Int,
+        yawDeg: Float,
+        pitchDeg: Float,
+        zoomPermille: Int,
+        isLight: Boolean,
+        langOrdinal: Int
+    ) {
+        if (width <= 0 || height <= 0) return
+        val source = original.framed()
+        val zoom = (zoomPermille / 1000f).coerceAtLeast(0.1f)
+        drawLabels(canvas, source, width, height, yawDeg, pitchDeg, zoom, isLight)
+        drawHud(canvas, source, height.toFloat(), isLight, langOrdinal, source.modelType, source.polygonCount)
+    }
+
+    fun renderDirectToWindow(
+        original: MeshScene,
+        windowContext: Gles30WindowContext,
+        windowRenderer: Gles30MeshRenderer,
+        yawDeg: Float,
+        pitchDeg: Float,
+        zoomPermille: Int,
+        isLight: Boolean,
+        width: Int,
+        height: Int
+    ): Boolean {
+        if (!windowContext.isInitialized || !windowRenderer.isCompiled || width <= 0 || height <= 0) return false
+        val time = animationTime
+        val source = original.framed()
+        val scene = if (time >= 0f && source.animation != null) source.posed(time, animationClip) else source
+        if (scene.vertexCount <= 0) return false
+        val stamp = if (scene !== source) (java.lang.Float.floatToRawIntBits(time).toLong() shl 16) + animationClip + 1L else 0L
+        val zoom = (zoomPermille / 1000f).coerceAtLeast(0.1f)
+        return try {
+            if (!windowContext.makeCurrent(width, height)) return false
+            windowRenderer.renderMesh(
+                vertices = scene.vertices,
+                polyColors = scene.polyColors,
+                vertexCount = scene.vertexCount,
+                vertexColors = scene.vertexColors,
+                uvs = scene.uvs,
+                triTextures = scene.triTextures,
+                textures = scene.textures,
+                vertexNormals = scene.vertexNormals,
+                triNormalTextures = scene.triNormalTextures,
+                geometryStamp = stamp,
+                width = width,
+                height = height,
+                yawDeg = yawDeg,
+                pitchDeg = pitchDeg,
+                scale = zoom,
+                isYUp = scene.isYUp,
+                isLightTheme = isLight,
+                minX = scene.minX, maxX = scene.maxX,
+                minY = scene.minY, maxY = scene.maxY,
+                minZ = scene.minZ, maxZ = scene.maxZ
+            )
+            windowContext.swapBuffers()
+        } catch (_: Throwable) {
+            false
+        } finally {
+            try { windowContext.releaseCurrent() } catch (_: Throwable) {}
+        }
+    }
+
     fun render(original: MeshScene, pageIndex: Int, tileX: Int, tileY: Int, zoomPermille: Int, bitmap: Bitmap) {
+        val isLight = (pageIndex and LIGHT_THEME_PAGE_FLAG) != 0 || (pageIndex and 0xFF) == 1
+        val langOrdinal = (pageIndex ushr LANG_ORDINAL_SHIFT) and 0xF
+        renderOrbit(original, tileX.toFloat(), tileY.toFloat(), zoomPermille, isLight, langOrdinal, bitmap)
+    }
+
+    fun renderOrbit(
+        original: MeshScene,
+        yawDeg: Float,
+        pitchDeg: Float,
+        zoomPermille: Int,
+        isLight: Boolean,
+        langOrdinal: Int,
+        bitmap: Bitmap
+    ) {
         val time = animationTime
         val source = original.framed()
         val scene = if (time >= 0f && source.animation != null) source.posed(time, animationClip) else source
         val stamp = if (scene !== source) (java.lang.Float.floatToRawIntBits(time).toLong() shl 16) + animationClip + 1L else 0L
-        val isLight = (pageIndex and LIGHT_THEME_PAGE_FLAG) != 0 || (pageIndex and 0xFF) == 1
-        val langOrdinal = (pageIndex ushr LANG_ORDINAL_SHIFT) and 0xF
         val width = bitmap.width.toFloat()
         val height = bitmap.height.toFloat()
         val zoom = (zoomPermille / 1000f).coerceAtLeast(0.1f)
@@ -411,16 +509,16 @@ class MeshSceneRenderer {
                 dstW = availW
                 dstH = dstW / aspect
             }
-            val left = (width - dstW) / 2f + (tileX - 25) * 4f
-            val top = (height - dstH) / 2f - (tileY + 20) * 4f
+            val left = (width - dstW) / 2f + (yawDeg - 25f) * 4f
+            val top = (height - dstH) / 2f - (pitchDeg + 20f) * 4f
             canvas.drawBitmap(preview, null, RectF(left, top, left + dstW, top + dstH), bitmapPaint)
             drawHud(canvas, scene, height, isLight, langOrdinal, "${scene.modelType} (Preview ${preview.width}×${preview.height})", 0)
             return
         }
 
-        if (scene.vertexCount > 0 && renderWithGles(scene, bitmap, tileX, tileY, zoom, isLight, stamp)) {
+        if (scene.vertexCount > 0 && renderWithGles(scene, bitmap, yawDeg, pitchDeg, zoom, isLight, stamp)) {
             val canvas = Canvas(bitmap)
-            drawLabels(canvas, scene, bitmap.width, bitmap.height, tileX, tileY, zoom, isLight)
+            drawLabels(canvas, scene, bitmap.width, bitmap.height, yawDeg, pitchDeg, zoom, isLight)
             drawHud(canvas, scene, height, isLight, langOrdinal, scene.modelType, scene.polygonCount)
             return
         }
@@ -430,15 +528,15 @@ class MeshSceneRenderer {
         if (scene.vertexCount > 0 || scene.labels.isNotEmpty()) {
             if (scene.vertexCount > 0) {
                 try {
-                    softwareRasterizer.render(scene, bitmap, tileX.toFloat(), tileY.toFloat(), zoom, isLight, CPU_FALLBACK_MAX_TRIANGLES)
+                    softwareRasterizer.render(scene, bitmap, yawDeg, pitchDeg, zoom, isLight, CPU_FALLBACK_MAX_TRIANGLES)
                 } catch (_: Throwable) {}
             }
-            drawLabels(canvas, scene, bitmap.width, bitmap.height, tileX, tileY, zoom, isLight)
+            drawLabels(canvas, scene, bitmap.width, bitmap.height, yawDeg, pitchDeg, zoom, isLight)
             drawHud(canvas, scene, height, isLight, langOrdinal, scene.modelType, scene.polygonCount)
         }
     }
 
-    private fun renderWithGles(scene: MeshScene, bitmap: Bitmap, tileX: Int, tileY: Int, zoom: Float, isLight: Boolean, stamp: Long): Boolean {
+    private fun renderWithGles(scene: MeshScene, bitmap: Bitmap, yawDeg: Float, pitchDeg: Float, zoom: Float, isLight: Boolean, stamp: Long): Boolean {
         if (glesUnavailable) return false
         return try {
             var ctx = glesContext
@@ -478,8 +576,8 @@ class MeshSceneRenderer {
                 geometryStamp = stamp,
                 width = bitmap.width,
                 height = bitmap.height,
-                yawDeg = tileX.toFloat(),
-                pitchDeg = tileY.toFloat(),
+                yawDeg = yawDeg,
+                pitchDeg = pitchDeg,
                 scale = zoom,
                 isYUp = scene.isYUp,
                 isLightTheme = isLight,
@@ -496,13 +594,13 @@ class MeshSceneRenderer {
         }
     }
 
-    private fun drawLabels(canvas: Canvas, scene: MeshScene, w: Int, h: Int, tileX: Int, tileY: Int, zoom: Float, isLight: Boolean) {
+    private fun drawLabels(canvas: Canvas, scene: MeshScene, w: Int, h: Int, yawDeg: Float, pitchDeg: Float, zoom: Float, isLight: Boolean) {
         if (scene.labels.isEmpty()) return
         val defaultColor = if (isLight) LIGHT_LABEL else DARK_LABEL
         val mv = FloatArray(16)
         val mvp = FloatArray(16)
         me.hlebkukleuski.fullfilestudio.core.document.mesh.MeshCamera.compute(
-            w, h, tileX.toFloat(), tileY.toFloat(), zoom, scene.isYUp, scene.minX, scene.maxX, scene.minY, scene.maxY, scene.minZ, scene.maxZ, mv, mvp
+            w, h, yawDeg, pitchDeg, zoom, scene.isYUp, scene.minX, scene.maxX, scene.minY, scene.maxY, scene.minZ, scene.maxZ, mv, mvp
         )
         val upLen = sqrt(mv[1] * mv[1] + mv[5] * mv[5] + mv[9] * mv[9]).takeIf { it > 0f } ?: 1f
         val ux = mv[1] / upLen / upLen

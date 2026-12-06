@@ -22,11 +22,14 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.os.Build
 import android.os.IBinder
+import androidx.core.content.ContextCompat
 import me.hlebkukleuski.fullfilestudio.MainActivity
 import me.hlebkukleuski.fullfilestudio.R
 
@@ -89,6 +92,7 @@ class MediaPlaybackNotificationService : Service() {
         }
 
         fun stopService(context: Context) {
+            activeAlbumArt = null
             pendingState = null
             instance?.shutdown()
         }
@@ -96,6 +100,13 @@ class MediaPlaybackNotificationService : Service() {
 
     private var foreground = false
     private var wakeLock: android.os.PowerManager.WakeLock? = null
+    private var receiverRegistered = false
+
+    private val notificationActionReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            handlePlaybackAction(intent?.action)
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -104,10 +115,22 @@ class MediaPlaybackNotificationService : Service() {
         instance = this
         MediaPlaybackController.init(this)
         createNotificationChannel()
+        val filter = IntentFilter().apply {
+            addAction(ACTION_PLAY)
+            addAction(ACTION_PAUSE)
+            addAction(ACTION_NEXT)
+            addAction(ACTION_PREVIOUS)
+            addAction(ACTION_CLOSE)
+            addAction(ACTION_STOP)
+        }
+        try {
+            ContextCompat.registerReceiver(this, notificationActionReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+            receiverRegistered = true
+        } catch (_: Throwable) {}
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
+    private fun handlePlaybackAction(action: String?): Boolean {
+        when (action) {
             ACTION_PLAY -> MediaPlaybackController.play()
             ACTION_PAUSE -> MediaPlaybackController.pause()
             ACTION_NEXT -> MediaPlaybackController.next()
@@ -115,8 +138,15 @@ class MediaPlaybackNotificationService : Service() {
             ACTION_CLOSE, ACTION_STOP -> {
                 MediaPlaybackController.stop()
                 shutdown()
-                return START_NOT_STICKY
+                return false
             }
+        }
+        return true
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (!handlePlaybackAction(intent?.action)) {
+            return START_NOT_STICKY
         }
         val st = pendingState
         if (st != null) render(st, intent?.action == ACTION_START_OR_UPDATE) else if (!foreground) {
@@ -161,6 +191,10 @@ class MediaPlaybackNotificationService : Service() {
 
     override fun onDestroy() {
         instance = null
+        if (receiverRegistered) {
+            try { unregisterReceiver(notificationActionReceiver) } catch (_: Throwable) {}
+            receiverRegistered = false
+        }
         updateWakeLock(false)
         super.onDestroy()
     }
@@ -198,8 +232,10 @@ class MediaPlaybackNotificationService : Service() {
         getSystemService(NotificationManager::class.java)?.createNotificationChannel(channel)
     }
 
-    private fun serviceIntent(action: String, code: Int): PendingIntent = PendingIntent.getService(
-        this, code, Intent(this, MediaPlaybackNotificationService::class.java).apply { this.action = action },
+    private fun actionBroadcastIntent(action: String, code: Int): PendingIntent = PendingIntent.getBroadcast(
+        this,
+        code,
+        Intent(action).setPackage(packageName),
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
     )
 
@@ -210,20 +246,20 @@ class MediaPlaybackNotificationService : Service() {
         }
         val openAppPendingIntent = PendingIntent.getActivity(this, 0, openAppIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
 
-        val subText = if (st.audioInfo.isNotEmpty()) "${st.artist} • ${st.audioInfo}" else st.artist
+        val subText = listOf(st.artist, st.audioInfo).filter { it.isNotBlank() }.joinToString(" • ")
         val builder = Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle(st.title)
             .setContentText(subText)
             .setLargeIcon(activeAlbumArt?.takeIf { !it.isRecycled })
             .setContentIntent(openAppPendingIntent)
-            .setDeleteIntent(serviceIntent(ACTION_CLOSE, 6))
+            .setDeleteIntent(actionBroadcastIntent(ACTION_CLOSE, 6))
             .setOngoing(st.isPlaying)
             .setShowWhen(false)
             .setCategory(Notification.CATEGORY_TRANSPORT)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
         fun action(iconRes: Int, title: String, requestCode: Int, actionStr: String): Notification.Action =
-            Notification.Action.Builder(android.graphics.drawable.Icon.createWithResource(this, iconRes), title, serviceIntent(actionStr, requestCode)).build()
+            Notification.Action.Builder(android.graphics.drawable.Icon.createWithResource(this, iconRes), title, actionBroadcastIntent(actionStr, requestCode)).build()
 
         builder.addAction(action(android.R.drawable.ic_media_previous, label("prev"), 2, ACTION_PREVIOUS))
         builder.addAction(
@@ -243,11 +279,11 @@ class MediaPlaybackNotificationService : Service() {
         val notification = builder.build()
         if (st.isPlaying || mustStartForeground) {
             try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    startForeground(NOTIFICATION_ID, notification, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
-                } else {
-                    startForeground(NOTIFICATION_ID, notification)
-                }
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                )
                 foreground = true
             } catch (_: Throwable) {
                 getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID, notification)

@@ -14,8 +14,6 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.os.ParcelFileDescriptor
 import me.hlebkukleuski.fullfilestudio.core.engine.DocumentSession
-import me.hlebkukleuski.fullfilestudio.core.engine.PackedTileKey
-
 class OdpPresentationSession(
     private val pfd: ParcelFileDescriptor,
     private val password: String? = null
@@ -98,17 +96,56 @@ class OdpPresentationSession(
     override fun getDocumentHeight(): Float = computeSlideCardSize().second
 
     override fun getPageText(pageIndex: Int): String {
-        val slides = document?.slides ?: return ""
-        if (pageIndex == -1) return slides.joinToString("\n\n") { it.plainText }
+        val doc = document ?: return ""
+        if (pageIndex == -1) {
+            return doc.slides.joinToString("\n\n") { s ->
+                if (s.notesText.isNotBlank()) "${s.plainText}\n\n[Notes]\n${s.notesText}".trim() else s.plainText
+            }
+        }
         val cleanIdx = pageIndex and PAGE_INDEX_MASK
-        return slides.getOrNull(cleanIdx)?.plainText ?: ""
+        val slide = doc.slides.getOrNull(cleanIdx) ?: return ""
+        val boxed = OdpEngine.slideTextWithBoxes(doc, slide).ifEmpty { slide.plainText }
+        return if (slide.notesText.isNotBlank()) "$boxed\n\n[Notes]\n${slide.notesText}".trim() else boxed
     }
 
     @Synchronized
     override fun renderTile(pageIndex: Int, tileX: Int, tileY: Int, zoomPermille: Int, bitmap: Bitmap) {
+        renderOdpRegionInternal(pageIndex, tileX, tileY, bitmap.width.toFloat(), bitmap.height.toFloat(), zoomPermille, bitmap)
+    }
+
+    @Synchronized
+    override fun renderRegionTile(
+        pageIndex: Int,
+        tileCenterX: Int,
+        tileCenterY: Int,
+        referenceWidth: Int,
+        referenceHeight: Int,
+        zoomPermille: Int,
+        tileBitmap: Bitmap
+    ) {
+        renderOdpRegionInternal(
+            pageIndex,
+            tileCenterX,
+            tileCenterY,
+            referenceWidth.toFloat(),
+            referenceHeight.toFloat(),
+            zoomPermille,
+            tileBitmap
+        )
+    }
+
+    private fun renderOdpRegionInternal(
+        pageIndex: Int,
+        tileX: Int,
+        tileY: Int,
+        refWidth: Float,
+        refHeight: Float,
+        zoomPermille: Int,
+        bitmap: Bitmap
+    ) {
         if (isClosed) return
-        lastCanvasWidth = bitmap.width.toFloat()
-        lastCanvasHeight = bitmap.height.toFloat()
+        lastCanvasWidth = refWidth
+        lastCanvasHeight = refHeight
 
         val isLightTheme = (pageIndex and LIGHT_THEME_PAGE_FLAG) != 0
         val cleanPageIndex = (pageIndex and PAGE_INDEX_MASK).coerceAtLeast(0)
@@ -117,15 +154,18 @@ class OdpPresentationSession(
         canvas.drawColor(if (isLightTheme) LIGHT_PRESENTATION_BG_COLOR else DARK_PRESENTATION_BG_COLOR)
         val doc = document ?: return
         val slide = doc.slides.getOrNull(cleanPageIndex.coerceIn(0, (doc.slides.size - 1).coerceAtLeast(0))) ?: return
-        val zoom = (zoomPermille / 1000f).coerceIn(0.2f, 10.0f)
+        val zoom = (zoomPermille / 1000f).coerceIn(0.25f, 8.0f)
 
-        val (cardW, cardH) = computeSlideCardSize(bitmap.width.toFloat(), bitmap.height.toFloat())
-        val left = (bitmap.width - cardW) / 2f
-        val top = (bitmap.height - cardH) / 2f
+        val (cardW, cardH) = computeSlideCardSize(refWidth, refHeight)
+        val left = (refWidth - cardW) / 2f
+        val top = (refHeight - cardH) / 2f
 
         canvas.save()
-        canvas.translate(-tileX.toFloat(), -tileY.toFloat())
-        canvas.scale(zoom, zoom, bitmap.width / 2f, bitmap.height / 2f)
+        canvas.translate(
+            (bitmap.width - refWidth) * 0.5f - tileX.toFloat(),
+            (bitmap.height - refHeight) * 0.5f - tileY.toFloat()
+        )
+        canvas.scale(zoom, zoom, refWidth * 0.5f, refHeight * 0.5f)
 
         val slideRect = RectF(left, top, left + cardW, top + cardH)
         OdpEngine.drawSlide(canvas, doc, slide, slideRect, bitmapCache)
@@ -139,9 +179,6 @@ class OdpPresentationSession(
         canvas.restore()
     }
 
-    override fun renderTile(key: PackedTileKey, bitmap: Bitmap) {
-        renderTile(key.zoom, key.x, key.y, 1000, bitmap)
-    }
 
     override fun search(query: String, startPage: Int): Long {
         val slides = document?.slides ?: return -1L

@@ -19,6 +19,7 @@ package me.hlebkukleuski.fullfilestudio.core.database
 
 import java.io.File
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.sql.DriverManager
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -204,6 +205,9 @@ class DatabaseInspectorEngineTest {
                 if (sql.contains("COUNT(*)")) {
                     return singleLongCursor(5L)
                 }
+                if (sql.contains("MIN(_rowid_)")) {
+                    throw UnsupportedOperationException("No rowid probe in mock")
+                }
                 throw RuntimeException("Simulated disk I/O failure during row read")
             }
             override fun close() {}
@@ -239,6 +243,9 @@ class DatabaseInspectorEngineTest {
                 }
                 if (sql.contains("COUNT(*)")) {
                     return singleLongCursor(3L)
+                }
+                if (sql.contains("MIN(_rowid_)")) {
+                    throw UnsupportedOperationException("No rowid probe in mock")
                 }
                 return object : SqliteCursor {
                     private var rowIdx = -1
@@ -319,6 +326,9 @@ class DatabaseInspectorEngineTest {
                 if (sql.contains("COUNT(*)")) {
                     return singleLongCursor(2L)
                 }
+                if (sql.contains("MIN(_rowid_)")) {
+                    throw UnsupportedOperationException("No rowid probe in mock")
+                }
                 if (sql.contains("\"SlowTable\"")) {
                     table0QueryStarted.countDown()
                     allowTable0QueryToFail.await(3, TimeUnit.SECONDS)
@@ -378,6 +388,9 @@ class DatabaseInspectorEngineTest {
                 if (sql.contains("COUNT(*)")) {
                     return singleLongCursor(1L)
                 }
+                if (sql.contains("MIN(_rowid_)")) {
+                    throw UnsupportedOperationException("No rowid probe in mock")
+                }
                 readEntered.countDown()
                 releaseRead.await(3, TimeUnit.SECONDS)
                 connWasOpenDuringQuery.set(!connectionClosed.get())
@@ -414,6 +427,125 @@ class DatabaseInspectorEngineTest {
 
         assertTrue("Connection must have been open while query was executing", connWasOpenDuringQuery.get())
         assertTrue("Connection must be closed after in-flight query completes", connectionClosed.get())
+    }
+
+    @Test
+    fun testLargeSqliteTable_UsesRowidKeysetSeekAndWindowCacheWithoutOffsetScan() {
+        val dbFile = File.createTempFile("test_large_keyset_sqlite", ".db").apply { deleteOnExit() }
+        val jdbcUrl = "jdbc:sqlite:${dbFile.absolutePath}"
+        val totalRows = 25_000
+
+        DriverManager.getConnection(jdbcUrl).use { conn ->
+            conn.autoCommit = false
+            conn.createStatement().use { stmt ->
+                stmt.execute("CREATE TABLE \"Telemetry\" (\"seq\" INTEGER, \"label\" TEXT);")
+            }
+            conn.prepareStatement("INSERT INTO \"Telemetry\" VALUES (?, ?);").use { ps ->
+                for (i in 0 until totalRows) {
+                    ps.setInt(1, i)
+                    ps.setString(2, "event_$i")
+                    ps.addBatch()
+                    if (i % 5000 == 4999) ps.executeBatch()
+                }
+                ps.executeBatch()
+            }
+            conn.commit()
+        }
+
+        val executedDataQueries = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val rawConn = DriverManager.getConnection(jdbcUrl)
+        val delegateConn = JdbcSqliteConnection(rawConn)
+        val recordingConn = object : SqliteDbConnection {
+            override fun execSQL(sql: String) = delegateConn.execSQL(sql)
+            override fun query(sql: String, args: Array<String>?): SqliteCursor {
+                if (sql.startsWith("SELECT * FROM")) {
+                    executedDataQueries.add(sql)
+                }
+                return delegateConn.query(sql, args)
+            }
+            override fun close() = delegateConn.close()
+        }
+
+        val session = SqliteDatabaseSession(null, dbFile.parentFile, recordingConn)
+        try {
+            session.waitForMetaForTesting()
+            executedDataQueries.clear()
+
+            val tailRows = session.fetchVisibleRows(24_950L, 25)
+            assertEquals(25, tailRows.size)
+            assertEquals("24950", tailRows.first()[0])
+            assertEquals("event_24950", tailRows.first()[1])
+            assertEquals("24974", tailRows.last()[0])
+            assertTrue(
+                "Contiguous _rowid_ table must use O(log N) WHERE _rowid_ >= seek without OFFSET, got: $executedDataQueries",
+                executedDataQueries.isNotEmpty() && executedDataQueries.all { it.contains("WHERE _rowid_ >=") && !it.contains("OFFSET") }
+            )
+
+            executedDataQueries.clear()
+            /* 40 consecutive cell reads inside a single 128-row window must execute at most 1 SQL query */
+            for (r in 24_960 until 24_980) {
+                assertEquals(r.toString(), session.getCellText(r, 0))
+                assertEquals("event_$r", session.getCellText(r, 1))
+            }
+            assertEquals(
+                "128-row window cache must coalesce 40 consecutive getCellText calls into 1 query",
+                1,
+                executedDataQueries.size
+            )
+            assertTrue(executedDataQueries.single().contains("WHERE _rowid_ >=") && !executedDataQueries.single().contains("OFFSET"))
+        } finally {
+            session.close()
+        }
+    }
+
+    @Test(timeout = 30_000L)
+    fun sqliteSessionReadsBeyond200kRowsOnGappedTableInIsolatedReaderMode() {
+        val dbFile = File.createTempFile("gapped_250k_", ".sqlite")
+        dbFile.delete()
+        val jdbcUrl = "jdbc:sqlite:${dbFile.absolutePath}"
+        try {
+            DriverManager.getConnection(jdbcUrl).use { conn ->
+                conn.autoCommit = false
+                conn.createStatement().use { stmt ->
+                    stmt.execute("PRAGMA page_size = 4096;")
+                    stmt.execute("PRAGMA journal_mode = DELETE;")
+                    stmt.execute("CREATE TABLE ledger (id INTEGER PRIMARY KEY, code TEXT NOT NULL);")
+                }
+                conn.prepareStatement("INSERT INTO ledger (id, code) VALUES (?, ?);").use { ps ->
+                    /* Every rowid has a gap (id = i * 5 + 7), total 250,000 rows (> 200,000) */
+                    for (i in 0 until 250_000) {
+                        ps.setLong(1, i.toLong() * 5L + 7L)
+                        ps.setString(2, "tx_$i")
+                        ps.addBatch()
+                        if ((i + 1) % 10_000 == 0) ps.executeBatch()
+                    }
+                    ps.executeBatch()
+                }
+                conn.commit()
+            }
+
+            RandomAccessFile(dbFile, "r").use { raf ->
+                val reader = SqliteReader(SqlitePageSource { offset, dst, length ->
+                    raf.seek(offset)
+                    raf.read(dst, 0, length)
+                }, raf.length())
+                val isolatedSession = SqliteDatabaseSession(null, null, SqliteConnection(reader))
+                try {
+                    isolatedSession.waitForMetaForTesting(10_000L)
+                    val deepRows = isolatedSession.fetchVisibleRows(242_500L, 15)
+                    assertEquals(15, deepRows.size)
+                    assertEquals((242_500L * 5L + 7L).toString(), deepRows.first()[0])
+                    assertEquals("tx_242500", deepRows.first()[1])
+
+                    assertEquals("tx_248901", isolatedSession.getCellText(248_901, 1))
+                    assertEquals((248_901L * 5L + 7L).toString(), isolatedSession.getCellText(248_901, 0))
+                } finally {
+                    isolatedSession.close()
+                }
+            }
+        } finally {
+            dbFile.delete()
+        }
     }
 
     private fun singleRowCursor(cols: Array<String>, vals: Array<String>): SqliteCursor {

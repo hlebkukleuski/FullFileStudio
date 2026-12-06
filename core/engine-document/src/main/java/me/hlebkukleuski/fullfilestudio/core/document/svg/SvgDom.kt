@@ -158,6 +158,9 @@ internal object SvgXml {
     }
 
     fun parse(text: String): XElem {
+        if (me.hlebkukleuski.fullfilestudio.core.security.XmlSecurity.containsDangerousXmlString(text)) {
+            throw SvgXmlException("Blocked dangerous XML declaration or entity expansion in SVG")
+        }
         val p = P(text)
         val entities = HashMap<String, String>()
         if (p.starts("﻿")) p.i++

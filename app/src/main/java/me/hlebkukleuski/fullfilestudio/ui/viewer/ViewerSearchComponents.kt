@@ -33,10 +33,13 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
@@ -47,6 +50,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -68,6 +72,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import me.hlebkukleuski.fullfilestudio.ui.icons.AppIcons
 import me.hlebkukleuski.fullfilestudio.ui.theme.LocalAppPalette
 import me.hlebkukleuski.fullfilestudio.ui.theme.LocalAppStrings
 
@@ -123,9 +128,15 @@ fun ViewerExpandableSearchBar(
                     shape = RoundedCornerShape(10.dp),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
                 ) {
-                    val arrow = if (isDropdownExpanded) "▲" else "▼"
+                    Icon(
+                        imageVector = if (isDropdownExpanded) AppIcons.ArrowDropUp else AppIcons.ArrowDropDown,
+                        contentDescription = null,
+                        tint = palette.accent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(2.dp))
                     Text(
-                        text = "$arrow $resultCount",
+                        text = "$resultCount",
                         color = palette.accent,
                         fontWeight = FontWeight.Bold,
                         fontSize = 13.sp
@@ -172,7 +183,8 @@ fun PresentationFloatingSearchBar(
         ) {
             Row(
                 modifier = Modifier
-                    .padding(top = 8.dp, start = 16.dp, end = 96.dp)
+                    .displayCutoutPadding()
+                    .padding(top = 8.dp, start = 16.dp, end = 132.dp)
                     .fillMaxWidth()
                     .systemGestureExclusion()
                     .background(palette.surface.copy(alpha = 0.96f), RoundedCornerShape(12.dp))
@@ -208,9 +220,15 @@ fun PresentationFloatingSearchBar(
                         shape = RoundedCornerShape(10.dp),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
                     ) {
-                        val arrow = if (isDropdownExpanded) "▲" else "▼"
+                        Icon(
+                            imageVector = if (isDropdownExpanded) AppIcons.ArrowDropUp else AppIcons.ArrowDropDown,
+                            contentDescription = null,
+                            tint = palette.accent,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(2.dp))
                         Text(
-                            text = "$arrow $resultCount",
+                            text = "$resultCount",
                             color = palette.accent,
                             fontWeight = FontWeight.Bold,
                             fontSize = 13.sp
@@ -241,11 +259,12 @@ internal fun ViewerSearchResultsDropdown(
 ) {
     val palette = LocalAppPalette.current
     val strings = LocalAppStrings.current
-    val topPad = if (isPresentation) 64.dp else 6.dp
-    val endPad = if (isPresentation) 96.dp else 16.dp
+    val topPad = if (isPresentation) 84.dp else 6.dp
+    val endPad = if (isPresentation) 132.dp else 16.dp
 
     Column(
         modifier = modifier
+            .then(if (isPresentation) Modifier.displayCutoutPadding() else Modifier)
             .padding(top = topPad, start = 16.dp, end = endPad)
             .imePadding()
             .fillMaxWidth()

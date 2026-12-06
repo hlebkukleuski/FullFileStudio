@@ -17,6 +17,7 @@
 
 package me.hlebkukleuski.fullfilestudio.ui.theme
 
+import me.hlebkukleuski.fullfilestudio.data.support.SupportStateRepository
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
@@ -32,6 +33,7 @@ import androidx.compose.ui.graphics.Color
 import me.hlebkukleuski.fullfilestudio.data.settings.AppLanguage
 import me.hlebkukleuski.fullfilestudio.data.settings.AppSettingsManager
 import me.hlebkukleuski.fullfilestudio.data.settings.AppThemeMode
+import me.hlebkukleuski.fullfilestudio.support.SupporterTier
 import me.hlebkukleuski.fullfilestudio.ui.i18n.stringsForLanguage
 
 @Immutable
@@ -55,7 +57,7 @@ private val DarkPalette = AppPalette(
     isDark = true,
     background = Color(0xFF121212),
     surface = Color(0xFF1E1E2E),
-    surfaceElevated = Color(0xFF181825),
+    surfaceElevated = Color(0xFF28283D),
     primaryText = Color(0xFFFFFFFF),
     secondaryText = Color(0xFFBAC2DE),
     accent = Color(0xFF03DAC6),
@@ -77,23 +79,44 @@ private val LightPalette = AppPalette(
     accent = Color(0xFF00796B),
     accentSecondary = Color(0xFF5E35B1),
     border = Color(0xFFD8DEE9),
-    errorBadge = Color(0xFFD32F2F),
-    warningBadge = Color(0xFFEF6C00),
-    infoBadge = Color(0xFF1976D2),
+    errorBadge = Color(0xFFC62828),
+    warningBadge = Color(0xFFBF360C),
+    infoBadge = Color(0xFF1565C0),
     canvasBackground = Color(0xFFE9ECF2)
 )
 
 val LocalAppPalette = staticCompositionLocalOf { DarkPalette }
 val LocalAppStrings = staticCompositionLocalOf { stringsForLanguage(AppLanguage.EN) }
 val LocalAppSettingsManager = staticCompositionLocalOf<AppSettingsManager?> { null }
+val LocalSupporterTier = staticCompositionLocalOf { SupporterTier.NONE }
+val LocalSupportState = staticCompositionLocalOf<SupportStateRepository?> { null }
+
+@Immutable
+data class SettingsButtonColors(
+    val container: Color,
+    val content: Color,
+    val border: Color
+)
+
+val RatedSupporterSettingsColor = Color(0xFF0000FF)
+val DonorSupporterSettingsColor = Color(0xFFCCFF00)
+
+fun settingsButtonColorsFor(tier: SupporterTier, palette: AppPalette): SettingsButtonColors = when (tier) {
+    SupporterTier.DONATED -> SettingsButtonColors(DonorSupporterSettingsColor, Color.Black, DonorSupporterSettingsColor)
+    SupporterTier.RATED -> SettingsButtonColors(RatedSupporterSettingsColor, Color.White, RatedSupporterSettingsColor)
+    SupporterTier.NONE -> SettingsButtonColors(Color.Transparent, palette.primaryText, palette.border)
+}
 
 @Composable
 fun FullFileStudioTheme(
     settingsManager: AppSettingsManager,
+    supportState: SupportStateRepository,
     content: @Composable () -> Unit
 ) {
     val lang by settingsManager.language.collectAsState()
     val themeMode by settingsManager.themeMode.collectAsState()
+    val supporterTier by supportState.supporterTier.collectAsState()
+    val supportButtonsColored by supportState.supportButtonsColored.collectAsState()
     val systemDark = isSystemInDarkTheme()
 
     val effectiveDark = when (themeMode) {
@@ -108,29 +131,51 @@ fun FullFileStudioTheme(
     val colorScheme = if (effectiveDark) {
         darkColorScheme(
             primary = palette.accent,
-            secondary = palette.accentSecondary,
-            background = palette.background,
-            surface = palette.surface,
             onPrimary = Color.Black,
+            secondary = palette.accentSecondary,
+            onSecondary = Color.Black,
+            background = palette.background,
             onBackground = palette.primaryText,
-            onSurface = palette.primaryText
+            surface = palette.surface,
+            onSurface = palette.primaryText,
+            surfaceVariant = palette.surfaceElevated,
+            onSurfaceVariant = palette.secondaryText,
+            surfaceContainer = palette.surface,
+            surfaceContainerHigh = palette.surfaceElevated,
+            surfaceContainerLow = palette.background,
+            outline = palette.border,
+            outlineVariant = palette.border,
+            error = palette.errorBadge,
+            onError = Color.Black
         )
     } else {
         lightColorScheme(
             primary = palette.accent,
-            secondary = palette.accentSecondary,
-            background = palette.background,
-            surface = palette.surface,
             onPrimary = Color.White,
+            secondary = palette.accentSecondary,
+            onSecondary = Color.White,
+            background = palette.background,
             onBackground = palette.primaryText,
-            onSurface = palette.primaryText
+            surface = palette.surface,
+            onSurface = palette.primaryText,
+            surfaceVariant = palette.surfaceElevated,
+            onSurfaceVariant = palette.secondaryText,
+            surfaceContainer = palette.surface,
+            surfaceContainerHigh = palette.surfaceElevated,
+            surfaceContainerLow = palette.background,
+            outline = palette.border,
+            outlineVariant = palette.border,
+            error = palette.errorBadge,
+            onError = Color.White
         )
     }
 
     CompositionLocalProvider(
         LocalAppPalette provides palette,
         LocalAppStrings provides strings,
-        LocalAppSettingsManager provides settingsManager
+        LocalAppSettingsManager provides settingsManager,
+        LocalSupporterTier provides if (supportButtonsColored) supporterTier else SupporterTier.NONE,
+        LocalSupportState provides supportState
     ) {
         MaterialTheme(
             colorScheme = colorScheme,

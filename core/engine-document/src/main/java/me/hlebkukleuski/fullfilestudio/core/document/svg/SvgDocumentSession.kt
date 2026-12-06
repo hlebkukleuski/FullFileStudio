@@ -41,13 +41,14 @@ import java.util.Locale
 import java.util.zip.GZIPInputStream
 import me.hlebkukleuski.fullfilestudio.core.document.EbookTextSession
 import me.hlebkukleuski.fullfilestudio.core.engine.DocumentSession
-import me.hlebkukleuski.fullfilestudio.core.engine.PackedTileKey
 import me.hlebkukleuski.fullfilestudio.core.security.ZeroCacheReadableSource
 
 internal class SvgDocumentModel(private val source: String, private val fonts: SvgFontDb?) {
     var tree: SvgTree? = null
         private set
     var plainText: String = ""
+        private set
+    var boxedText: String = ""
         private set
     var error: String? = null
         private set
@@ -64,18 +65,23 @@ internal class SvgDocumentModel(private val source: String, private val fonts: S
             val opt = SvgOptions(resolveExternal = { resolveExternal(it) }, textRenderer = fonts?.let { SvgText(it) })
             val t = SvgConverter.convert(doc, opt)
             tree = t
-            error = if (t == null) "Документ SVG не содержит корректного корневого элемента <svg> или имеет нулевой размер." else null
+            boxedText = if (t != null) {
+                SvgDocumentSession.extractTextWithBoxes(doc, t.width, t.height).ifEmpty { plainText }
+            } else {
+                plainText
+            }
+            error = if (t == null) "SVG document has no valid root <svg> element or has zero dimensions." else null
         } catch (e: SvgXmlException) {
-            error = "Некорректная разметка SVG: ${e.message}"
+            error = "Malformed SVG markup: ${e.message}"
             tree = null
         } catch (e: StackOverflowError) {
-            error = "Слишком глубокая вложенность элементов SVG."
+            error = "SVG element nesting depth limit exceeded."
             tree = null
         } catch (e: OutOfMemoryError) {
-            error = "Недостаточно памяти для обработки SVG."
+            error = "Insufficient memory to process SVG document."
             tree = null
         } catch (e: RuntimeException) {
-            error = "Ошибка обработки SVG: ${e.localizedMessage}"
+            error = "SVG processing error: ${e.localizedMessage}"
             tree = null
         }
     }
@@ -120,6 +126,7 @@ internal class SvgDocumentModel(private val source: String, private val fonts: S
 
 class SvgDocumentSession(private val pfd: ParcelFileDescriptor) : DocumentSession {
     @Volatile private var isClosed = false
+    @Volatile private var stateVersionCounter = 1L
     @Volatile private var lastErrorMsg: String? = null
     private var model: SvgDocumentModel? = null
     private var scratch: Bitmap? = null
@@ -146,7 +153,7 @@ class SvgDocumentSession(private val pfd: ParcelFileDescriptor) : DocumentSessio
                     val r = gis.read(buf)
                     if (r == -1) break
                     total += r
-                    if (total > limit) throw SecurityException("Превышен безопасный лимит декомпрессии SVGZ (32 МБ).")
+                    if (total > limit) throw SecurityException("SVGZ decompression limit exceeded (32 MB).")
                     bos.write(buf, 0, r)
                 }
                 return bos.toByteArray()
@@ -165,6 +172,56 @@ class SvgDocumentSession(private val pfd: ParcelFileDescriptor) : DocumentSessio
             }
             walk(doc.root)
             return lines.joinToString("\n")
+        }
+
+        internal fun extractTextWithBoxes(doc: SvgDoc, treeW: Float, treeH: Float): String {
+            if (!(treeW > 0f) || !(treeH > 0f)) return extractText(doc)
+            val vbParts = doc.root.attr("viewBox")
+                ?.trim()
+                ?.split(Regex("[\\s,]+"))
+                ?.mapNotNull { it.toFloatOrNull() }
+            val vbMinX = if (vbParts != null && vbParts.size == 4 && vbParts[2] > 0f) vbParts[0] else 0f
+            val vbMinY = if (vbParts != null && vbParts.size == 4 && vbParts[3] > 0f) vbParts[1] else 0f
+            val coordW = if (vbParts != null && vbParts.size == 4 && vbParts[2] > 0f) vbParts[2] else treeW
+            val coordH = if (vbParts != null && vbParts.size == 4 && vbParts[3] > 0f) vbParts[3] else treeH
+
+            val sb = StringBuilder()
+            fun parseNum(raw: String?): Float? = raw?.trim()?.trimEnd('p', 'x', 't', '%')?.toFloatOrNull()
+            fun walk(n: SvgNode) {
+                if (n.tag == "text") {
+                    val raw = n.descendants().filter { it.isText }.joinToString("") { it.textContent() }.trim()
+                    if (raw.isNotEmpty()) {
+                        val xVal = parseNum(n.attr("x")?.split(Regex("[\\s,]+"))?.firstOrNull())
+                        val yVal = parseNum(n.attr("y")?.split(Regex("[\\s,]+"))?.firstOrNull())
+                        val fs = (parseNum(n.attr("font-size")) ?: (coordH * 0.03f)).coerceIn(coordH * 0.008f, coordH * 0.25f)
+                        if (xVal != null && yVal != null) {
+                            val anchor = n.attr("text-anchor")?.trim()?.lowercase(Locale.ROOT)
+                            val estW = (raw.length * fs * 0.56f).coerceIn(fs * 0.5f, coordW * 0.95f)
+                            val leftCoord = when (anchor) {
+                                "middle" -> xVal - estW * 0.5f
+                                "end" -> xVal - estW
+                                else -> xVal
+                            }
+                            val nl = ((leftCoord - vbMinX) / coordW).coerceIn(0f, 0.98f)
+                            val nb = ((yVal - vbMinY + fs * 0.2f) / coordH).coerceIn(0.01f, 1f)
+                            val nt = ((yVal - vbMinY - fs * 0.9f) / coordH).coerceIn(0f, nb - 0.005f)
+                            val nr = (nl + estW / coordW).coerceIn(nl + 0.005f, 1f)
+                            for (line in raw.lines()) {
+                                val clean = line.trim()
+                                if (clean.isNotEmpty()) {
+                                    sb.append(String.format(Locale.US, "[PDF_BOX:%.4f,%.4f,%.4f,%.4f]%s\n", nl, nt, nr, nb, clean))
+                                }
+                            }
+                        } else {
+                            sb.append(raw).append('\n')
+                        }
+                    }
+                    return
+                }
+                for (c in n.children) walk(c)
+            }
+            walk(doc.root)
+            return sb.toString().trim()
         }
 
         fun looksLikeSvg(bytes: ByteArray): Boolean = try {
@@ -222,13 +279,13 @@ class SvgDocumentSession(private val pfd: ParcelFileDescriptor) : DocumentSessio
         val src = ZeroCacheReadableSource(pfd.fileDescriptor)
         val rawSize = minOf(src.size, MAX_SVG_UNCOMPRESSED_BYTES.toLong()).toInt()
         if (rawSize <= 0) {
-            lastErrorMsg = "Файл SVG/SVGZ пуст (0 байт)."
+            lastErrorMsg = "SVG/SVGZ file is empty (0 bytes)."
             return null
         }
         val direct = ByteBuffer.allocateDirect(rawSize)
         val read = src.readAt(0L, direct)
         if (read <= 0) {
-            lastErrorMsg = "Не удалось прочитать данные SVG/SVGZ."
+            lastErrorMsg = "Unable to read SVG/SVGZ data."
             return null
         }
         val raw = ByteArray(read)
@@ -240,7 +297,7 @@ class SvgDocumentSession(private val pfd: ParcelFileDescriptor) : DocumentSessio
             lastErrorMsg = e.message
             null
         } catch (e: Exception) {
-            lastErrorMsg = "Повреждённый архив SVGZ (ошибка декомпрессии GZIP): ${e.localizedMessage}"
+            lastErrorMsg = "Corrupted SVGZ archive (GZIP decompression error): ${e.localizedMessage}"
             null
         }
     }
@@ -253,7 +310,10 @@ class SvgDocumentSession(private val pfd: ParcelFileDescriptor) : DocumentSessio
 
     override fun getDocumentHeight(): Float = model?.tree?.height?.takeIf { it > 0f } ?: 1000f
 
-    override fun getPageText(pageIndex: Int): String = model?.plainText ?: ""
+    override fun getPageText(pageIndex: Int): String {
+        val m = model ?: return ""
+        return if (pageIndex == -1) m.plainText else m.boxedText.ifEmpty { m.plainText }
+    }
 
     override fun search(query: String, startPage: Int): Long {
         if (query.isBlank() || isClosed) return -1L
@@ -282,11 +342,48 @@ class SvgDocumentSession(private val pfd: ParcelFileDescriptor) : DocumentSessio
         val m = model ?: return false
         m.build()
         lastErrorMsg = m.error
-        return m.tree != null
+        if (m.tree != null) {
+            stateVersionCounter++
+            return true
+        }
+        return false
     }
+
+    override fun getStateVersion(): Long = stateVersionCounter
 
     @Synchronized
     override fun renderTile(pageIndex: Int, tileX: Int, tileY: Int, zoomPermille: Int, bitmap: Bitmap) {
+        renderSvgRegionInternal(tileX, tileY, bitmap.width.toFloat(), bitmap.height.toFloat(), zoomPermille, bitmap)
+    }
+
+    @Synchronized
+    override fun renderRegionTile(
+        pageIndex: Int,
+        tileCenterX: Int,
+        tileCenterY: Int,
+        referenceWidth: Int,
+        referenceHeight: Int,
+        zoomPermille: Int,
+        tileBitmap: Bitmap
+    ) {
+        renderSvgRegionInternal(
+            tileCenterX,
+            tileCenterY,
+            referenceWidth.toFloat(),
+            referenceHeight.toFloat(),
+            zoomPermille,
+            tileBitmap
+        )
+    }
+
+    private fun renderSvgRegionInternal(
+        tileX: Int,
+        tileY: Int,
+        refWidth: Float,
+        refHeight: Float,
+        zoomPermille: Int,
+        bitmap: Bitmap
+    ) {
         if (isClosed) return
         val canvas = Canvas(bitmap)
         canvas.drawColor(Color.WHITE)
@@ -294,8 +391,8 @@ class SvgDocumentSession(private val pfd: ParcelFileDescriptor) : DocumentSessio
         val docW = t.width
         val docH = t.height
         if (!(docW > 0f) || !(docH > 0f)) return
-        val fitScale = minOf((bitmap.width - 80f) / docW, (bitmap.height - 80f) / docH).coerceAtLeast(0.001f)
-        val userZoom = (zoomPermille / 1000f).coerceIn(0.25f, 10f)
+        val fitScale = minOf(refWidth / docW, refHeight / docH).coerceAtLeast(0.001f)
+        val userZoom = (zoomPermille / 1000f).coerceIn(0.25f, 8.0f)
         val s = fitScale * userZoom
         val dx = (bitmap.width - docW * s) / 2f - tileX
         val dy = (bitmap.height - docH * s) / 2f - tileY
@@ -309,16 +406,13 @@ class SvgDocumentSession(private val pfd: ParcelFileDescriptor) : DocumentSessio
         try {
             SvgRender.render(t, Ts(s, 0f, 0f, s, dx, dy), layer)
         } catch (e: OutOfMemoryError) {
-            lastErrorMsg = "Недостаточно памяти для отрисовки SVG."
+            lastErrorMsg = "Insufficient memory to rasterize SVG."
         } catch (e: RuntimeException) {
-            lastErrorMsg = "Ошибка отрисовки SVG: ${e.localizedMessage}"
+            lastErrorMsg = "SVG rasterization error: ${e.localizedMessage}"
         }
         canvas.drawBitmap(layer, 0f, 0f, null)
     }
 
-    override fun renderTile(key: PackedTileKey, bitmap: Bitmap) {
-        renderTile(key.zoom, key.x, key.y, 1000, bitmap)
-    }
 
     @Synchronized
     override fun close() {

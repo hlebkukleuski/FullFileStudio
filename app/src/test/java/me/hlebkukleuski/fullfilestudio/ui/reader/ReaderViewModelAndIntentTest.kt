@@ -21,6 +21,7 @@ import android.content.Context
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.os.SharedMemory
+import android.system.Os
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
@@ -29,6 +30,7 @@ import java.io.File
 import java.io.FileDescriptor
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
@@ -56,8 +58,9 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
 /**
- * Verifies pure UDF [ReaderViewModel] behavior, [SavedStateHandle] process-death state restoration,
- * [AppContainer] DI isolation, and [DocumentIntentResolver] sandbox URI security boundaries.
+ * Verifies pure UDF [ReaderViewModel] behavior, full [PersistedViewerState] survival across
+ * [SavedStateHandle] process death, [AppContainer] DI isolation, and [DocumentIntentResolver]
+ * sandbox URI + non-blocking FIFO security boundaries.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
@@ -70,11 +73,13 @@ class ReaderViewModelAndIntentTest {
         private val nextId = AtomicInteger(10)
         val activeSheets = HashMap<Int, Int>()
         val archiveSessions = HashSet<Int>()
+        val resolvedExtensions = HashMap<Int, String>()
 
         override fun openSession(pfd: ParcelFileDescriptor?, extension: String?): Int {
             pfd?.close()
             val id = nextId.getAndIncrement()
             activeSheets[id] = 0
+            resolvedExtensions[id] = extension ?: ""
             if (extension == "zip") {
                 archiveSessions.add(id)
             }
@@ -84,6 +89,30 @@ class ReaderViewModelAndIntentTest {
         override fun openSessionWithPassword(pfd: ParcelFileDescriptor?, extension: String?, password: String?): Int {
             return openSession(pfd, extension)
         }
+
+        override fun acquireTileArena(sessionId: Int, regionChannel: Boolean, minSlotBytes: Int): SharedMemory? = null
+
+        override fun renderTileToArena(
+            sessionId: Int,
+            pageIndex: Int,
+            tileX: Int,
+            tileY: Int,
+            zoomPermille: Int,
+            width: Int,
+            height: Int
+        ): Int = -1
+
+        override fun renderRegionTileToArena(
+            sessionId: Int,
+            pageIndex: Int,
+            tileCenterX: Int,
+            tileCenterY: Int,
+            referenceWidth: Int,
+            referenceHeight: Int,
+            zoomPermille: Int,
+            tileWidth: Int,
+            tileHeight: Int
+        ): Int = -1
 
         override fun renderTile(
             sessionId: Int,
@@ -96,28 +125,56 @@ class ReaderViewModelAndIntentTest {
             sharedMemory: SharedMemory?
         ): Boolean = true
 
+        override fun renderRegionTile(
+            sessionId: Int,
+            pageIndex: Int,
+            tileCenterX: Int,
+            tileCenterY: Int,
+            referenceWidth: Int,
+            referenceHeight: Int,
+            zoomPermille: Int,
+            tileWidth: Int,
+            tileHeight: Int,
+            sharedMemory: SharedMemory?
+        ): Boolean = true
+
+        override fun configureRenderOptions(
+            sessionId: Int,
+            isLightTheme: Boolean,
+            localeOrdinal: Int,
+            slideAnimationStep: Int,
+            illustrationOnlyIndex: Int
+        ) {}
+
         override fun search(sessionId: Int, query: String?, startPage: Int): Long = 0L
 
         override fun closeSession(sessionId: Int) {
             activeSheets.remove(sessionId)
             archiveSessions.remove(sessionId)
+            resolvedExtensions.remove(sessionId)
         }
 
         override fun getPageCount(sessionId: Int): Int = 12
         override fun is3dSession(sessionId: Int): Boolean = false
-        override fun exportMeshScene(sessionId: Int): SharedMemory? = null
+        override fun getMeshSceneEncodedSize(sessionId: Int): Int = -1
+        override fun exportMeshScene(sessionId: Int, sharedMemory: SharedMemory?): Boolean = false
         override fun getPageText(sessionId: Int, pageIndex: Int): String = "Page ${pageIndex + 1} content"
         override fun getDocumentWidth(sessionId: Int): Float = 1200f
         override fun getDocumentHeight(sessionId: Int): Float = 1600f
         override fun registerSessionStateCallback(sessionId: Int, callback: ISessionStateCallback?) {}
+        var missingResourcesToReport: Array<String> = emptyArray()
+        val providedResourceNames = ArrayList<String>()
+
         override fun getStateVersion(sessionId: Int): Long = if (activeSheets.containsKey(sessionId)) 1L else -1L
         override fun getLastError(sessionId: Int): String? = null
-        override fun getMissingResources(sessionId: Int): Array<String> = emptyArray()
+        override fun getMissingResources(sessionId: Int): Array<String> =
+            missingResourcesToReport.filter { it !in providedResourceNames }.toTypedArray()
         override fun provideResource(sessionId: Int, name: String?, pfd: ParcelFileDescriptor?): Boolean {
             pfd?.close()
-            return false
+            if (name != null) providedResourceNames.add(name)
+            return name != null
         }
-        override fun applyProvidedResources(sessionId: Int): Boolean = false
+        override fun applyProvidedResources(sessionId: Int): Boolean = providedResourceNames.isNotEmpty()
         override fun isArchiveSession(sessionId: Int): Boolean = archiveSessions.contains(sessionId)
         override fun getArchiveEntries(sessionId: Int): Array<String> = arrayOf("notes/report.txt (24 B)")
         override fun openVirtualFile(sessionId: Int, entryPath: String?): ParcelFileDescriptor? {
@@ -136,6 +193,23 @@ class ReaderViewModelAndIntentTest {
         override fun getSelectedRangeText(sessionId: Int, startRow: Int, startCol: Int, endRow: Int, endCol: Int): String = "R0C0"
         override fun getRowHeights(sessionId: Int): FloatArray = floatArrayOf(32f, 32f)
         override fun isCopyRestricted(sessionId: Int): Boolean = false
+        override fun getResolvedExtension(sessionId: Int): String = resolvedExtensions[sessionId] ?: ""
+        override fun probeMediaFile(pfd: ParcelFileDescriptor?, extensionHint: String?): String? {
+            try { pfd?.close() } catch (_: Exception) {}
+            return null
+        }
+        override fun parseAviIndexIsolated(pfd: ParcelFileDescriptor?): SharedMemory? {
+            try { pfd?.close() } catch (_: Exception) {}
+            return null
+        }
+        override fun extractSubtitlesIsolated(pfd: ParcelFileDescriptor?, extensionHint: String?): SharedMemory? {
+            try { pfd?.close() } catch (_: Exception) {}
+            return null
+        }
+        override fun parseExternalSubtitlesIsolated(pfd: ParcelFileDescriptor?, nameHint: String?): SharedMemory? {
+            try { pfd?.close() } catch (_: Exception) {}
+            return null
+        }
     }
 
     private class FakeAppContainer(
@@ -145,6 +219,14 @@ class ReaderViewModelAndIntentTest {
         override val settingsManager = AppSettingsManager(context)
         override val bootstrapper = FirstLaunchEngineBootstrapper(context, settingsManager)
         override val documentIntentResolver = DocumentIntentResolver(context)
+        override val standaloneUpdateManager = me.hlebkukleuski.fullfilestudio.StandaloneUpdateManager(
+            context,
+            kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob())
+        )
+        override val supportState = me.hlebkukleuski.fullfilestudio.data.support.SupportStateRepository(context)
+        override val supportGateway = me.hlebkukleuski.fullfilestudio.support.FlavorSupportGateway(context, supportState)
+        override val fileClipboardExporter = me.hlebkukleuski.fullfilestudio.clipboard.FileClipboardExporter(context)
+        override val linkOpener = me.hlebkukleuski.fullfilestudio.browser.FlavorLinkOpener()
 
         override fun createIsolatedRenderClient(timeoutMessageProvider: () -> String): IsolatedRenderClient {
             return object : IsolatedRenderClient {
@@ -156,19 +238,16 @@ class ReaderViewModelAndIntentTest {
             }
         }
 
-        override fun classifyHostOrMediaFormat(
+        override fun isHostMediaFormat(
             format: DetectedFormat,
             effectiveExt: String,
             headerSignature: ByteArray
-        ): Pair<Boolean, Boolean> = false to false
+        ): Boolean = false
 
-        override fun createHostOrMediaSession(
+        override fun createHostMediaSession(
             uri: Uri,
             sourcePfd: ParcelFileDescriptor,
-            format: DetectedFormat,
             effectiveExt: String,
-            isMedia: Boolean,
-            isHostDecodedImage: Boolean,
             allowMediaReuse: Boolean
         ): DocumentSession {
             throw UnsupportedOperationException("All test formats route through FakeIsolatedEngineStub")
@@ -189,7 +268,7 @@ class ReaderViewModelAndIntentTest {
     }
 
     @Test
-    fun udfActionsAndSavedStateHandleRestoreUriPageAndSheetAcrossProcessDeath() = runBlocking {
+    fun udfActionsAndSavedStateHandleRestoreFullViewerStateAcrossProcessDeath() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val stub = FakeIsolatedEngineStub()
         val container = FakeAppContainer(context, stub)
@@ -214,21 +293,45 @@ class ReaderViewModelAndIntentTest {
         assertEquals(0, openedState.savedPageIndex)
         assertEquals(0, openedState.savedSheetIndex)
 
-        vm1.dispatch(ReaderUiAction.PageChanged(7))
-        vm1.dispatch(ReaderUiAction.SheetChanged(2))
+        val richState = PersistedViewerState(
+            pageIndex = 7,
+            sheetIndex = 2,
+            zoomScale = 3.5f,
+            panOffsetX = -180f,
+            panOffsetY = -95f,
+            orbitYaw = 142f,
+            orbitPitch = -35f,
+            reflowFontScale = 1.45f,
+            htmlBrowserMode = false,
+            htmlZoomPercent = 130,
+            isSearchVisible = true,
+            searchQuery = "Q2"
+        )
+        val stateBeforeSync = vm1.uiState.value
+        for (frame in 1..60) {
+            vm1.dispatch(
+                ReaderUiAction.SyncViewerState(
+                    richState.copy(panOffsetX = -frame.toFloat(), panOffsetY = -frame * 0.5f)
+                )
+            )
+        }
+        vm1.dispatch(ReaderUiAction.SyncViewerState(richState))
+        assertTrue(
+            "SyncViewerState while session is open must NEVER re-emit root ReaderUiState (0 root recompositions)",
+            vm1.uiState.value === stateBeforeSync
+        )
+        assertEquals(richState, vm1.currentPersistedViewerState)
 
         assertEquals(fileUri.toString(), initialHandle.get<String>(ReaderViewModel.KEY_LAST_OPENED_URI))
         assertEquals(7, initialHandle.get<Int>(ReaderViewModel.KEY_SAVED_PAGE_INDEX))
         assertEquals(2, initialHandle.get<Int>(ReaderViewModel.KEY_SAVED_SHEET_INDEX))
+        assertEquals(3.5f, initialHandle.get<Float>(ReaderViewModel.KEY_SAVED_ZOOM_SCALE)!!, 0.001f)
+        assertEquals(142f, initialHandle.get<Float>(ReaderViewModel.KEY_SAVED_ORBIT_YAW)!!, 0.001f)
+        assertEquals("Q2", initialHandle.get<String>(ReaderViewModel.KEY_SAVED_SEARCH_QUERY))
         vm1.releaseAllSessionsAndUnbind()
 
-        val recreatedHandle = SavedStateHandle(
-            mapOf(
-                ReaderViewModel.KEY_LAST_OPENED_URI to initialHandle.get<String>(ReaderViewModel.KEY_LAST_OPENED_URI),
-                ReaderViewModel.KEY_SAVED_PAGE_INDEX to initialHandle.get<Int>(ReaderViewModel.KEY_SAVED_PAGE_INDEX),
-                ReaderViewModel.KEY_SAVED_SHEET_INDEX to initialHandle.get<Int>(ReaderViewModel.KEY_SAVED_SHEET_INDEX)
-            )
-        )
+        val persistedMap = initialHandle.keys().associateWith { key -> initialHandle.get<Any?>(key) }
+        val recreatedHandle = SavedStateHandle(persistedMap)
         val vm2 = ReaderViewModel(
             savedStateHandle = recreatedHandle,
             container = container,
@@ -236,16 +339,14 @@ class ReaderViewModelAndIntentTest {
             mainDispatcher = Dispatchers.Unconfined
         )
 
-        assertEquals(7, vm2.uiState.value.savedPageIndex)
-        assertEquals(2, vm2.uiState.value.savedSheetIndex)
+        assertEquals(richState, vm2.uiState.value.viewerState)
 
         vm2.restoreSavedPendingState()
         val restoredState = withTimeout(5_000L) {
             vm2.uiState.first { it.currentSession != null }
         }
         assertEquals(fileUri, restoredState.lastOpenedUri)
-        assertEquals(7, restoredState.savedPageIndex)
-        assertEquals(2, restoredState.savedSheetIndex)
+        assertEquals(richState, restoredState.viewerState)
         assertEquals(2, restoredState.currentSession!!.getActiveSheetIndex())
         vm2.releaseAllSessionsAndUnbind()
     }
@@ -288,6 +389,60 @@ class ReaderViewModelAndIntentTest {
         vm.dispatch(ReaderUiAction.NavigateBack)
         assertNull(vm.uiState.value.currentSession)
         assertNull(handle.get<String>(ReaderViewModel.KEY_LAST_OPENED_URI))
+    }
+
+    @Test
+    fun staleSyncViewerStateFromPreviousSessionDoesNotBleedIntoNextFile() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val stub = FakeIsolatedEngineStub()
+        val container = FakeAppContainer(context, stub)
+
+        val fileA = tempFolder.newFile("first_doc.pdf").apply {
+            writeBytes(byteArrayOf('%'.code.toByte(), 'P'.code.toByte(), 'D'.code.toByte(), 'F'.code.toByte(), '-'.code.toByte()))
+        }
+        val fileB = tempFolder.newFile("second_doc.pdf").apply {
+            writeBytes(byteArrayOf('%'.code.toByte(), 'P'.code.toByte(), 'D'.code.toByte(), 'F'.code.toByte(), '-'.code.toByte()))
+        }
+        val handle = SavedStateHandle()
+        val vm = ReaderViewModel(
+            savedStateHandle = handle,
+            container = container,
+            ioDispatcher = Dispatchers.Unconfined,
+            mainDispatcher = Dispatchers.Unconfined
+        )
+
+        vm.dispatch(ReaderUiAction.OpenUri(Uri.fromFile(fileA)))
+        val sessionA = withTimeout(5_000L) {
+            vm.uiState.first { it.currentSession != null }.currentSession!!
+        }
+        val dirtyStateA = PersistedViewerState(
+            pageIndex = 4,
+            isSearchVisible = true,
+            searchQuery = "BetaReceipt"
+        )
+        vm.dispatch(ReaderUiAction.SyncViewerState(dirtyStateA, sessionA))
+        assertEquals("BetaReceipt", vm.currentPersistedViewerState.searchQuery)
+
+        // Switching to file B resets viewer state; simulated delayed onDispose flush from session A must be ignored.
+        vm.dispatch(ReaderUiAction.OpenUri(Uri.fromFile(fileB)))
+        val sessionB = withTimeout(5_000L) {
+            vm.uiState.first { it.currentSession != null && it.currentSession !== sessionA }.currentSession!!
+        }
+        assertFalse(vm.currentPersistedViewerState.isSearchVisible)
+        assertEquals("", vm.currentPersistedViewerState.searchQuery)
+
+        vm.dispatch(ReaderUiAction.SyncViewerState(dirtyStateA, sourceSession = sessionA))
+        assertFalse(
+            "Stale SyncViewerState from disposed previous session must not re-enable search on new file",
+            vm.currentPersistedViewerState.isSearchVisible
+        )
+        assertEquals("", vm.currentPersistedViewerState.searchQuery)
+        assertEquals(0, vm.currentPersistedViewerState.pageIndex)
+
+        val freshStateB = PersistedViewerState(pageIndex = 2, isSearchVisible = true, searchQuery = "Gamma")
+        vm.dispatch(ReaderUiAction.SyncViewerState(freshStateB, sourceSession = sessionB))
+        assertEquals("Gamma", vm.currentPersistedViewerState.searchQuery)
+        vm.releaseAllSessionsAndUnbind()
     }
 
     @Test
@@ -342,6 +497,40 @@ class ReaderViewModelAndIntentTest {
         assertFalse("Internal storage security errors must never allow HEX fallback", err.allowHexFallback)
     }
 
+    @Test(timeout = 3_000L)
+    fun namedPipeFifoFileUriIsRejectedNonBlockingWithoutHangingOpen() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val resolver = DocumentIntentResolver(context)
+        val fifoFile = File(tempFolder.root, "trap_pipe.pdf")
+
+        val fifoCreated = try {
+            Os.mkfifo(fifoFile.absolutePath, 384 /* 0600 */)
+            fifoFile.exists()
+        } catch (_: Throwable) {
+            try {
+                val proc = ProcessBuilder("mkfifo", fifoFile.absolutePath).start()
+                proc.waitFor(2, TimeUnit.SECONDS) && proc.exitValue() == 0 && fifoFile.exists()
+            } catch (_: Throwable) {
+                false
+            }
+        }
+        if (!fifoCreated) return
+
+        var threwSecurity = false
+        try {
+            val pfd = resolver.openSeekableDescriptor(
+                uri = Uri.fromFile(fifoFile),
+                virtualDupProvider = { null },
+                bufferingErrorPrefix = "Buffer error",
+                onBufferingProgress = {}
+            )
+            pfd?.close()
+        } catch (_: SecurityException) {
+            threwSecurity = true
+        }
+        assertTrue("Named pipe (FIFO) without a writer must be rejected via O_NONBLOCK + fstat immediately", threwSecurity)
+    }
+
     @Test
     fun fullFileStudioAppInitializesDiContainerCleanly() {
         val app = ApplicationProvider.getApplicationContext<Context>() as FullFileStudioApp
@@ -349,5 +538,30 @@ class ReaderViewModelAndIntentTest {
         assertNotNull(app.container.settingsManager)
         assertNotNull(app.container.bootstrapper)
         assertNotNull(app.container.documentIntentResolver)
+    }
+
+    @Test
+    fun companionResourceResolutionDiscoversLocalSidecarsAndSurfacesRemainingMissing() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val stub = FakeIsolatedEngineStub().apply {
+            missingResourcesToReport = arrayOf("-wal", "absent.bin")
+        }
+        val dir = tempFolder.newFolder("db_bundle")
+        val dbFile = File(dir, "main.sqlite").apply { writeBytes("SQLite format 3\u0000".toByteArray(StandardCharsets.US_ASCII)) }
+        File(dir, "main.sqlite-wal").apply { writeBytes(byteArrayOf(0x37, 0x7F, 0x06, 0x82.toByte())) }
+
+        val vm = ReaderViewModel(
+            savedStateHandle = SavedStateHandle(),
+            container = FakeAppContainer(context, stub),
+            ioDispatcher = Dispatchers.Unconfined,
+            mainDispatcher = Dispatchers.Unconfined
+        )
+        vm.dispatch(ReaderUiAction.OpenUri(Uri.fromFile(dbFile)))
+        val state = withTimeout(5_000L) {
+            vm.uiState.first { it.currentSession != null }
+        }
+        assertTrue("Local -wal companion must be resolved and provided", "-wal" in stub.providedResourceNames)
+        assertEquals(listOf("absent.bin"), state.missingCompanionResources)
+        vm.releaseAllSessionsAndUnbind()
     }
 }

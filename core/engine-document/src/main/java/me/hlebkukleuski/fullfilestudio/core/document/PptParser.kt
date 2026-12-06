@@ -292,6 +292,42 @@ internal class PptPresentation(
         return DEFAULT_SCHEME
     }
 
+    fun slideTextWithBoxes(index: Int): String {
+        val slide = slides.getOrNull(index) ?: return ""
+        val sw = slideWidth.toFloat().coerceAtLeast(1f)
+        val sh = slideHeight.toFloat().coerceAtLeast(1f)
+        val sb = StringBuilder()
+        fun walk(list: List<PptShape>) {
+            for (s in list) {
+                if (s.isHidden) continue
+                val txt = s.text?.plainText?.trim()
+                if (!txt.isNullOrEmpty()) {
+                    val lines = txt.lines().map { it.trim() }.filter { it.isNotEmpty() }
+                    val a = s.anchor
+                    if (a != null && a.size >= 4 && a[2] > a[0] && a[3] > a[1]) {
+                        val nl = (a[0] / sw).coerceIn(0f, 0.99f)
+                        val nt = (a[1] / sh).coerceIn(0f, 0.99f)
+                        val nr = (a[2] / sw).coerceIn(nl + 0.005f, 1f)
+                        val nb = (a[3] / sh).coerceIn(nt + 0.005f, 1f)
+                        val stepH = (nb - nt) / lines.size.coerceAtLeast(1)
+                        for ((i, line) in lines.withIndex()) {
+                            val lt = nt + i * stepH
+                            val lb = (lt + stepH).coerceIn(lt + 0.004f, 1f)
+                            sb.append(String.format(java.util.Locale.US, "[PDF_BOX:%.4f,%.4f,%.4f,%.4f]%s\n", nl, lt, nr, lb, line))
+                        }
+                    } else {
+                        lines.forEach { sb.append(it).append('\n') }
+                    }
+                }
+                walk(s.children)
+            }
+        }
+        walk(slide.shapes)
+        val notes = notesText[slide.notesIdRef]?.trim().orEmpty()
+        if (notes.isNotEmpty()) sb.append("\n[Notes]\n").append(notes)
+        return sb.toString().trim()
+    }
+
     fun slideText(index: Int): String {
         val slide = slides.getOrNull(index) ?: return ""
         val sb = StringBuilder()

@@ -34,7 +34,7 @@ import java.util.zip.Inflater
 import java.util.zip.ZipInputStream
 import me.hlebkukleuski.fullfilestudio.core.engine.DetectedFormat
 import me.hlebkukleuski.fullfilestudio.core.engine.DocumentSession
-import me.hlebkukleuski.fullfilestudio.core.engine.PackedTileKey
+import me.hlebkukleuski.fullfilestudio.core.security.XmlSecurity
 import org.xmlpull.v1.XmlPullParser
 
 class EbookTextSession(
@@ -170,13 +170,13 @@ class EbookTextSession(
                 }
             }
         } catch (sec: SecurityException) {
-            parseError = sec.message ?: "Заблокирована потенциальная XXE/Zip-Bomb атака."
+            parseError = sec.message ?: "Blocked potential XXE or Zip-Bomb payload."
         } catch (e: Exception) {
-            parseError = "Ошибка структуры контейнера (${format.name}): ${e.localizedMessage ?: "файл повреждён"}"
+            parseError = "Container structure error (${format.name}): ${e.localizedMessage ?: "corrupted file"}"
         }
 
         if (fullText.isBlank() && embeddedImages.isEmpty() && parseError == null) {
-            parseError = "Не удалось извлечь текст из контейнера ${format.name}: файл пуст, зашифрован или повреждён."
+            parseError = "Unable to extract text from ${format.name} container: file is empty, encrypted, or corrupted."
         }
 
         val isHtmlContainer = format == DetectedFormat.MHTML ||
@@ -310,7 +310,7 @@ class EbookTextSession(
                     if (uncompSize != 0xFFFFFFFFL && uncompSize > 16L * 1024L * 1024L &&
                         compSize > 0L && (uncompSize / compSize) > 150L
                     ) {
-                        throw SecurityException("Превышен безопасный лимит распаковки контейнера (защита от Zip-бомб).")
+                        throw SecurityException("Container decompression limit exceeded (Zip-Bomb protection).")
                     }
                     candidates.add(
                         CdEntryCandidate(
@@ -401,7 +401,7 @@ class EbookTextSession(
                 if (count > 0) {
                     total += count
                     if (total > 16L * 1024L * 1024L && (total / compLen) > 150L) {
-                        throw SecurityException("Превышен безопасный лимит распаковки записи (защита от Zip-бомб).")
+                        throw SecurityException("Archive entry decompression limit exceeded (Zip-Bomb protection).")
                     }
                     if (total > maxAllowed) {
                         return null
@@ -456,11 +456,11 @@ class EbookTextSession(
                             if (entryUnpacked > 16L * 1024L * 1024L &&
                                 (entryUnpacked / entryCompHint.coerceAtLeast(1L)) > 150L
                             ) {
-                                throw SecurityException("Превышен безопасный лимит распаковки контейнера (защита от Zip-бомб).")
+                                throw SecurityException("Container decompression limit exceeded (Zip-Bomb protection).")
                             }
                             if (totalBytes > maxAllowedBytes + 32 * 1024 * 1024L) {
                                 if (fileSize in 1L..(totalBytes / 150L)) {
-                                    throw SecurityException("Превышен безопасный лимит распаковки контейнера (защита от Zip-бомб).")
+                                    throw SecurityException("Container decompression limit exceeded (Zip-Bomb protection).")
                                 }
                                 break
                             }
@@ -483,8 +483,7 @@ class EbookTextSession(
         if (relsBytes == null) return emptyMap()
         val map = HashMap<String, String>()
         try {
-            val parser = createSafeXmlParser()
-            parser.setInput(InputStreamReader(ByteArrayInputStream(relsBytes), StandardCharsets.UTF_8))
+            val parser = XmlSecurity.openSecurePullParser(relsBytes, "UTF-8", namespaceAware = true)
             var ev = parser.eventType
             while (ev != XmlPullParser.END_DOCUMENT) {
                 val local = parser.name?.substringAfterLast(':')?.lowercase(Locale.ROOT) ?: ""
@@ -598,8 +597,7 @@ class EbookTextSession(
                         val manifestHrefById = HashMap<String, String>()
                         val spineIdrefs = mutableListOf<String>()
 
-                        val parser = createSafeXmlParser()
-                        parser.setInput(InputStreamReader(ByteArrayInputStream(opfEntry.value), StandardCharsets.UTF_8))
+                        val parser = XmlSecurity.openSecurePullParser(opfEntry.value, "UTF-8", namespaceAware = true)
                         var ev = parser.eventType
                         while (ev != XmlPullParser.END_DOCUMENT) {
                             if (ev == XmlPullParser.START_TAG) {
@@ -750,28 +748,28 @@ class EbookTextSession(
         }
 
         private fun stripDoctypePreserveEntities(xml: String): String {
+            XmlSecurity.checkSafeXmlString(xml)
             val idx = xml.indexOf("<!DOCTYPE", ignoreCase = true)
             if (idx < 0) return xml
-            val headSlice = xml.substring(idx, minOf(xml.length, idx + 8192))
-            if (headSlice.contains("<!ENTITY", ignoreCase = true) ||
-                headSlice.contains("SYSTEM", ignoreCase = true) ||
-                headSlice.contains("PUBLIC", ignoreCase = true)
-            ) {
-                if (headSlice.contains("<!ENTITY", ignoreCase = true)) {
-                    throw SecurityException("Обнаружена запрещённая внешняя сущность (XXE) в DOCTYPE.")
-                }
-            }
             val sb = StringBuilder(xml.length)
             sb.append(xml, 0, idx)
             var p = idx + 9
             var bracketDepth = 0
+            var quote = '\u0000'
             while (p < xml.length) {
                 val c = xml[p]
-                if (c == '[') bracketDepth++
-                else if (c == ']' && bracketDepth > 0) bracketDepth--
-                else if (c == '>' && bracketDepth == 0) {
-                    p++
-                    break
+                if (quote != '\u0000') {
+                    if (c == quote) quote = '\u0000'
+                } else {
+                    when (c) {
+                        '"', '\'' -> quote = c
+                        '[' -> bracketDepth++
+                        ']' -> if (bracketDepth > 0) bracketDepth--
+                        '>' -> if (bracketDepth == 0) {
+                            p++
+                            break
+                        }
+                    }
                 }
                 p++
             }
@@ -805,17 +803,6 @@ class EbookTextSession(
                 .replace("&euro;", "€")
         }
 
-        fun createSafeXmlParser(): XmlPullParser {
-            val factory = org.xmlpull.v1.XmlPullParserFactory.newInstance()
-            factory.isNamespaceAware = true
-            factory.isValidating = false
-            try { factory.setFeature(XmlPullParser.FEATURE_PROCESS_DOCDECL, false) } catch (_: Throwable) {}
-            try { factory.setFeature("http://xmlpull.org/v1/doc/features.html#process-docdecl", false) } catch (_: Throwable) {}
-            try { factory.setFeature("http://xml.org/sax/features/external-general-entities", false) } catch (_: Throwable) {}
-            try { factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false) } catch (_: Throwable) {}
-            return factory.newPullParser()
-        }
-
         fun extractXmlBytesWithCharset(
             bytes: ByteArray,
             out: StringBuilder,
@@ -823,9 +810,9 @@ class EbookTextSession(
             onInlineImageRef: ((String) -> Unit)? = null
         ) {
             if (bytes.isEmpty()) return
+            XmlSecurity.checkSafeXmlBytes(bytes)
             val xmlString = decodeAndPreprocessXml(bytes)
-            val parser = createSafeXmlParser()
-            parser.setInput(StringReader(xmlString))
+            val parser = XmlSecurity.openSecurePullParser(xmlString, namespaceAware = true)
             extractTextFromParser(parser, out, onBinaryImageDecoded, onInlineImageRef)
         }
 
@@ -878,12 +865,12 @@ class EbookTextSession(
 
                 when (eventType) {
                     XmlPullParser.DOCDECL -> {
-                        throw SecurityException("Обнаружено объявление DOCTYPE/DTD (защита от XXE-инъекций).")
+                        throw SecurityException("Blocked DOCTYPE/DTD declaration (XXE protection).")
                     }
                     XmlPullParser.ENTITY_REF -> {
                         val resolved = parser.text
                         if (resolved.isNullOrEmpty()) {
-                            throw SecurityException("Попытка обращения к внешней сущности XML (XXE).")
+                            throw SecurityException("Blocked external XML entity reference (XXE).")
                         }
                     }
                     XmlPullParser.START_TAG -> {
@@ -1566,7 +1553,7 @@ class EbookTextSession(
         } else {
             cleanPageIndex
         }
-        val zoom = (zoomPermille / 1000f).coerceIn(0.5f, 5f)
+        val zoom = (zoomPermille / 1000f).coerceIn(0.5f, 8.0f)
         val canvas = Canvas(bitmap)
 
         renderRichDocumentPageToCanvas(
@@ -1584,9 +1571,6 @@ class EbookTextSession(
         )
     }
 
-    override fun renderTile(key: PackedTileKey, bitmap: Bitmap) {
-        renderTile(key.zoom, key.x, key.y, 1000, bitmap)
-    }
 
     @Synchronized
     override fun search(query: String, startPage: Int): Long {

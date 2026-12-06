@@ -25,6 +25,7 @@ import android.graphics.Color
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import android.os.SharedMemory
+import android.system.OsConstants
 import android.util.Log
 import java.io.File
 import java.io.FileDescriptor
@@ -38,13 +39,16 @@ import me.hlebkukleuski.fullfilestudio.core.database.UniversalHexInspectorImpl
 import me.hlebkukleuski.fullfilestudio.core.document.DocumentRendererEngineImpl
 import me.hlebkukleuski.fullfilestudio.core.engine.AdaptiveRingBitmapPool
 import me.hlebkukleuski.fullfilestudio.core.engine.DetectedFormat
+import me.hlebkukleuski.fullfilestudio.core.engine.DocumentPageFlags
 import me.hlebkukleuski.fullfilestudio.core.engine.DocumentSession
 import me.hlebkukleuski.fullfilestudio.core.engine.DynamicEngineFactory
 import me.hlebkukleuski.fullfilestudio.core.engine.FileSignatureDetector
 import me.hlebkukleuski.fullfilestudio.core.engine.IIsolatedEngineService
 import me.hlebkukleuski.fullfilestudio.core.engine.ISessionStateCallback
 import me.hlebkukleuski.fullfilestudio.core.engine.LegalLicensePolicy
+import me.hlebkukleuski.fullfilestudio.core.engine.SessionRenderOptions
 import me.hlebkukleuski.fullfilestudio.core.engine.modules.ArchiveSession
+import me.hlebkukleuski.fullfilestudio.core.media.IsolatedMediaWorker
 import me.hlebkukleuski.fullfilestudio.core.security.MaliciousHeaderSanitizer
 import me.hlebkukleuski.fullfilestudio.core.security.SecurityArena
 import me.hlebkukleuski.fullfilestudio.core.security.ZeroCacheReadableSource
@@ -63,12 +67,39 @@ private class ErrorReportingDocumentSession(
     override fun close() {}
 }
 
+internal fun closeCallerSharedMemoryIfCrossProcess(
+    sharedMemory: SharedMemory,
+    callingPid: Int = android.os.Binder.getCallingPid(),
+    myPid: Int = android.os.Process.myPid()
+) {
+    if (callingPid != myPid) {
+        try { sharedMemory.close() } catch (_: Throwable) {}
+    }
+}
+
 class IsolatedRenderService : Service() {
+
+    private class SessionTileArena(
+        val sharedMemory: SharedMemory,
+        val rwBuffer: ByteBuffer,
+        val slotStride: Int,
+        var nextSlot: Int = 0
+    ) {
+        fun close() {
+            try { SharedMemory.unmap(rwBuffer) } catch (_: Throwable) {}
+            try { sharedMemory.close() } catch (_: Throwable) {}
+        }
+    }
 
     private val sessionCounter = AtomicInteger(1)
     private val activeSessions = ConcurrentHashMap<Int, DocumentSession>()
     private val sessionRenderLocks = ConcurrentHashMap<Int, Any>()
+    private val sessionOverviewArenas = ConcurrentHashMap<Int, SessionTileArena>()
+    private val sessionRegionArenas = ConcurrentHashMap<Int, SessionTileArena>()
+    private val sessionRenderOptions = ConcurrentHashMap<Int, SessionRenderOptions>()
+    private val sessionResolvedExtensions = ConcurrentHashMap<Int, String>()
     private val stateCallbacks = ConcurrentHashMap<Int, ISessionStateCallback>()
+    private val oneShotSharedMemories = ArrayDeque<SharedMemory>()
     private val cadVectorFactory: DynamicEngineFactory by lazy { CadVectorEngineFactory() }
     private val officeFactory: DynamicEngineFactory by lazy { OfficeEngineFactory() }
     private val archiveFactory: DynamicEngineFactory by lazy { ArchiveEngineFactory() }
@@ -129,7 +160,7 @@ class IsolatedRenderService : Service() {
     private fun writableCacheDirOrNull(): File? =
         if (android.os.Process.isIsolated()) null else try { cacheDir } catch (_: Throwable) { null }
 
-    private fun routeSession(fd: FileDescriptor, ext: String, password: String? = null): DocumentSession {
+    private fun routeSession(fd: FileDescriptor, ext: String, password: String? = null): Pair<DocumentSession, String> {
         val cleanExt = ext.lowercase(Locale.ROOT).trim()
 
         val headerSource = ZeroCacheReadableSource(fd)
@@ -143,17 +174,23 @@ class IsolatedRenderService : Service() {
 
         val rawDetectedFormat = FileSignatureDetector.resolveFormat(fd, headerBuffer, cleanExt, fileSize)
         val format = normalizeFormatWithExtension(rawDetectedFormat, cleanExt)
+        val effectiveExt = me.hlebkukleuski.fullfilestudio.ui.reader.DocumentIntentResolver
+            .resolveEffectiveExtensionForFormat(format, cleanExt)
 
         val legalVerdict = LegalLicensePolicy.evaluate(
             format = format,
-            extension = cleanExt,
+            extension = effectiveExt.ifEmpty { cleanExt },
             isDrmEncrypted = (format == DetectedFormat.KINDLE_DRM || format == DetectedFormat.KFX)
         )
         if (!legalVerdict.isLegallyPermitted) {
-            return ErrorReportingDocumentSession(legalVerdict.explanation)
+            return ErrorReportingDocumentSession("DRM_PROTECTED: ${legalVerdict.explanation}") to effectiveExt
         }
 
-        if (cleanExt in setOf("hex", "bin", "elf", "dex", "so") &&
+        if (cleanExt == "hex") {
+            return UniversalHexInspectorImpl().createSession(fd) to "hex"
+        }
+
+        if (cleanExt in setOf("bin", "elf", "dex", "so") &&
             format in setOf(
                 DetectedFormat.UNKNOWN,
                 DetectedFormat.PLAINTEXT,
@@ -161,130 +198,144 @@ class IsolatedRenderService : Service() {
                 DetectedFormat.DEX
             )
         ) {
-            return UniversalHexInspectorImpl().createSession(fd)
+            return UniversalHexInspectorImpl().createSession(fd) to cleanExt
         }
 
-        if (!MaliciousHeaderSanitizer.isSafeToParse(headerBuffer, format)) {
-            return UniversalHexInspectorImpl().createSession(fd)
-        }
+        try {
+            val securityReport = MaliciousHeaderSanitizer.inspectDescriptor(fd, headerBuffer, format)
+            if (!securityReport.isSafe) {
+                val threat = securityReport.threatDescription ?: "Suspicious or malformed container header blocked."
+                val isExecutableBinary = format == DetectedFormat.ELF ||
+                    format == DetectedFormat.DEX ||
+                    format == DetectedFormat.APK ||
+                    threat.contains("Executable", ignoreCase = true) ||
+                    threat.contains("PE/Mach-O", ignoreCase = true)
+                val prefix = if (isExecutableBinary) "SECURITY_EXECUTABLE" else "SECURITY_THREAT"
+                return ErrorReportingDocumentSession("$prefix: $threat") to effectiveExt
+            }
 
-        if (format in setOf(
-                DetectedFormat.SQLITE,
-                DetectedFormat.ACCDB,
-                DetectedFormat.MDB,
-                DetectedFormat.DBF,
-                DetectedFormat.PARQUET
-            ) || cleanExt in setOf(
-                "db", "db3", "s3db", "sl3", "sqlite", "sqlite3",
-                "accdb", "mdb", "dbf", "parquet", "duckdb", "realm", "bson", "jsonl", "ndjson"
-            )
-        ) {
-            return try {
-                DatabaseInspectorEngineImpl().createSessionWithCacheDir(fd, writableCacheDirOrNull(), cleanExt, password)
-            } catch (e: Throwable) {
-                ErrorReportingDocumentSession(
-                    e.message ?: "Unable to read database schema or table records."
+            if (format in setOf(
+                    DetectedFormat.SQLITE,
+                    DetectedFormat.ACCDB,
+                    DetectedFormat.MDB,
+                    DetectedFormat.DBF,
+                    DetectedFormat.PARQUET
+                ) || cleanExt in setOf(
+                    "db", "db3", "s3db", "sl3", "sqlite", "sqlite3",
+                    "accdb", "mdb", "dbf", "parquet", "duckdb", "realm", "bson", "jsonl", "ndjson"
                 )
+            ) {
+                val dbSession = try {
+                    DatabaseInspectorEngineImpl().createSessionWithCacheDir(fd, writableCacheDirOrNull(), effectiveExt.ifEmpty { cleanExt }, password)
+                } catch (e: Throwable) {
+                    ErrorReportingDocumentSession(
+                        e.message ?: "Unable to read database schema or table records."
+                    )
+                }
+                return dbSession to effectiveExt
             }
-        }
 
-        val cadExtensions = setOf(
-            "svg", "svgz", "stl", "obj", "dxf", "dwg", "ply", "off",
-            "3ds", "gltf", "glb", "blend", "usdz", "usd", "usda", "usdc", "fbx",
-            "3mf", "dae", "zae", "step", "stp", "iges", "igs"
-        )
-        if (format in setOf(
-                DetectedFormat.SVG, DetectedFormat.SVGZ,
-                DetectedFormat.STL, DetectedFormat.OBJ,
-                DetectedFormat.DXF, DetectedFormat.DWG,
-                DetectedFormat.GLTF, DetectedFormat.GLB,
-                DetectedFormat.BLEND, DetectedFormat.USDZ
-            ) || cleanExt in cadExtensions
-        ) {
-            val resolvedCadExt = when (format) {
-                DetectedFormat.SVG -> "svg"
-                DetectedFormat.SVGZ -> "svgz"
-                DetectedFormat.GLTF -> "gltf"
-                DetectedFormat.GLB -> "glb"
-                DetectedFormat.BLEND -> "blend"
-                DetectedFormat.USDZ -> if (cleanExt in setOf("usd", "usda", "usdc")) cleanExt else "usdz"
-                DetectedFormat.STL -> if (cleanExt in cadExtensions) cleanExt else "stl"
-                DetectedFormat.OBJ -> "obj"
-                DetectedFormat.DXF -> "dxf"
-                DetectedFormat.DWG -> "dwg"
-                else -> cleanExt
+            val cadExtensions = setOf(
+                "svg", "svgz", "stl", "obj", "dxf", "dwg", "ply", "off",
+                "3ds", "gltf", "glb", "blend", "usdz", "usd", "usda", "usdc", "fbx",
+                "3mf", "dae", "zae", "step", "stp", "iges", "igs"
+            )
+            if (format in setOf(
+                    DetectedFormat.SVG, DetectedFormat.SVGZ,
+                    DetectedFormat.STL, DetectedFormat.OBJ,
+                    DetectedFormat.DXF, DetectedFormat.DWG,
+                    DetectedFormat.GLTF, DetectedFormat.GLB,
+                    DetectedFormat.BLEND, DetectedFormat.USDZ
+                ) || cleanExt in cadExtensions
+            ) {
+                val resolvedCadExt = when (format) {
+                    DetectedFormat.SVG -> "svg"
+                    DetectedFormat.SVGZ -> "svgz"
+                    DetectedFormat.GLTF -> "gltf"
+                    DetectedFormat.GLB -> "glb"
+                    DetectedFormat.BLEND -> "blend"
+                    DetectedFormat.USDZ -> if (cleanExt in setOf("usd", "usda", "usdc")) cleanExt else "usdz"
+                    DetectedFormat.STL -> if (cleanExt in cadExtensions) cleanExt else "stl"
+                    DetectedFormat.OBJ -> "obj"
+                    DetectedFormat.DXF -> "dxf"
+                    DetectedFormat.DWG -> "dwg"
+                    else -> cleanExt
+                }
+                return cadVectorFactory.createSessionWithPassword(fd, resolvedCadExt, password) to resolvedCadExt
             }
-            return cadVectorFactory.createSessionWithPassword(fd, resolvedCadExt, password)
-        }
 
-        val officeExtensions = setOf(
-            "xlsx", "xlsm", "xlsb", "xltx", "xltm", "xls", "xlt",
-            "pptx", "pptm", "ppsx", "ppsm", "potx", "potm", "ppt", "pps", "pot",
-            "docx", "docm", "dotx", "dotm", "doc", "dot",
-            "ods", "ots", "odt", "ott", "odp", "otp", "rtf", "one", "csv", "tsv",
-            "epub", "fb2", "fbz", "azw3", "azw", "mobi", "prc"
-        )
-        if (format in setOf(
-                DetectedFormat.XLSX, DetectedFormat.XLS,
-                DetectedFormat.PPTX, DetectedFormat.PPT,
-                DetectedFormat.DOCX, DetectedFormat.DOC,
-                DetectedFormat.ODS, DetectedFormat.ODT, DetectedFormat.ODP,
-                DetectedFormat.RTF, DetectedFormat.ONE, DetectedFormat.OFFICE_XML,
-                DetectedFormat.EPUB, DetectedFormat.FB2,
-                DetectedFormat.AZW3, DetectedFormat.MOBI
-            ) || cleanExt in officeExtensions
-        ) {
-            val resolvedOfficeExt = when (format) {
-                DetectedFormat.XLSX -> if (cleanExt == "xlsb") "xlsb" else "xlsx"
-                DetectedFormat.XLS -> "xls"
-                DetectedFormat.PPTX -> "pptx"
-                DetectedFormat.PPT -> "ppt"
-                DetectedFormat.DOCX -> "docx"
-                DetectedFormat.DOC -> "doc"
-                DetectedFormat.ODS -> "ods"
-                DetectedFormat.ODT -> "odt"
-                DetectedFormat.ODP -> "odp"
-                DetectedFormat.RTF -> "rtf"
-                DetectedFormat.ONE -> "one"
-                DetectedFormat.EPUB -> "epub"
-                DetectedFormat.FB2 -> "fb2"
-                DetectedFormat.AZW3 -> "azw3"
-                DetectedFormat.MOBI -> "mobi"
-                else -> cleanExt
+            val officeExtensions = setOf(
+                "xlsx", "xlsm", "xlsb", "xltx", "xltm", "xls", "xlt",
+                "pptx", "pptm", "ppsx", "ppsm", "potx", "potm", "ppt", "pps", "pot",
+                "docx", "docm", "dotx", "dotm", "doc", "dot",
+                "ods", "ots", "odt", "ott", "odp", "otp", "rtf", "one", "csv", "tsv",
+                "epub", "fb2", "fbz", "azw3", "azw", "mobi", "prc"
+            )
+            if (format in setOf(
+                    DetectedFormat.XLSX, DetectedFormat.XLS,
+                    DetectedFormat.PPTX, DetectedFormat.PPT,
+                    DetectedFormat.DOCX, DetectedFormat.DOC,
+                    DetectedFormat.ODS, DetectedFormat.ODT,
+                    DetectedFormat.RTF, DetectedFormat.ONE, DetectedFormat.OFFICE_XML,
+                    DetectedFormat.ODP,
+                    DetectedFormat.EPUB, DetectedFormat.FB2,
+                    DetectedFormat.AZW3, DetectedFormat.MOBI
+                ) || cleanExt in officeExtensions
+            ) {
+                val resolvedOfficeExt = when (format) {
+                    DetectedFormat.XLSX -> if (cleanExt == "xlsb") "xlsb" else "xlsx"
+                    DetectedFormat.XLS -> "xls"
+                    DetectedFormat.PPTX -> "pptx"
+                    DetectedFormat.PPT -> "ppt"
+                    DetectedFormat.DOCX -> "docx"
+                    DetectedFormat.DOC -> "doc"
+                    DetectedFormat.ODS -> "ods"
+                    DetectedFormat.ODT -> "odt"
+                    DetectedFormat.ODP -> "odp"
+                    DetectedFormat.RTF -> "rtf"
+                    DetectedFormat.ONE -> "one"
+                    DetectedFormat.EPUB -> "epub"
+                    DetectedFormat.FB2 -> "fb2"
+                    DetectedFormat.AZW3 -> "azw3"
+                    DetectedFormat.MOBI -> "mobi"
+                    else -> cleanExt
+                }
+                return officeFactory.createSessionWithPassword(fd, resolvedOfficeExt, password) to resolvedOfficeExt
             }
-            return officeFactory.createSessionWithPassword(fd, resolvedOfficeExt, password)
-        }
 
-        val isOfficeOrEbookOr3dZipExtension = cleanExt in setOf(
-            "docx", "docm", "dotx", "dotm",
-            "xlsx", "xlsm", "xlsb", "xltx", "xltm",
-            "pptx", "pptm", "ppsx", "ppsm", "potx", "potm",
-            "odt", "ott", "ods", "ots", "odp", "otp", "epub", "fb2", "fbz",
-            "usdz", "3mf", "zae"
-        )
-        if ((format in setOf(
-                DetectedFormat.ZIP, DetectedFormat.SEVEN_ZIP, DetectedFormat.RAR_V4, DetectedFormat.RAR_V5,
-                DetectedFormat.TAR, DetectedFormat.GZ, DetectedFormat.BZ2,
-                DetectedFormat.XZ, DetectedFormat.APK, DetectedFormat.ISO
-            ) && !(format == DetectedFormat.ZIP && isOfficeOrEbookOr3dZipExtension)) ||
-            cleanExt in setOf("7z", "rar", "tar", "zip", "gz", "bz2", "xz", "tgz", "apk", "jar", "iso")
-        ) {
-            val resolvedArcExt = when (format) {
-                DetectedFormat.SEVEN_ZIP -> "7z"
-                DetectedFormat.RAR_V4, DetectedFormat.RAR_V5 -> "rar"
-                DetectedFormat.TAR -> if (cleanExt == "tgz") "tgz" else "tar"
-                DetectedFormat.GZ -> if (cleanExt == "tgz") "tgz" else "gz"
-                DetectedFormat.BZ2 -> "bz2"
-                DetectedFormat.XZ -> "xz"
-                DetectedFormat.ISO -> "iso"
-                DetectedFormat.APK -> if (cleanExt == "jar") "jar" else "apk"
-                DetectedFormat.ZIP -> if (cleanExt in setOf("apk", "jar")) cleanExt else "zip"
-                else -> cleanExt
+            val isOfficeOrEbookOr3dZipExtension = cleanExt in setOf(
+                "docx", "docm", "dotx", "dotm",
+                "xlsx", "xlsm", "xlsb", "xltx", "xltm",
+                "pptx", "pptm", "ppsx", "ppsm", "potx", "potm",
+                "odt", "ott", "ods", "ots", "odp", "otp", "epub", "fb2", "fbz",
+                "usdz", "3mf", "zae"
+            )
+            if ((format in setOf(
+                    DetectedFormat.ZIP, DetectedFormat.SEVEN_ZIP, DetectedFormat.RAR_V4, DetectedFormat.RAR_V5,
+                    DetectedFormat.TAR, DetectedFormat.GZ, DetectedFormat.BZ2,
+                    DetectedFormat.XZ, DetectedFormat.APK, DetectedFormat.ISO
+                ) && !(format == DetectedFormat.ZIP && isOfficeOrEbookOr3dZipExtension)) ||
+                cleanExt in setOf("7z", "rar", "tar", "zip", "gz", "bz2", "xz", "tgz", "apk", "jar", "iso")
+            ) {
+                val resolvedArcExt = when (format) {
+                    DetectedFormat.SEVEN_ZIP -> "7z"
+                    DetectedFormat.RAR_V4, DetectedFormat.RAR_V5 -> "rar"
+                    DetectedFormat.TAR -> if (cleanExt == "tgz") "tgz" else "tar"
+                    DetectedFormat.GZ -> if (cleanExt == "tgz") "tgz" else "gz"
+                    DetectedFormat.BZ2 -> "bz2"
+                    DetectedFormat.XZ -> "xz"
+                    DetectedFormat.ISO -> "iso"
+                    DetectedFormat.APK -> if (cleanExt == "jar") "jar" else "apk"
+                    DetectedFormat.ZIP -> if (cleanExt in setOf("apk", "jar")) cleanExt else "zip"
+                    else -> cleanExt
+                }
+                return archiveFactory.createSessionWithPassword(fd, resolvedArcExt, password) to resolvedArcExt
             }
-            return archiveFactory.createSessionWithPassword(fd, resolvedArcExt, password)
-        }
 
-        return DocumentRendererEngineImpl().createSessionForFormat(fd, format, cleanExt, password)
+            return DocumentRendererEngineImpl().createSessionForFormat(fd, format, effectiveExt.ifEmpty { cleanExt }, password) to effectiveExt
+        } finally {
+            MaliciousHeaderSanitizer.clearCachedZipEntries()
+        }
     }
 
     private fun attachSessionListener(sessionId: Int, session: DocumentSession) {
@@ -313,13 +364,15 @@ class IsolatedRenderService : Service() {
             return try {
                 val fd = pfd.fileDescriptor ?: return -1
                 val sessionId = sessionCounter.getAndIncrement()
-                val session = try {
-                    routeSession(fd, extension ?: "", password)
+                val rawExt = extension?.lowercase(Locale.ROOT)?.trim() ?: ""
+                val (session, resolvedExt) = try {
+                    routeSession(fd, rawExt, password)
                 } catch (e: Throwable) {
                     Log.e(TAG, "routeSession fallback error", e)
-                    ErrorReportingDocumentSession(e.localizedMessage ?: "File structure parse error.")
+                    ErrorReportingDocumentSession(e.localizedMessage ?: "File structure parse error.") to rawExt
                 }
                 activeSessions[sessionId] = session
+                sessionResolvedExtensions[sessionId] = resolvedExt
                 sessionRenderLocks[sessionId] = Any()
                 attachSessionListener(sessionId, session)
                 sessionId
@@ -372,34 +425,290 @@ class IsolatedRenderService : Service() {
         override fun applyProvidedResources(sessionId: Int): Boolean {
             val session = activeSessions[sessionId] ?: return false
             val renderLock = sessionRenderLocks.getOrPut(sessionId) { Any() }
-            return synchronized(renderLock) {
+            val applied = synchronized(renderLock) {
                 try { session.applyProvidedResources() } catch (_: Throwable) { false }
             }
+            if (applied) {
+                val cb = stateCallbacks[sessionId]
+                if (cb != null) {
+                    try {
+                        cb.onSessionStateChanged(sessionId, session.getStateVersion())
+                    } catch (_: Throwable) {
+                        stateCallbacks.remove(sessionId)
+                    }
+                }
+            }
+            return applied
         }
 
         override fun getPageCount(sessionId: Int): Int = activeSessions[sessionId]?.pageCount ?: 1
         override fun is3dSession(sessionId: Int): Boolean = activeSessions[sessionId]?.is3dContent ?: false
 
-        override fun exportMeshScene(sessionId: Int): SharedMemory? {
-            val session = activeSessions[sessionId] as? me.hlebkukleuski.fullfilestudio.core.document.mesh.MeshSceneSource ?: return null
+        private fun resolveEffectivePageMask(sessionId: Int, pageIndex: Int): Int {
+            val opts = sessionRenderOptions[sessionId] ?: SessionRenderOptions()
+            return if ((pageIndex and (DocumentPageFlags.LIGHT_THEME_PAGE_FLAG or DocumentPageFlags.ILLUSTRATION_ONLY_PAGE_FLAG)) != 0) {
+                pageIndex
+            } else {
+                DocumentPageFlags.encodeLegacyPageMask(pageIndex, opts)
+            }
+        }
+
+        override fun getMeshSceneEncodedSize(sessionId: Int): Int {
+            val session = activeSessions[sessionId] as? me.hlebkukleuski.fullfilestudio.core.document.mesh.MeshSceneSource ?: return -1
             val renderLock = sessionRenderLocks.getOrPut(sessionId) { Any() }
             synchronized(renderLock) {
-                val scene = session.exportMeshScene() ?: return null
-                val size = me.hlebkukleuski.fullfilestudio.core.document.mesh.MeshSceneCodec.encodedSize(scene)
-                val memory = SharedMemory.create("mesh_scene_$sessionId", size.coerceAtLeast(1))
-                var mapped: ByteBuffer? = null
+                val scene = session.exportMeshScene() ?: return -1
                 return try {
-                    mapped = memory.mapReadWrite()
-                    me.hlebkukleuski.fullfilestudio.core.document.mesh.MeshSceneCodec.encode(scene, mapped)
-                    SharedMemory.unmap(mapped)
-                    mapped = null
-                    memory.setProtect(android.system.OsConstants.PROT_READ)
-                    memory
+                    me.hlebkukleuski.fullfilestudio.core.document.mesh.MeshSceneCodec.encodedSize(scene)
                 } catch (e: Throwable) {
-                    Log.e(TAG, "exportMeshScene error", e)
-                    if (mapped != null) try { SharedMemory.unmap(mapped) } catch (_: Throwable) {}
-                    memory.close()
+                    Log.e(TAG, "getMeshSceneEncodedSize overflow", e)
+                    -1
+                }
+            }
+        }
+
+        override fun exportMeshScene(sessionId: Int, sharedMemory: SharedMemory?): Boolean {
+            if (sharedMemory == null) return false
+            try {
+                val session = activeSessions[sessionId] as? me.hlebkukleuski.fullfilestudio.core.document.mesh.MeshSceneSource ?: return false
+                val renderLock = sessionRenderLocks.getOrPut(sessionId) { Any() }
+                synchronized(renderLock) {
+                    val scene = session.exportMeshScene() ?: return false
+                    val rawSize = me.hlebkukleuski.fullfilestudio.core.document.mesh.MeshSceneCodec.encodedSize(scene)
+                    if (sharedMemory.size < rawSize) return false
+                    val mapped = sharedMemory.mapReadWrite()
+                    try {
+                        me.hlebkukleuski.fullfilestudio.core.document.mesh.MeshSceneCodec.encode(scene, mapped)
+                    } finally {
+                        SharedMemory.unmap(mapped)
+                    }
+                    sharedMemory.setProtect(android.system.OsConstants.PROT_READ)
+                    return true
+                }
+            } catch (e: Throwable) {
+                Log.e(TAG, "exportMeshScene error", e)
+                return false
+            } finally {
+                closeCallerSharedMemoryIfCrossProcess(sharedMemory)
+            }
+        }
+
+        override fun configureRenderOptions(
+            sessionId: Int,
+            isLightTheme: Boolean,
+            localeOrdinal: Int,
+            slideAnimationStep: Int,
+            illustrationOnlyIndex: Int
+        ) {
+            val opts = SessionRenderOptions(
+                isLightTheme = isLightTheme,
+                localeOrdinal = localeOrdinal,
+                slideAnimationStep = slideAnimationStep,
+                illustrationOnlyIndex = illustrationOnlyIndex
+            )
+            sessionRenderOptions[sessionId] = opts
+            try {
+                activeSessions[sessionId]?.configureRenderOptions(opts)
+            } catch (_: Throwable) {}
+        }
+
+        override fun acquireTileArena(sessionId: Int, regionChannel: Boolean, minSlotBytes: Int): SharedMemory? {
+            if (!activeSessions.containsKey(sessionId)) return null
+            if (minSlotBytes <= 0 || minSlotBytes > MAX_ARENA_SLOT_BYTES) return null
+            val slotStride = (minSlotBytes.coerceAtLeast(16_384) + 16_383) and -16_384
+            val totalArenaBytes = slotStride.toLong() * 2L
+            if (totalArenaBytes > MAX_ARENA_SLOT_BYTES.toLong() * 2L) return null
+
+            val renderLock = sessionRenderLocks.getOrPut(sessionId) { Any() }
+            synchronized(renderLock) {
+                if (!activeSessions.containsKey(sessionId)) return null
+                val map = if (regionChannel) sessionRegionArenas else sessionOverviewArenas
+                val existing = map[sessionId]
+                if (existing != null && existing.slotStride >= slotStride) {
+                    return existing.sharedMemory
+                }
+                existing?.close()
+                map.remove(sessionId)
+                var createdSm: SharedMemory? = null
+                var rwMap: ByteBuffer? = null
+                return try {
+                    val sm = SharedMemory.create(
+                        "ffs_ring_${sessionId}_${if (regionChannel) 1 else 0}",
+                        totalArenaBytes.toInt()
+                    )
+                    createdSm = sm
+                    val rw = sm.mapReadWrite()
+                    rwMap = rw
+                    /* Seal future mmap() calls on this kernel FD to PROT_READ (F_SEAL_FUTURE_WRITE /
+                     * ASHMEM_SET_PROT_MASK): :render keeps its pre-mapped writable VMA across frames
+                     * while :app and any receiver over Binder can map PROT_READ only, with zero per-frame
+                     * ashmem/mmap/munmap churn. */
+                    sm.setProtect(android.system.OsConstants.PROT_READ)
+                    map[sessionId] = SessionTileArena(sm, rw, slotStride, nextSlot = 0)
+                    sm
+                } catch (e: Throwable) {
+                    Log.e(TAG, "acquireTileArena error", e)
+                    if (rwMap != null) {
+                        try { SharedMemory.unmap(rwMap) } catch (_: Throwable) {}
+                    }
+                    try { createdSm?.close() } catch (_: Throwable) {}
                     null
+                }
+            }
+        }
+
+        override fun renderTileToArena(
+            sessionId: Int,
+            pageIndex: Int,
+            tileX: Int,
+            tileY: Int,
+            zoomPermille: Int,
+            width: Int,
+            height: Int
+        ): Int {
+            if (width !in 1..4096 || height !in 1..4096) return -1
+            val requiredBytes = width.toLong() * height.toLong() * 4L
+            val renderLock = sessionRenderLocks.getOrPut(sessionId) { Any() }
+            synchronized(renderLock) {
+                val session = activeSessions[sessionId] ?: return -1
+                val arena = sessionOverviewArenas[sessionId] ?: return -1
+                if (arena.slotStride.toLong() < requiredBytes) return -1
+                val slot = arena.nextSlot
+                arena.nextSlot = slot xor 1
+                val effectivePage = resolveEffectivePageMask(sessionId, pageIndex)
+                val bitmap = AdaptiveRingBitmapPool.obtain(width, height, Bitmap.Config.ARGB_8888)
+                return try {
+                    bitmap.eraseColor(Color.TRANSPARENT)
+                    session.renderTile(effectivePage, tileX, tileY, zoomPermille, bitmap)
+                    val dst = arena.rwBuffer.duplicate()
+                    val base = slot * arena.slotStride
+                    dst.limit(base + requiredBytes.toInt())
+                    dst.position(base)
+                    bitmap.copyPixelsToBuffer(dst)
+                    slot
+                } catch (e: Throwable) {
+                    Log.e(TAG, "renderTileToArena error", e)
+                    -1
+                } finally {
+                    AdaptiveRingBitmapPool.recycle(bitmap)
+                }
+            }
+        }
+
+        override fun renderRegionTileToArena(
+            sessionId: Int,
+            pageIndex: Int,
+            tileCenterX: Int,
+            tileCenterY: Int,
+            referenceWidth: Int,
+            referenceHeight: Int,
+            zoomPermille: Int,
+            tileWidth: Int,
+            tileHeight: Int
+        ): Int {
+            if (tileWidth !in 1..4096 || tileHeight !in 1..4096 ||
+                referenceWidth !in 64..4096 || referenceHeight !in 64..4096
+            ) {
+                return -1
+            }
+            val requiredBytes = tileWidth.toLong() * tileHeight.toLong() * 4L
+            val renderLock = sessionRenderLocks.getOrPut(sessionId) { Any() }
+            synchronized(renderLock) {
+                val session = activeSessions[sessionId] ?: return -1
+                val arena = sessionRegionArenas[sessionId] ?: return -1
+                if (arena.slotStride.toLong() < requiredBytes) return -1
+                val slot = arena.nextSlot
+                arena.nextSlot = slot xor 1
+                val effectivePage = resolveEffectivePageMask(sessionId, pageIndex)
+                val bitmap = AdaptiveRingBitmapPool.obtain(tileWidth, tileHeight, Bitmap.Config.ARGB_8888)
+                return try {
+                    bitmap.eraseColor(Color.TRANSPARENT)
+                    session.renderRegionTile(
+                        pageIndex = effectivePage,
+                        tileCenterX = tileCenterX,
+                        tileCenterY = tileCenterY,
+                        referenceWidth = referenceWidth,
+                        referenceHeight = referenceHeight,
+                        zoomPermille = zoomPermille,
+                        tileBitmap = bitmap
+                    )
+                    val dst = arena.rwBuffer.duplicate()
+                    val base = slot * arena.slotStride
+                    dst.limit(base + requiredBytes.toInt())
+                    dst.position(base)
+                    bitmap.copyPixelsToBuffer(dst)
+                    slot
+                } catch (e: Throwable) {
+                    Log.e(TAG, "renderRegionTileToArena error", e)
+                    -1
+                } finally {
+                    AdaptiveRingBitmapPool.recycle(bitmap)
+                }
+            }
+        }
+
+        override fun renderRegionTile(
+            sessionId: Int,
+            pageIndex: Int,
+            tileCenterX: Int,
+            tileCenterY: Int,
+            referenceWidth: Int,
+            referenceHeight: Int,
+            zoomPermille: Int,
+            tileWidth: Int,
+            tileHeight: Int,
+            sharedMemory: SharedMemory?
+        ): Boolean {
+            if (sharedMemory == null) return false
+            val session = activeSessions[sessionId]
+            if (session == null || tileWidth !in 1..4096 || tileHeight !in 1..4096 ||
+                referenceWidth !in 64..4096 || referenceHeight !in 64..4096
+            ) {
+                closeCallerSharedMemoryIfCrossProcess(sharedMemory)
+                return false
+            }
+            val requiredBytes = tileWidth.toLong() * tileHeight.toLong() * 4L
+            if (sharedMemory.size.toLong() < requiredBytes) {
+                closeCallerSharedMemoryIfCrossProcess(sharedMemory)
+                return false
+            }
+
+            val renderLock = sessionRenderLocks.getOrPut(sessionId) { Any() }
+            synchronized(renderLock) {
+                if (!activeSessions.containsKey(sessionId)) {
+                    closeCallerSharedMemoryIfCrossProcess(sharedMemory)
+                    return false
+                }
+                val effectivePage = resolveEffectivePageMask(sessionId, pageIndex)
+                var mappedBuffer: ByteBuffer? = null
+                val bitmap = AdaptiveRingBitmapPool.obtain(tileWidth, tileHeight, Bitmap.Config.ARGB_8888)
+                return try {
+                    bitmap.eraseColor(Color.TRANSPARENT)
+                    session.renderRegionTile(
+                        pageIndex = effectivePage,
+                        tileCenterX = tileCenterX,
+                        tileCenterY = tileCenterY,
+                        referenceWidth = referenceWidth,
+                        referenceHeight = referenceHeight,
+                        zoomPermille = zoomPermille,
+                        tileBitmap = bitmap
+                    )
+                    mappedBuffer = sharedMemory.mapReadWrite()
+                    mappedBuffer.position(0)
+                    bitmap.copyPixelsToBuffer(mappedBuffer)
+                    SharedMemory.unmap(mappedBuffer)
+                    mappedBuffer = null
+                    sharedMemory.setProtect(android.system.OsConstants.PROT_READ)
+                    true
+                } catch (e: Throwable) {
+                    Log.e(TAG, "renderRegionTile error", e)
+                    false
+                } finally {
+                    AdaptiveRingBitmapPool.recycle(bitmap)
+                    if (mappedBuffer != null) {
+                        try { SharedMemory.unmap(mappedBuffer) } catch (_: Throwable) {}
+                    }
+                    closeCallerSharedMemoryIfCrossProcess(sharedMemory)
                 }
             }
         }
@@ -417,28 +726,33 @@ class IsolatedRenderService : Service() {
             if (sharedMemory == null) return false
             val session = activeSessions[sessionId]
             if (session == null || width !in 1..4096 || height !in 1..4096) {
-                try { sharedMemory.close() } catch (_: Throwable) {}
+                closeCallerSharedMemoryIfCrossProcess(sharedMemory)
                 return false
             }
             val requiredBytes = width.toLong() * height.toLong() * 4L
             if (sharedMemory.size.toLong() < requiredBytes) {
-                try { sharedMemory.close() } catch (_: Throwable) {}
+                closeCallerSharedMemoryIfCrossProcess(sharedMemory)
                 return false
             }
 
             val renderLock = sessionRenderLocks.getOrPut(sessionId) { Any() }
             synchronized(renderLock) {
                 if (!activeSessions.containsKey(sessionId)) {
-                    try { sharedMemory.close() } catch (_: Throwable) {}
+                    closeCallerSharedMemoryIfCrossProcess(sharedMemory)
                     return false
                 }
+                val effectivePage = resolveEffectivePageMask(sessionId, pageIndex)
                 var mappedBuffer: ByteBuffer? = null
                 val bitmap = AdaptiveRingBitmapPool.obtain(width, height, Bitmap.Config.ARGB_8888)
                 return try {
+                    bitmap.eraseColor(Color.TRANSPARENT)
+                    session.renderTile(effectivePage, tileX, tileY, zoomPermille, bitmap)
                     mappedBuffer = sharedMemory.mapReadWrite()
-                    session.renderTile(pageIndex, tileX, tileY, zoomPermille, bitmap)
                     mappedBuffer.position(0)
                     bitmap.copyPixelsToBuffer(mappedBuffer)
+                    SharedMemory.unmap(mappedBuffer)
+                    mappedBuffer = null
+                    sharedMemory.setProtect(android.system.OsConstants.PROT_READ)
                     true
                 } catch (e: Throwable) {
                     Log.e(TAG, "renderTile error", e)
@@ -448,7 +762,7 @@ class IsolatedRenderService : Service() {
                     if (mappedBuffer != null) {
                         try { SharedMemory.unmap(mappedBuffer) } catch (_: Throwable) {}
                     }
-                    try { sharedMemory.close() } catch (_: Throwable) {}
+                    closeCallerSharedMemoryIfCrossProcess(sharedMemory)
                 }
             }
         }
@@ -499,13 +813,21 @@ class IsolatedRenderService : Service() {
         override fun getCellText(sessionId: Int, row: Int, col: Int): String {
             val session = activeSessions[sessionId] ?: return ""
             if (session.isCopyRestricted) return ""
-            return session.getCellText(row, col)
+            return try {
+                session.getCellText(row, col)
+            } catch (_: Throwable) {
+                ""
+            }
         }
 
         override fun getSelectedRangeText(sessionId: Int, startRow: Int, startCol: Int, endRow: Int, endCol: Int): String {
             val session = activeSessions[sessionId] ?: return ""
             if (session.isCopyRestricted) return ""
-            val raw = session.getSelectedRangeText(startRow, startCol, endRow, endCol)
+            val raw = try {
+                session.getSelectedRangeText(startRow, startCol, endRow, endCol)
+            } catch (_: Throwable) {
+                ""
+            }
             return if (raw.length > MAX_BINDER_TEXT_CHARS) {
                 raw.substring(0, MAX_BINDER_TEXT_CHARS)
             } else {
@@ -515,8 +837,12 @@ class IsolatedRenderService : Service() {
 
         override fun closeSession(sessionId: Int) {
             stateCallbacks.remove(sessionId)
+            sessionRenderOptions.remove(sessionId)
+            sessionResolvedExtensions.remove(sessionId)
             val renderLock = sessionRenderLocks.getOrPut(sessionId) { Any() }
             synchronized(renderLock) {
+                sessionOverviewArenas.remove(sessionId)?.close()
+                sessionRegionArenas.remove(sessionId)?.close()
                 val session = activeSessions.remove(sessionId)
                 sessionRenderLocks.remove(sessionId)
                 try {
@@ -535,12 +861,91 @@ class IsolatedRenderService : Service() {
             return activeSessions[sessionId]?.isCopyRestricted == true
         }
 
+        override fun getResolvedExtension(sessionId: Int): String {
+            return sessionResolvedExtensions[sessionId] ?: ""
+        }
+
         override fun getArchiveEntries(sessionId: Int): Array<String> =
             (activeSessions[sessionId] as? ArchiveSession)?.sanitizedFileEntries?.toTypedArray() ?: emptyArray()
 
         override fun openVirtualFile(sessionId: Int, entryPath: String?): ParcelFileDescriptor? {
             if (entryPath == null) return null
             return (activeSessions[sessionId] as? ArchiveSession)?.openVirtualFile(entryPath)
+        }
+
+        override fun probeMediaFile(pfd: ParcelFileDescriptor?, extensionHint: String?): String? {
+            if (pfd == null) return null
+            return try {
+                pfd.use {
+                    IsolatedMediaWorker.probeMedia(it.fileDescriptor, extensionHint.orEmpty())
+                }
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        override fun parseAviIndexIsolated(pfd: ParcelFileDescriptor?): SharedMemory? {
+            if (pfd == null) return null
+            return try {
+                pfd.use {
+                    packBytesIntoSharedMemory("avi_idx", IsolatedMediaWorker.parseAviIndex(it.fileDescriptor))
+                }
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        override fun extractSubtitlesIsolated(pfd: ParcelFileDescriptor?, extensionHint: String?): SharedMemory? {
+            if (pfd == null) return null
+            return try {
+                pfd.use {
+                    packBytesIntoSharedMemory(
+                        "emb_sub",
+                        IsolatedMediaWorker.extractEmbeddedSubtitles(it.fileDescriptor, extensionHint.orEmpty())
+                    )
+                }
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        override fun parseExternalSubtitlesIsolated(pfd: ParcelFileDescriptor?, nameHint: String?): SharedMemory? {
+            if (pfd == null) return null
+            return try {
+                pfd.use {
+                    packBytesIntoSharedMemory(
+                        "ext_sub",
+                        IsolatedMediaWorker.parseExternalSubtitles(it.fileDescriptor, nameHint.orEmpty())
+                    )
+                }
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+
+    private fun packBytesIntoSharedMemory(name: String, data: ByteArray?): SharedMemory? {
+        if (data == null) return null
+        val payload = if (data.isEmpty()) byteArrayOf(0x00) else data
+        return try {
+            val sm = SharedMemory.create(name, payload.size)
+            val buf = sm.mapReadWrite()
+            try {
+                buf.put(payload)
+            } finally {
+                SharedMemory.unmap(buf)
+            }
+            sm.setProtect(OsConstants.PROT_READ)
+            synchronized(oneShotSharedMemories) {
+                oneShotSharedMemories.addLast(sm)
+                while (oneShotSharedMemories.size > MAX_TRACKED_ONE_SHOT_SHARED_MEMORIES) {
+                    val evicted = oneShotSharedMemories.removeFirst()
+                    try { evicted.close() } catch (_: Throwable) {}
+                }
+            }
+            sm
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -567,16 +972,26 @@ class IsolatedRenderService : Service() {
 
     private fun closeAllActiveSessions() {
         stateCallbacks.clear()
-        val ids = activeSessions.keys.toList()
+        sessionRenderOptions.clear()
+        sessionResolvedExtensions.clear()
+        val ids = (activeSessions.keys + sessionOverviewArenas.keys + sessionRegionArenas.keys).toSet()
         for (id in ids) {
             val renderLock = sessionRenderLocks.getOrPut(id) { Any() }
             synchronized(renderLock) {
+                sessionOverviewArenas.remove(id)?.close()
+                sessionRegionArenas.remove(id)?.close()
                 val session = activeSessions.remove(id)
                 sessionRenderLocks.remove(id)
                 try { session?.close() } catch (_: Throwable) {}
             }
         }
         sessionRenderLocks.clear()
+        synchronized(oneShotSharedMemories) {
+            while (oneShotSharedMemories.isNotEmpty()) {
+                val sm = oneShotSharedMemories.removeFirst()
+                try { sm.close() } catch (_: Throwable) {}
+            }
+        }
         AdaptiveRingBitmapPool.trimToZero()
     }
 
@@ -587,8 +1002,10 @@ class IsolatedRenderService : Service() {
 
     companion object {
         private const val TAG = "IsolatedRenderService"
+        private const val MAX_ARENA_SLOT_BYTES = 67_108_864 // 64 MB per double-buffer slot (up to 4096x4096 ARGB_8888)
         private const val MAX_BINDER_TEXT_CHARS = 360_000
         private const val MAX_BINDER_COLUMNS = 4096
         private const val MAX_BINDER_ROWS = 65536
+        private const val MAX_TRACKED_ONE_SHOT_SHARED_MEMORIES = 4
     }
 }

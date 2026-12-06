@@ -32,9 +32,9 @@ sealed interface EngineErrorState {
 }
 
 /**
- * Evaluates file formats against intellectual property law, cryptographic DRM anti-circumvention
- * statutes (DMCA 17 U.S.C. § 1201 / EU InfoSoc Directive 2001/29/EC), and clean-room read-only
- * interoperability principles before parsing.
+ * Evaluates file formats against cryptographic DRM anti-circumvention statutes
+ * (DMCA 17 U.S.C. § 1201 / EU InfoSoc Directive 2001/29/EC) and documents exact open-source
+ * license provenance (`GPL-3.0` copyleft modules vs permissive upstream adaptations vs open specs).
  */
 object LegalLicensePolicy {
 
@@ -71,69 +71,61 @@ object LegalLicensePolicy {
         if (format == DetectedFormat.RAR_V5 || format == DetectedFormat.RAR_V4 || cleanExt == "rar") {
             return Verdict(
                 isLegallyPermitted = true,
-                licenseCategory = "OPEN_SOURCE_READ_ONLY_EXTRACTION",
-                explanation = "Handled by a GPL-3.0-or-later read-only RAR4/RAR5 extractor derived from libarchive (BSD-2-Clause) and Public Domain PPMd7 without proprietary UnRAR code."
+                licenseCategory = "PERMISSIVE_UPSTREAM_ARCHIVE_EXTRACTOR",
+                explanation = "Handled by a read-only RAR4/RAR5 extractor derived from libarchive (BSD-2-Clause) and Public Domain PPMd7 without proprietary UnRAR code."
             )
         }
 
-        if (format == DetectedFormat.DJVU || cleanExt == "djvu" || cleanExt == "djv") {
+        if (format in setOf(DetectedFormat.DJVU, DetectedFormat.DWG, DetectedFormat.BLEND, DetectedFormat.ACCDB, DetectedFormat.MDB, DetectedFormat.AZW3, DetectedFormat.MOBI) ||
+            cleanExt in setOf("djvu", "djv", "dwg", "sat", "sab", "blend", "fbx", "accdb", "mdb", "azw3", "azw", "mobi", "prc")
+        ) {
             return Verdict(
                 isLegallyPermitted = true,
-                licenseCategory = "GPL_COMPATIBLE_DECODER",
-                explanation = "All DjVu format patents have expired. Handled by a GPL-3.0-or-later DjVu decoder derived from DjVuLibre (GPL-2.0-or-later)."
+                licenseCategory = "GPL_3_0_COPYLEFT_MODULE",
+                explanation = "Handled by the GPL-3.0-or-later engine module (:features:gpl-engines) derived from upstream GPL/LGPL open-source projects (Blender, DjVuLibre, GNU LibreDWG, Calibre, MDB Tools)."
             )
         }
+
         if (format == DetectedFormat.ONE || cleanExt == "one") {
             return Verdict(
                 isLegallyPermitted = true,
                 licenseCategory = "MICROSOFT_OSP_OPEN_SPECIFICATION",
-                explanation = "Handled by a clean-room read-only parser implementing the open [MS-ONE] and [MS-ONESTORE] specifications under the Microsoft Open Specifications Promise (OSP)."
+                explanation = "Handled by a first-party read-only parser implementing the open [MS-ONESTORE] and [MS-ONE] specifications under the Microsoft Open Specifications Promise (OSP)."
             )
         }
-        if (format == DetectedFormat.DWG || cleanExt == "dwg") {
-            return Verdict(
-                isLegallyPermitted = true,
-                licenseCategory = "CLEAN_ROOM_INTEROPERABILITY_READ_ONLY",
-                explanation = "Handled by an independent clean-room read-only DWG parser extracting embedded preview graphics and CAD entities without proprietary RealDWG libraries."
-            )
-        }
-        if (format in setOf(DetectedFormat.SQLITE, DetectedFormat.ACCDB, DetectedFormat.MDB, DetectedFormat.DBF, DetectedFormat.PARQUET) ||
-            cleanExt in setOf("db", "db3", "s3db", "sl3", "sqlite", "sqlite3", "accdb", "mdb", "dbf", "parquet", "duckdb", "realm", "bson", "jsonl", "ndjson")
+
+        if (format in setOf(DetectedFormat.SQLITE, DetectedFormat.DBF, DetectedFormat.PARQUET) ||
+            cleanExt in setOf("db", "db3", "s3db", "sl3", "sqlite", "sqlite3", "dbf", "parquet", "duckdb", "realm", "bson", "jsonl", "ndjson")
         ) {
             return Verdict(
                 isLegallyPermitted = true,
-                licenseCategory = "CLEAN_ROOM_INTEROPERABILITY_READ_ONLY",
-                explanation = "Handled by a clean-room read-only database page & columnar table inspector without bundling closed database drivers."
+                licenseCategory = "OPEN_SOURCE_READ_ONLY_DATABASE",
+                explanation = "Handled by a read-only database inspector built on open format specifications and permissively licensed upstream designs (Public Domain SQLite, MIT DuckDB, Apache-2.0 Parquet & Realm Core)."
             )
         }
+
         if (format == DetectedFormat.FONT || cleanExt in setOf("ttf", "otf", "ttc", "woff", "woff2", "dfont")) {
             return Verdict(
                 isLegallyPermitted = true,
                 licenseCategory = "ISO_IEC_14496_22_OPEN_FONT_FORMAT",
-                explanation = "Handled by a clean-room OpenType/TrueType (ISO/IEC 14496-22) font specimen and glyph table inspector."
+                explanation = "Handled by a read-only OpenType/TrueType (ISO/IEC 14496-22) and W3C WOFF/WOFF2 font specimen inspector."
             )
         }
-        if (format == DetectedFormat.AZW3 || format == DetectedFormat.MOBI || cleanExt in setOf("azw3", "mobi", "prc")) {
-            return Verdict(
-                isLegallyPermitted = true,
-                licenseCategory = "CLEAN_ROOM_UNENCRYPTED_EBOOK",
-                explanation = "Unencrypted PalmDOC/MOBI/KF8 e-book (Encryption Type == 0) rendered via clean-room read-only parser."
-            )
-        }
+
         if (format in setOf(DetectedFormat.MAX, DetectedFormat.RVT, DetectedFormat.INDD) ||
             cleanExt in setOf("max", "rvt", "indd")
         ) {
             return Verdict(
                 isLegallyPermitted = true,
-                licenseCategory = "CLEAN_ROOM_CONTAINER_THUMBNAIL_AND_METADATA",
-                explanation = "Legally extracts standard OLE2/XMP embedded preview thumbnails and project metadata in read-only mode without proprietary rendering plugins."
+                licenseCategory = "CONTAINER_THUMBNAIL_AND_METADATA",
+                explanation = "Extracts standard OLE2/XMP embedded preview thumbnails and document metadata in read-only mode."
             )
         }
 
         return Verdict(
             isLegallyPermitted = true,
-            licenseCategory = "OPEN_SPECIFICATION_CLEAN_ROOM",
-            explanation = "Handled by a clean-room parser built on open specifications (ISO/ECMA/OSP/W3C/IETF)."
+            licenseCategory = "OPEN_SPECIFICATION_AND_PERMISSIVE_OPEN_SOURCE",
+            explanation = "Handled by a read-only parser built on open specifications (ISO/ECMA/OSP/W3C/IETF) and permissively licensed open-source components."
         )
     }
 }
@@ -147,22 +139,47 @@ object ServerEndpoints {
     val openSourceLicensesWebUrl: String get() = "$baseUrl/licenses.html"
 }
 
+/**
+ * Zero-allocation 64-bit composite cache key packing all four viewport tile coordinates:
+ * - [pageIndex]: 20 bits unsigned (`0..1_048_575`, bits `44..63`)
+ * - [zoomPermille]: 14 bits unsigned (`1..16_383`, bits `30..43`)
+ * - [tileX]: 15 bits signed two's complement (`-16_384..16_383`, bits `15..29`)
+ * - [tileY]: 15 bits signed two's complement (`-16_384..16_383`, bits `0..14`)
+ */
 @JvmInline
-value class PackedTileKey(val packed: Long) {
-    val x: Int get() = ((packed shl 44) shr 44).toInt()
-    val y: Int get() = (((packed ushr 20) shl 44) shr 44).toInt()
-    val zoom: Int get() = ((packed ushr 40) and 0xFFFFFF).toInt()
+value class PackedTileKey(val raw: Long) {
+    val packed: Long get() = raw
+    val pageIndex: Int get() = ((raw ushr 44) and 0xFFFFFL).toInt()
+    val zoomPermille: Int get() = ((raw ushr 30) and 0x3FFFL).toInt()
+    val tileX: Int get() = ((raw shl 34) shr 49).toInt()
+    val tileY: Int get() = ((raw shl 49) shr 49).toInt()
+
+    val x: Int get() = tileX
+    val y: Int get() = tileY
+    val zoom: Int get() = zoomPermille
 
     companion object {
-        fun create(x: Int, y: Int, zoom: Int): PackedTileKey {
-            return PackedTileKey(
-                (x.toLong() and 0xFFFFF) or
-                        ((y.toLong() and 0xFFFFF) shl 20) or
-                        ((zoom.toLong() and 0xFFFFFFL) shl 40)
-            )
+        fun create(
+            pageIndex: Int,
+            tileX: Int,
+            tileY: Int,
+            zoomPermille: Int = 1000
+        ): PackedTileKey {
+            val p = pageIndex.coerceIn(0, 0xFFFFF).toLong()
+            val z = zoomPermille.coerceIn(1, 0x3FFF).toLong()
+            val tx = tileX.coerceIn(-16384, 16383).toLong() and 0x7FFFL
+            val ty = tileY.coerceIn(-16384, 16383).toLong() and 0x7FFFL
+            return PackedTileKey((p shl 44) or (z shl 30) or (tx shl 15) or ty)
         }
     }
 }
+
+data class SessionRenderOptions(
+    val isLightTheme: Boolean = false,
+    val localeOrdinal: Int = 0,
+    val slideAnimationStep: Int = 0,
+    val illustrationOnlyIndex: Int = -1
+)
 
 interface FileEngineProvider {
     fun canHandle(signature: ByteArray, extension: String): Boolean
@@ -173,6 +190,23 @@ object DocumentPageFlags {
     const val LIGHT_THEME_PAGE_FLAG = 1 shl 30
     const val ILLUSTRATION_ONLY_PAGE_FLAG = 1 shl 29
     const val PAGE_INDEX_MASK = 0x000FFFFF
+    const val MIN_VIEWPORT_ZOOM = 0.25f
+    const val MAX_VIEWPORT_ZOOM = 8.0f
+    const val MAX_VIEWPORT_ZOOM_PERMILLE = 8_000
+
+    fun encodeLegacyPageMask(pageIndex: Int, options: SessionRenderOptions): Int {
+        val baseIdx = if (options.illustrationOnlyIndex >= 0) {
+            options.illustrationOnlyIndex and PAGE_INDEX_MASK
+        } else {
+            pageIndex and PAGE_INDEX_MASK
+        }
+        var encoded = baseIdx
+        if (options.isLightTheme) encoded = encoded or LIGHT_THEME_PAGE_FLAG
+        if (options.illustrationOnlyIndex >= 0) encoded = encoded or ILLUSTRATION_ONLY_PAGE_FLAG
+        if (options.slideAnimationStep > 0) encoded = encoded or ((options.slideAnimationStep and 0xF) shl 20)
+        if (options.localeOrdinal > 0) encoded = encoded or ((options.localeOrdinal and 0xF) shl 24)
+        return encoded
+    }
 }
 
 interface DatabaseSessionLocal : DocumentSession, me.hlebkukleuski.fullfilestudio.core.engine.modules.DatabaseSession {
@@ -193,12 +227,59 @@ interface DocumentSession : AutoCloseable {
 
     fun getPageAspectRatio(pageIndex: Int): Float = 0.707f
 
-    fun renderTile(pageIndex: Int, tileX: Int, tileY: Int, zoomPermille: Int, bitmap: Bitmap) {
-        renderTile(PackedTileKey.create(tileX, tileY, pageIndex), bitmap)
-    }
+    fun configureRenderOptions(options: SessionRenderOptions) {}
+
+    fun renderTile(pageIndex: Int, tileX: Int, tileY: Int, zoomPermille: Int, bitmap: Bitmap) {}
 
     fun renderTile(key: PackedTileKey, bitmap: Bitmap) {
-        renderTile(key.zoom, key.x, key.y, 1000, bitmap)
+        renderTile(key.pageIndex, key.tileX, key.tileY, key.zoomPermille, bitmap)
+    }
+
+    /**
+     * Renders a sub-viewport tile (such as a `512x512` high-DPI grid cell) at [zoomPermille]
+     * using [referenceWidth] x [referenceHeight] as the unzoomed layout/fit viewport so scale,
+     * margins, and text line-wrapping remain 100% identical to the `(referenceWidth x referenceHeight)`
+     * overview buffer without mutating session-wide document dimensions.
+     */
+    fun renderRegionTile(
+        pageIndex: Int,
+        tileCenterX: Int,
+        tileCenterY: Int,
+        referenceWidth: Int,
+        referenceHeight: Int,
+        zoomPermille: Int,
+        tileBitmap: Bitmap
+    ) {
+        val safeRefW = referenceWidth.coerceIn(64, 4096)
+        val safeRefH = referenceHeight.coerceIn(64, 4096)
+        if (tileBitmap.width == safeRefW && tileBitmap.height == safeRefH) {
+            renderTile(pageIndex, tileCenterX, tileCenterY, zoomPermille, tileBitmap)
+            return
+        }
+        val scratch = Bitmap.createBitmap(safeRefW, safeRefH, Bitmap.Config.ARGB_8888)
+        try {
+            renderTile(pageIndex, tileCenterX, tileCenterY, zoomPermille, scratch)
+            tileBitmap.eraseColor(android.graphics.Color.TRANSPARENT)
+            val dx = (tileBitmap.width - safeRefW) * 0.5f
+            val dy = (tileBitmap.height - safeRefH) * 0.5f
+            android.graphics.Canvas(tileBitmap).drawBitmap(scratch, dx, dy, null)
+        } finally {
+            scratch.recycle()
+        }
+    }
+
+    fun render3dViewport(
+        yawDeg: Float,
+        pitchDeg: Float,
+        zoomPermille: Int,
+        isLightTheme: Boolean,
+        localeOrdinal: Int,
+        bitmap: Bitmap
+    ) {
+        val opts = SessionRenderOptions(isLightTheme = isLightTheme, localeOrdinal = localeOrdinal)
+        configureRenderOptions(opts)
+        val encoded = DocumentPageFlags.encodeLegacyPageMask(if (isLightTheme) 1 else 0, opts)
+        renderTile(encoded, yawDeg.toInt(), pitchDeg.toInt(), zoomPermille, bitmap)
     }
 
     fun search(query: String, startPage: Int = 0): Long = -1L
@@ -214,7 +295,7 @@ interface DocumentSession : AutoCloseable {
     fun getLastError(): String? = null
 
     fun getMissingResources(): List<String> = emptyList()
-    fun provideResource(name: String, fd: java.io.FileDescriptor): Boolean = false
+    fun provideResource(name: String, fd: FileDescriptor): Boolean = false
     fun applyProvidedResources(): Boolean = false
     fun getAnimationDuration(): Float = 0f
     fun setAnimationTime(seconds: Float) {}
@@ -223,4 +304,12 @@ interface DocumentSession : AutoCloseable {
     fun getStateVersion(): Long = 1L
 
     override fun close()
+}
+
+/**
+ * Typed delegation marker allowing host UI layers to unwrap an underlying session
+ * (such as `MediaPlaybackSession`) without reflection.
+ */
+interface UnwrappableDocumentSession : DocumentSession {
+    val delegateSession: DocumentSession
 }

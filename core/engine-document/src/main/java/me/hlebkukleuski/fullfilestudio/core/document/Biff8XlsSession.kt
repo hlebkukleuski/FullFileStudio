@@ -337,7 +337,7 @@ class Biff8XlsSession(
                     while (zis.read(buf).also { r = it } > 0) {
                         total += r
                         if (total > 16L * 1024L * 1024L && (total / compContainerLen) > 150L) {
-                            throw SecurityException("Превышен безопасный лимит распаковки (защита от Zip-бомб).")
+                            throw SecurityException("Safe decompression limit exceeded (Zip-Bomb protection).")
                         }
                         if (total > 64L * 1024L * 1024L) break
                         bos.write(buf, 0, r)
@@ -452,8 +452,7 @@ class Biff8XlsSession(
 
         val sharedStrings = ArrayList<String>()
         entries["xl/sharedStrings.xml"]?.let { ssBytes ->
-            val parser = EbookTextSession.createSafeXmlParser()
-            parser.setInput(InputStreamReader(ByteArrayInputStream(ssBytes), StandardCharsets.UTF_8))
+            val parser = me.hlebkukleuski.fullfilestudio.core.security.XmlSecurity.openSecurePullParser(ssBytes, "UTF-8", namespaceAware = true)
             var ev = parser.eventType
             var inSi = false
             var inT = false
@@ -487,8 +486,7 @@ class Biff8XlsSession(
             val merges = ArrayList<MergedCellRegion>()
             var maxR = -1
             var maxC = -1
-            val parser = EbookTextSession.createSafeXmlParser()
-            parser.setInput(InputStreamReader(ByteArrayInputStream(xml), StandardCharsets.UTF_8))
+            val parser = me.hlebkukleuski.fullfilestudio.core.security.XmlSecurity.openSecurePullParser(xml, "UTF-8", namespaceAware = true)
             var ev = parser.eventType
             var curR = -1
             var curC = -1

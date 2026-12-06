@@ -19,19 +19,21 @@ package me.hlebkukleuski.fullfilestudio.ui.reader
 
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.Build
 import android.os.DeadObjectException
 import android.os.ParcelFileDescriptor
 import android.os.RemoteException
 import android.os.SharedMemory
+import android.system.Os
 import android.util.LruCache
-import java.io.FileDescriptor
+import java.io.FileInputStream
 import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
@@ -41,7 +43,7 @@ import me.hlebkukleuski.fullfilestudio.core.document.mesh.MeshSceneRenderer
 import me.hlebkukleuski.fullfilestudio.core.engine.DocumentSession
 import me.hlebkukleuski.fullfilestudio.core.engine.IIsolatedEngineService
 import me.hlebkukleuski.fullfilestudio.core.engine.ISessionStateCallback
-import me.hlebkukleuski.fullfilestudio.core.engine.PackedTileKey
+import me.hlebkukleuski.fullfilestudio.core.engine.SessionRenderOptions
 
 interface ProxySessionHost {
     fun peekIsolatedService(): IIsolatedEngineService?
@@ -55,9 +57,16 @@ interface ProxySessionHost {
 }
 
 /**
- * Proxy session communicating with `IsolatedRenderService` over AIDL and 16 KB-aligned [SharedMemory].
- * Caches document dimensions, page counts, and extracted page texts per state/page to avoid
- * redundant Binder IPC round-trips during 120 FPS zoom, pan, and slider scrubbing gestures.
+ * Proxy session communicating with `IsolatedRenderService` over AIDL using:
+ * - Persistent session-scoped, double-buffered 16 KB-aligned [SharedMemory] tile arenas for 2D
+ *   overview frames and `512x512` high-DPI region tiles: `:render` pre-maps its writable view
+ *   once and seals the kernel descriptor with `OsConstants.PROT_READ` (`F_SEAL_FUTURE_WRITE` /
+ *   `ASHMEM_SET_PROT_MASK`) before returning the arena, while `:app` maps `PROT_READ` once per
+ *   session and reads alternating double-buffer slots at steady state with zero per-frame
+ *   `SharedMemory.create`, `mmap`, `munmap`, or FD churn.
+ * - One-shot `PROT_READ`-sealed [SharedMemory] for structured 3D [MeshScene] exports (unmapped
+ *   inside `:render` prior to sealing to prevent structural header TOCTOU).
+ * - Purely asynchronous reconnection without `runBlocking`.
  */
 class ProxyDocumentSession(
     private val controller: ProxySessionHost,
@@ -69,13 +78,40 @@ class ProxyDocumentSession(
     private val sessionPassword: String? = null
 ) : DocumentSession {
 
+    private class ClientTileArena(
+        val sessionId: Int,
+        val sharedMemory: SharedMemory,
+        val roBuffer: java.nio.ByteBuffer,
+        val slotStride: Int
+    ) {
+        fun close(remoteSharedMemoryIdentity: Boolean = true) {
+            try { SharedMemory.unmap(roBuffer) } catch (_: Throwable) {}
+            if (remoteSharedMemoryIdentity) {
+                try { sharedMemory.close() } catch (_: Throwable) {}
+            }
+        }
+    }
+
     fun getSessionId(): Int = sessionId
+
+    private fun alignAshmemBytes(requiredBytes: Int): Int =
+        (requiredBytes.coerceAtLeast(16_384) + 16_383) and -16_384
 
     private val lastAppliedVersion = AtomicLong(0L)
     @Volatile private var stateListener: ((Long) -> Unit)? = null
     @Volatile private var isServiceDisconnectedFlag = false
+    private val reconnectInFlight = AtomicBoolean(false)
     private val recoveryMutex = Mutex()
+    private val meshLock = Any()
+    private val overviewBufferLock = Any()
+    private val regionBufferLock = Any()
+    private var overviewArena: ClientTileArena? = null
+    private var regionArena: ClientTileArena? = null
+
+    @Volatile private var isClosed = false
     @Volatile private var cachedActiveSheetIndex = 0
+    @Volatile private var currentRenderOptions = SessionRenderOptions()
+    @Volatile private var lastSyncedRenderOptions: SessionRenderOptions? = null
 
     @Volatile private var cachedPageCount = 1
     @Volatile private var cachedDocWidth = 0f
@@ -85,6 +121,12 @@ class ProxyDocumentSession(
     @Volatile private var cachedLastError: String? = null
     @Volatile private var lastMetadataPageIndex = -1
     @Volatile private var lastMetadataStateVersion = -1L
+
+    private var hostMeshScene: MeshScene? = null
+    private var hostMeshRenderer: MeshSceneRenderer? = null
+    private val attachedCompanions = LinkedHashMap<String, ParcelFileDescriptor>()
+    @Volatile private var animationTime: Float = -1f
+    @Volatile private var animationClip: Int = 0
 
     private val pageTextCache = object : LruCache<Int, String>(64) {}
 
@@ -100,13 +142,14 @@ class ProxyDocumentSession(
     private fun refreshCachedMetadataFromService(svc: IIsolatedEngineService?) {
         if (isClosed || svc == null) return
         try {
-            val ver = svc.getStateVersion(sessionId)
-            cachedPageCount = svc.getPageCount(sessionId).coerceAtLeast(1)
-            cachedDocWidth = svc.getDocumentWidth(sessionId)
-            cachedDocHeight = svc.getDocumentHeight(sessionId)
-            cachedColWidths = try { svc.getColumnWidths(sessionId) ?: FloatArray(0) } catch (_: Throwable) { FloatArray(0) }
-            cachedRowHeights = try { svc.getRowHeights(sessionId) ?: FloatArray(0) } catch (_: Throwable) { FloatArray(0) }
-            cachedLastError = svc.getLastError(sessionId)
+            val activeId = sessionId
+            val ver = svc.getStateVersion(activeId)
+            cachedPageCount = svc.getPageCount(activeId).coerceAtLeast(1)
+            cachedDocWidth = svc.getDocumentWidth(activeId)
+            cachedDocHeight = svc.getDocumentHeight(activeId)
+            cachedColWidths = try { svc.getColumnWidths(activeId) ?: FloatArray(0) } catch (_: Throwable) { FloatArray(0) }
+            cachedRowHeights = try { svc.getRowHeights(activeId) ?: FloatArray(0) } catch (_: Throwable) { FloatArray(0) }
+            cachedLastError = svc.getLastError(activeId)
             lastMetadataStateVersion = ver
         } catch (_: Throwable) {}
     }
@@ -135,17 +178,31 @@ class ProxyDocumentSession(
                     val svc = withTimeoutOrNull(8.seconds) {
                         controller.peekIsolatedService() ?: controller.getIsolatedService()
                     } ?: return@launchInScope
-                    svc.registerSessionStateCallback(sessionId, callback)
+                    val activeId = sessionId
+                    svc.registerSessionStateCallback(activeId, callback)
                     refreshCachedMetadataFromService(svc)
-                    val ver = svc.getStateVersion(sessionId)
+                    val ver = svc.getStateVersion(activeId)
                     applyStateVersionIfNewer(ver)
                 } catch (_: Exception) {}
             }
         }
     }
 
+    private fun releaseClientArenas(closeSharedMemory: Boolean) {
+        synchronized(overviewBufferLock) {
+            overviewArena?.close(closeSharedMemory)
+            overviewArena = null
+        }
+        synchronized(regionBufferLock) {
+            regionArena?.close(closeSharedMemory)
+            regionArena = null
+        }
+    }
+
     fun onServiceDisconnected() {
         isServiceDisconnectedFlag = true
+        lastSyncedRenderOptions = null
+        releaseClientArenas(closeSharedMemory = true)
     }
 
     suspend fun onServiceReconnected(svc: IIsolatedEngineService) {
@@ -157,12 +214,34 @@ class ProxyDocumentSession(
         }
     }
 
+    private fun scheduleAsyncRecovery() {
+        if (isClosed || !reconnectInFlight.compareAndSet(false, true)) return
+        controller.launchInScope {
+            try {
+                withTimeoutOrNull(6.seconds) {
+                    recoveryMutex.withLock {
+                        if (isClosed) return@withLock
+                        val svc = controller.getIsolatedService()
+                        if (ensureRemoteSessionAliveLocked(svc)) {
+                            isServiceDisconnectedFlag = false
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+            } finally {
+                reconnectInFlight.set(false)
+            }
+        }
+    }
+
     private fun ensureRemoteSessionAliveLocked(svc: IIsolatedEngineService): Boolean {
         return try {
             val ver = try { svc.getStateVersion(sessionId) } catch (_: Exception) { -1L }
             if (ver <= 0L) {
                 val sourcePfd: ParcelFileDescriptor? = try {
-                    hostPfd?.let { ParcelFileDescriptor.dup(it.fileDescriptor) }
+                    synchronized(meshLock) {
+                        hostPfd?.let { ParcelFileDescriptor.dup(it.fileDescriptor) }
+                    }
                 } catch (_: Throwable) {
                     null
                 } ?: if (uri.scheme == "virtual") {
@@ -184,13 +263,44 @@ class ProxyDocumentSession(
                         lastAppliedVersion.set(0L)
                         lastMetadataPageIndex = -1
                         lastMetadataStateVersion = -1L
+                        lastSyncedRenderOptions = null
                         synchronized(pageTextCache) { pageTextCache.evictAll() }
                         controller.updateActiveSessionId(newId)
                         try { svc.setActiveSheetIndex(newId, cachedActiveSheetIndex) } catch (_: Exception) {}
+                        val companionsSnapshot = synchronized(meshLock) {
+                            attachedCompanions.entries.mapNotNull { (resName, resPfd) ->
+                                try {
+                                    resName to ParcelFileDescriptor.dup(resPfd.fileDescriptor)
+                                } catch (_: Throwable) {
+                                    null
+                                }
+                            }
+                        }
+                        if (companionsSnapshot.isNotEmpty()) {
+                            var reattachedAny = false
+                            for ((resName, dupResPfd) in companionsSnapshot) {
+                                try {
+                                    dupResPfd.use {
+                                        if (svc.provideResource(newId, resName, it)) {
+                                            reattachedAny = true
+                                        }
+                                    }
+                                } catch (_: Exception) {}
+                            }
+                            if (reattachedAny) {
+                                try { svc.applyProvidedResources(newId) } catch (_: Exception) {}
+                            }
+                        }
                         val newHostDup = try { ParcelFileDescriptor.dup(pfd.fileDescriptor) } catch (_: Throwable) { null }
                         if (newHostDup != null) {
-                            try { hostPfd?.close() } catch (_: Throwable) {}
-                            hostPfd = newHostDup
+                            synchronized(meshLock) {
+                                if (isClosed) {
+                                    try { newHostDup.close() } catch (_: Throwable) {}
+                                } else {
+                                    try { hostPfd?.close() } catch (_: Throwable) {}
+                                    hostPfd = newHostDup
+                                }
+                            }
                         }
                     } else {
                         try { detachedDupPfd.close() } catch (_: Exception) {}
@@ -198,9 +308,11 @@ class ProxyDocumentSession(
                     }
                 } ?: return false
             }
-            svc.registerSessionStateCallback(sessionId, callback)
+            val activeId = sessionId
+            svc.registerSessionStateCallback(activeId, callback)
+            syncRenderOptionsToService(svc, activeId)
             refreshCachedMetadataFromService(svc)
-            val latestVer = svc.getStateVersion(sessionId).coerceAtLeast(1L)
+            val latestVer = svc.getStateVersion(activeId).coerceAtLeast(1L)
             val bumpTarget = maxOf(latestVer, lastAppliedVersion.get() + 1L)
             applyStateVersionIfNewer(bumpTarget)
             true
@@ -219,40 +331,25 @@ class ProxyDocumentSession(
         } catch (_: Exception) {}
     }
 
-    @Volatile private var isClosed = false
-    private val lock = Any()
-    private var sharedMemory: SharedMemory? = null
-    private var mappedBuffer: ByteBuffer? = null
+    override fun configureRenderOptions(options: SessionRenderOptions) {
+        currentRenderOptions = options
+        val svc = controller.peekIsolatedService() ?: return
+        syncRenderOptionsToService(svc, sessionId)
+    }
 
-    private fun ensureMemory(size: Int) {
-        synchronized(lock) {
-            if (isClosed) {
-                throw IllegalStateException("ProxyDocumentSession is closed")
-            }
-            val currentMem = sharedMemory
-            val currentBuf = mappedBuffer
-            if (currentMem != null && currentBuf != null && currentMem.size >= size) return
-
-            mappedBuffer = null
-            sharedMemory = null
-
-            if (currentBuf != null) {
-                try { SharedMemory.unmap(currentBuf) } catch (_: Throwable) {}
-            }
-            if (currentMem != null) {
-                try { currentMem.close() } catch (_: Throwable) {}
-            }
-
-            val alignedSize = (size + 16383) and -16384
-            val newMem = SharedMemory.create("proxy_tile_$sessionId", alignedSize)
-            try {
-                mappedBuffer = newMem.mapReadOnly()
-                sharedMemory = newMem
-            } catch (t: Throwable) {
-                try { newMem.close() } catch (_: Throwable) {}
-                throw t
-            }
-        }
+    private fun syncRenderOptionsToService(svc: IIsolatedEngineService, activeId: Int) {
+        val opts = currentRenderOptions
+        if (lastSyncedRenderOptions == opts) return
+        try {
+            svc.configureRenderOptions(
+                activeId,
+                opts.isLightTheme,
+                opts.localeOrdinal,
+                opts.slideAnimationStep,
+                opts.illustrationOnlyIndex
+            )
+            lastSyncedRenderOptions = opts
+        } catch (_: Throwable) {}
     }
 
     override val pageCount: Int
@@ -275,6 +372,7 @@ class ProxyDocumentSession(
             if (isServiceDisconnectedFlag) {
                 val svc = controller.peekIsolatedService()
                 if (svc == null || !svc.asBinder().isBinderAlive) {
+                    scheduleAsyncRecovery()
                     return controller.serviceReconnectingMessage()
                 }
                 isServiceDisconnectedFlag = false
@@ -284,6 +382,7 @@ class ProxyDocumentSession(
             }
             cachedLastError
         } catch (_: DeadObjectException) {
+            scheduleAsyncRecovery()
             controller.serviceReconnectingMessage()
         } catch (_: Exception) {
             cachedLastError
@@ -352,10 +451,16 @@ class ProxyDocumentSession(
     }
 
     override fun getSheetNames(): List<String> {
-        return try { controller.peekIsolatedService()?.getSheetNames(sessionId)?.toList() ?: emptyList() } catch (_: Exception) { emptyList() }
+        if (isClosed) return emptyList()
+        return try {
+            controller.peekIsolatedService()?.getSheetNames(sessionId)?.toList() ?: emptyList()
+        } catch (_: Exception) {
+            emptyList()
+        }
     }
 
     override fun getActiveSheetIndex(): Int {
+        if (isClosed) return cachedActiveSheetIndex
         return try {
             val idx = controller.peekIsolatedService()?.getActiveSheetIndex(sessionId) ?: cachedActiveSheetIndex
             cachedActiveSheetIndex = idx
@@ -366,38 +471,26 @@ class ProxyDocumentSession(
     }
 
     override fun setActiveSheetIndex(index: Int) {
+        if (isClosed) return
         cachedActiveSheetIndex = index
-        lastMetadataPageIndex = -1
-        cachedColWidths = FloatArray(0)
-        cachedRowHeights = FloatArray(0)
         synchronized(pageTextCache) { pageTextCache.evictAll() }
         try {
-            val svc = controller.peekIsolatedService()
-            svc?.setActiveSheetIndex(sessionId, index)
+            val svc = controller.peekIsolatedService() ?: return
+            svc.setActiveSheetIndex(sessionId, index)
             refreshCachedMetadataFromService(svc)
         } catch (_: Exception) {}
     }
 
     override fun getColumnWidths(): FloatArray {
-        if (isClosed) return cachedColWidths
+        if (isClosed) return FloatArray(0)
         if (cachedColWidths.isEmpty() && lastMetadataStateVersion < 0L) {
             refreshCachedMetadataFromService(controller.peekIsolatedService())
-        }
-        if (cachedColWidths.isEmpty()) {
-            val fetched = try {
-                controller.peekIsolatedService()?.getColumnWidths(sessionId) ?: FloatArray(0)
-            } catch (_: Exception) {
-                FloatArray(0)
-            }
-            if (fetched.isNotEmpty()) {
-                cachedColWidths = fetched
-            }
         }
         return cachedColWidths
     }
 
     override fun getRowHeights(): FloatArray {
-        if (isClosed) return cachedRowHeights
+        if (isClosed) return FloatArray(0)
         if (cachedRowHeights.isEmpty() && lastMetadataStateVersion < 0L) {
             refreshCachedMetadataFromService(controller.peekIsolatedService())
         }
@@ -405,23 +498,52 @@ class ProxyDocumentSession(
     }
 
     override fun getCellText(row: Int, col: Int): String {
-        return try { controller.peekIsolatedService()?.getCellText(sessionId, row, col) ?: "" } catch (_: Exception) { "" }
+        if (isClosed) return ""
+        return try {
+            controller.peekIsolatedService()?.getCellText(sessionId, row, col) ?: ""
+        } catch (_: Exception) {
+            ""
+        }
     }
 
     override fun getSelectedRangeText(startRow: Int, startCol: Int, endRow: Int, endCol: Int): String {
-        return try { controller.peekIsolatedService()?.getSelectedRangeText(sessionId, startRow, startCol, endRow, endCol) ?: "" } catch (_: Exception) { "" }
+        if (isClosed) return ""
+        return try {
+            controller.peekIsolatedService()?.getSelectedRangeText(sessionId, startRow, startCol, endRow, endCol) ?: ""
+        } catch (_: Exception) {
+            ""
+        }
     }
 
     override fun getMissingResources(): List<String> {
         if (isClosed) return emptyList()
-        return try { controller.peekIsolatedService()?.getMissingResources(sessionId)?.toList() } catch (_: Exception) { null } ?: emptyList()
+        return try {
+            controller.peekIsolatedService()?.getMissingResources(sessionId)?.toList() ?: emptyList()
+        } catch (_: Exception) {
+            emptyList()
+        }
     }
 
-    override fun provideResource(name: String, fd: FileDescriptor): Boolean {
+    override fun provideResource(name: String, fd: java.io.FileDescriptor): Boolean {
         if (isClosed) return false
-        val svc = controller.peekIsolatedService() ?: return false
         return try {
-            ParcelFileDescriptor.dup(fd).use { svc.provideResource(sessionId, name, it) }
+            val ok = ParcelFileDescriptor.dup(fd).use { dupPfd ->
+                controller.peekIsolatedService()?.provideResource(sessionId, name, dupPfd) ?: false
+            }
+            if (ok) {
+                val retained = try { ParcelFileDescriptor.dup(fd) } catch (_: Throwable) { null }
+                if (retained != null) {
+                    synchronized(meshLock) {
+                        if (isClosed) {
+                            try { retained.close() } catch (_: Throwable) {}
+                        } else {
+                            val prev = attachedCompanions.put(name, retained)
+                            try { prev?.close() } catch (_: Throwable) {}
+                        }
+                    }
+                }
+            }
+            ok
         } catch (_: Exception) {
             false
         }
@@ -429,30 +551,25 @@ class ProxyDocumentSession(
 
     override fun applyProvidedResources(): Boolean {
         if (isClosed) return false
-        val svc = controller.peekIsolatedService() ?: return false
-        val ok = try { svc.applyProvidedResources(sessionId) } catch (_: Exception) { false }
-        synchronized(lock) {
-            hostMeshScene?.let { scene ->
-                scene.preview?.let { if (!it.isRecycled) it.recycle() }
-                scene.textures.forEach { if (!it.isRecycled) it.recycle() }
+        return try {
+            val svc = controller.peekIsolatedService() ?: return false
+            val ok = svc.applyProvidedResources(sessionId)
+            if (ok) {
+                synchronized(meshLock) { hostMeshScene = null }
+                refreshCachedMetadataFromService(svc)
+                applyStateVersionIfNewer(maxOf(lastMetadataStateVersion, lastAppliedVersion.get() + 1L))
             }
-            hostMeshScene = null
-            try { hostMeshRenderer?.release() } catch (_: Throwable) {}
-            hostMeshRenderer = null
+            ok
+        } catch (_: Exception) {
+            false
         }
-        try { refreshCachedMetadataFromService(svc) } catch (_: Exception) {}
-        applyStateVersionIfNewer(lastAppliedVersion.get() + 1L)
-        return ok
     }
-
-    @Volatile private var hostMeshScene: MeshScene? = null
-    private var hostMeshRenderer: MeshSceneRenderer? = null
-    @Volatile private var animationTime = -1f
-    @Volatile private var animationClip = 0
 
     override fun getAnimationDuration(): Float {
         if (isClosed || !is3dContent) return 0f
-        return synchronized(lock) { loadHostMeshSceneLocked()?.animation?.duration(animationClip) ?: 0f }
+        return synchronized(meshLock) {
+            loadHostMeshSceneLocked()?.animation?.duration ?: 0f
+        }
     }
 
     override fun setAnimationTime(seconds: Float) {
@@ -461,7 +578,7 @@ class ProxyDocumentSession(
 
     override fun getAnimationClips(): List<String> {
         if (isClosed || !is3dContent) return emptyList()
-        return synchronized(lock) {
+        return synchronized(meshLock) {
             val a = loadHostMeshSceneLocked()?.animation ?: return@synchronized emptyList()
             List(a.clipCount) { a.clipName(it) }
         }
@@ -474,110 +591,192 @@ class ProxyDocumentSession(
     private fun loadHostMeshSceneLocked(): MeshScene? {
         hostMeshScene?.let { return it }
         val svc = controller.peekIsolatedService() ?: return null
-        val memory = try { svc.exportMeshScene(sessionId) } catch (_: Exception) { null } ?: return null
-        var mapped: ByteBuffer? = null
+        val encodedBytes = try { svc.getMeshSceneEncodedSize(sessionId) } catch (_: Exception) { -1 }
+        if (encodedBytes !in 1..MAX_ENCODED_MESH_SCENE_BYTES) return null
+        val alignedSize = ((encodedBytes + 16383) and -16384)
         return try {
-            mapped = memory.mapReadOnly()
-            MeshSceneCodec.decode(mapped).also { hostMeshScene = it }
+            SharedMemory.create("ffs_mesh_$sessionId", alignedSize).use { sm ->
+                if (!svc.exportMeshScene(sessionId, sm)) return null
+                val snapshot = sm.mapReadOnly().let { mapped ->
+                    try {
+                        if (encodedBytes > mapped.remaining()) return null
+                        ByteArray(encodedBytes).also { dst ->
+                            mapped.get(dst, 0, encodedBytes)
+                        }
+                    } finally {
+                        SharedMemory.unmap(mapped)
+                    }
+                }
+                MeshSceneCodec.decode(ByteBuffer.wrap(snapshot)).also { hostMeshScene = it }
+            }
         } catch (_: Throwable) {
             null
-        } finally {
-            if (mapped != null) try { SharedMemory.unmap(mapped) } catch (_: Throwable) {}
-            try { memory.close() } catch (_: Throwable) {}
+        }
+    }
+
+    fun getHostMeshScene(): MeshScene? {
+        if (isClosed || !is3dContent) return null
+        return synchronized(meshLock) {
+            if (isClosed) null else loadHostMeshSceneLocked()
+        }
+    }
+
+    override fun render3dViewport(
+        yawDeg: Float,
+        pitchDeg: Float,
+        zoomPermille: Int,
+        isLightTheme: Boolean,
+        localeOrdinal: Int,
+        bitmap: Bitmap
+    ) {
+        if (isClosed) return
+        val renderedLocally = synchronized(meshLock) {
+            if (isClosed) return@synchronized true
+            val scene = loadHostMeshSceneLocked()
+            if (scene != null) {
+                val renderer = hostMeshRenderer ?: MeshSceneRenderer().also { hostMeshRenderer = it }
+                renderer.animationTime = animationTime
+                renderer.animationClip = animationClip
+                try {
+                    renderer.renderOrbit(scene, yawDeg, pitchDeg, zoomPermille, isLightTheme, localeOrdinal, bitmap)
+                } catch (_: Throwable) {}
+                true
+            } else {
+                false
+            }
+        }
+        if (!renderedLocally) {
+            configureRenderOptions(SessionRenderOptions(isLightTheme = isLightTheme, localeOrdinal = localeOrdinal))
+            renderTile(if (isLightTheme) 1 else 0, yawDeg.toInt(), pitchDeg.toInt(), zoomPermille, bitmap)
         }
     }
 
     override fun renderTile(pageIndex: Int, tileX: Int, tileY: Int, zoomPermille: Int, bitmap: Bitmap) {
         if (isClosed) return
         if (is3dContent) {
-            synchronized(lock) {
-                if (isClosed) return
-                val scene = loadHostMeshSceneLocked()
-                if (scene != null) {
-                    val renderer = hostMeshRenderer ?: MeshSceneRenderer().also { hostMeshRenderer = it }
-                    renderer.animationTime = animationTime
-                    renderer.animationClip = animationClip
-                    try {
-                        renderer.render(scene, pageIndex, tileX, tileY, zoomPermille, bitmap)
-                    } catch (_: Throwable) {}
-                    return
-                }
-            }
+            val opts = currentRenderOptions
+            render3dViewport(tileX.toFloat(), tileY.toFloat(), zoomPermille, opts.isLightTheme, opts.localeOrdinal, bitmap)
+            return
         }
-        synchronized(lock) {
-            if (isClosed) return
-            val w = bitmap.width
-            val h = bitmap.height
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w <= 0 || h <= 0) return
+
+        val svc = controller.peekIsolatedService()
+        if (svc == null || !svc.asBinder().isBinderAlive) {
+            onServiceDisconnected()
+            scheduleAsyncRecovery()
+            return
+        }
+
+        synchronized(overviewBufferLock) {
+            if (isClosed || bitmap.isRecycled) return
+            val requiredBytes = w * h * 4
+            val alignedBytes = alignAshmemBytes(requiredBytes)
+            val crossProcess = svc.asBinder() !is android.os.Binder
             try {
-                ensureMemory(w * h * 4)
-            } catch (_: Throwable) {
-                return
-            }
-
-            val mem = sharedMemory ?: return
-            val buf = mappedBuffer ?: return
-
-            val svc = controller.peekIsolatedService()
-            val success = try {
-                if (svc != null && svc.asBinder().isBinderAlive) {
-                    val ok = svc.renderTile(sessionId, pageIndex, tileX, tileY, zoomPermille, w, h, mem)
+                val activeId = sessionId
+                var arena = overviewArena
+                if (arena == null || arena.sessionId != activeId || arena.slotStride < requiredBytes) {
+                    arena?.close(remoteSharedMemoryIdentity = crossProcess)
+                    overviewArena = null
+                    val sm = svc.acquireTileArena(activeId, false, alignedBytes) ?: return
+                    val stride = sm.size / 2
+                    if (stride < requiredBytes) {
+                        if (crossProcess) try { sm.close() } catch (_: Throwable) {}
+                        return
+                    }
+                    val ro = sm.mapReadOnly()
+                    arena = ClientTileArena(activeId, sm, ro, stride)
+                    overviewArena = arena
+                }
+                syncRenderOptionsToService(svc, activeId)
+                val slot = svc.renderTileToArena(activeId, pageIndex, tileX, tileY, zoomPermille, w, h)
+                if (slot in 0..1 && !isClosed && !bitmap.isRecycled) {
+                    val slice = arena.roBuffer.duplicate()
+                    val base = slot * arena.slotStride
+                    slice.limit(base + requiredBytes)
+                    slice.position(base)
+                    bitmap.copyPixelsFromBuffer(slice)
                     val cleanPage = pageIndex and 0x000FFFFF
-                    if (ok && (cleanPage != lastMetadataPageIndex || lastMetadataStateVersion < 0L || cachedDocWidth <= 0f)) {
+                    if (cleanPage != lastMetadataPageIndex || lastMetadataStateVersion < 0L || cachedDocWidth <= 0f) {
                         lastMetadataPageIndex = cleanPage
                         refreshCachedMetadataFromService(svc)
                     }
-                    ok
-                } else {
-                    recoverAndRender(pageIndex, tileX, tileY, zoomPermille, w, h, mem)
                 }
             } catch (_: RemoteException) {
-                recoverAndRender(pageIndex, tileX, tileY, zoomPermille, w, h, mem)
-            } catch (_: Exception) {
-                false
-            }
-
-            if (success && !isClosed && !bitmap.isRecycled) {
-                try {
-                    buf.position(0)
-                    bitmap.copyPixelsFromBuffer(buf)
-                } catch (_: Throwable) {}
-            }
+                onServiceDisconnected()
+                scheduleAsyncRecovery()
+            } catch (_: Throwable) {}
         }
     }
 
-    private fun recoverAndRender(
-        page: Int,
-        tx: Int,
-        ty: Int,
-        zoom: Int,
-        w: Int,
-        h: Int,
-        mem: SharedMemory
-    ): Boolean {
-        if (isClosed) return false
-        return runBlocking(Dispatchers.IO) {
-            withTimeoutOrNull(5.seconds) {
-                recoveryMutex.withLock {
-                    if (isClosed) return@withLock false
-                    try {
-                        val svc = controller.getIsolatedService()
-                        if (ensureRemoteSessionAliveLocked(svc)) {
-                            val ok = svc.renderTile(sessionId, page, tx, ty, zoom, w, h, mem)
-                            if (ok) {
-                                lastMetadataPageIndex = page and 0x000FFFFF
-                                refreshCachedMetadataFromService(svc)
-                            }
-                            return@withLock ok
-                        }
-                    } catch (_: Exception) {}
-                    false
+    override fun renderRegionTile(
+        pageIndex: Int,
+        tileCenterX: Int,
+        tileCenterY: Int,
+        referenceWidth: Int,
+        referenceHeight: Int,
+        zoomPermille: Int,
+        tileBitmap: Bitmap
+    ) {
+        if (isClosed || is3dContent) return
+        val tw = tileBitmap.width
+        val th = tileBitmap.height
+        if (tw <= 0 || th <= 0) return
+
+        val svc = controller.peekIsolatedService()
+        if (svc == null || !svc.asBinder().isBinderAlive) {
+            onServiceDisconnected()
+            scheduleAsyncRecovery()
+            return
+        }
+
+        synchronized(regionBufferLock) {
+            if (isClosed || tileBitmap.isRecycled) return
+            val requiredBytes = tw * th * 4
+            val alignedBytes = alignAshmemBytes(requiredBytes)
+            val crossProcess = svc.asBinder() !is android.os.Binder
+            try {
+                val activeId = sessionId
+                var arena = regionArena
+                if (arena == null || arena.sessionId != activeId || arena.slotStride < requiredBytes) {
+                    arena?.close(remoteSharedMemoryIdentity = crossProcess)
+                    regionArena = null
+                    val sm = svc.acquireTileArena(activeId, true, alignedBytes) ?: return
+                    val stride = sm.size / 2
+                    if (stride < requiredBytes) {
+                        if (crossProcess) try { sm.close() } catch (_: Throwable) {}
+                        return
+                    }
+                    val ro = sm.mapReadOnly()
+                    arena = ClientTileArena(activeId, sm, ro, stride)
+                    regionArena = arena
                 }
-            } ?: false
+                syncRenderOptionsToService(svc, activeId)
+                val slot = svc.renderRegionTileToArena(
+                    activeId,
+                    pageIndex,
+                    tileCenterX,
+                    tileCenterY,
+                    referenceWidth,
+                    referenceHeight,
+                    zoomPermille,
+                    tw,
+                    th
+                )
+                if (slot in 0..1 && !isClosed && !tileBitmap.isRecycled) {
+                    val slice = arena.roBuffer.duplicate()
+                    val base = slot * arena.slotStride
+                    slice.limit(base + requiredBytes)
+                    slice.position(base)
+                    tileBitmap.copyPixelsFromBuffer(slice)
+                }
+            } catch (_: RemoteException) {
+                onServiceDisconnected()
+                scheduleAsyncRecovery()
+            } catch (_: Throwable) {}
         }
-    }
-
-    override fun renderTile(key: PackedTileKey, bitmap: Bitmap) {
-        renderTile(key.zoom, key.x, key.y, 1000, bitmap)
     }
 
     override fun search(query: String, startPage: Int): Long {
@@ -589,32 +788,34 @@ class ProxyDocumentSession(
         if (isClosed) return
         val idToClose: Int
         val svcToCall: IIsolatedEngineService?
+        val pfdToClose: ParcelFileDescriptor?
         synchronized(pageTextCache) { pageTextCache.evictAll() }
-        synchronized(lock) {
+        synchronized(meshLock) {
             if (isClosed) return
             isClosed = true
             stateListener = null
             idToClose = sessionId
             svcToCall = controller.peekIsolatedService()
-
-            val buf = mappedBuffer
-            val mem = sharedMemory
-            mappedBuffer = null
-            sharedMemory = null
-            if (buf != null) {
-                try { SharedMemory.unmap(buf) } catch (_: Throwable) {}
-            }
-            if (mem != null) {
-                try { mem.close() } catch (_: Throwable) {}
-            }
-            try { hostPfd?.close() } catch (_: Throwable) {}
+            pfdToClose = hostPfd
+            hostPfd = null
             try { hostMeshRenderer?.release() } catch (_: Throwable) {}
             hostMeshRenderer = null
             hostMeshScene?.preview?.let { if (!it.isRecycled) it.recycle() }
             hostMeshScene?.textures?.forEach { if (!it.isRecycled) it.recycle() }
             hostMeshScene = null
+            attachedCompanions.values.forEach { companionPfd ->
+                try { companionPfd.close() } catch (_: Throwable) {}
+            }
+            attachedCompanions.clear()
         }
+        val crossProcess = svcToCall != null && svcToCall.asBinder() !is android.os.Binder
+        releaseClientArenas(closeSharedMemory = crossProcess)
+        try { pfdToClose?.close() } catch (_: Throwable) {}
         try { svcToCall?.registerSessionStateCallback(idToClose, null) } catch (_: Throwable) {}
         try { svcToCall?.closeSession(idToClose) } catch (_: Throwable) {}
+    }
+
+    companion object {
+        private const val MAX_ENCODED_MESH_SCENE_BYTES = 128 * 1024 * 1024
     }
 }

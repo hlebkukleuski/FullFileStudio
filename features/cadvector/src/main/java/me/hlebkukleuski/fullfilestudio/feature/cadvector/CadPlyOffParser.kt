@@ -28,7 +28,7 @@ import java.nio.charset.StandardCharsets
 import java.util.Locale
 
 /**
- * Clean-Room parser for Stanford Polygon `.ply` (supports both ASCII and binary_little_endian / binary_big_endian,
+ * Parser for Stanford Polygon `.ply` (supports both ASCII and binary_little_endian / binary_big_endian,
  * arbitrary property types, and variable face list count/index integer types).
  */
 internal fun Stl3dMeshSession.parsePlyMesh() {
@@ -144,7 +144,7 @@ internal fun Stl3dMeshSession.parsePlyMesh() {
         val byteCount = batch * stride
         vertChunkBuf.clear()
         vertChunkBuf.limit(byteCount)
-        val got = try { Os.pread(pfd.fileDescriptor, vertChunkBuf, bodyOffset + vRead.toLong() * stride) } catch (_: Throwable) { -1 }
+        val got = try { readableSource.readAt(bodyOffset + vRead.toLong() * stride, vertChunkBuf) } catch (_: Throwable) { -1 }
         if (got < stride) break
         vertChunkBuf.flip()
         val actualBatch = got / stride
@@ -334,7 +334,7 @@ private fun Stl3dMeshSession.parsePlyAsciiStream(stream: InputStream) {
 }
 
 /**
- * Clean-Room parser for Object File Format `.off` / `COFF` / `NOFF` 3D meshes.
+ * Parser for Object File Format `.off` / `COFF` / `NOFF` 3D meshes.
  */
 internal fun Stl3dMeshSession.parseOff(stream: InputStream) {
     var vertCoords = FloatArray(30_000)
@@ -402,5 +402,5 @@ internal fun Stl3dMeshSession.parseOff(stream: InputStream) {
 }
 
 /**
- * Clean-Room parser for Autodesk 3D Studio `.3ds` binary mesh chunks (`0x4D4D` -> `0x3D3D` -> `0x4000` -> `0x4100` -> `0x4110` vertices & `0x4120` faces).
+ * Parser for Autodesk 3D Studio `.3ds` binary mesh chunks (`0x4D4D` -> `0x3D3D` -> `0x4000` -> `0x4100` -> `0x4110` vertices & `0x4120` faces).
  */

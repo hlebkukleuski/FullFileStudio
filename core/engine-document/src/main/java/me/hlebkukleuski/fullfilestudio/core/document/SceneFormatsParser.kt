@@ -17,7 +17,6 @@
 
 package me.hlebkukleuski.fullfilestudio.core.document
 
-import java.io.StringReader
 import java.util.Locale
 import kotlin.math.cos
 import kotlin.math.sin
@@ -82,11 +81,8 @@ object SceneFormatsParser {
         return out.copyOf(n)
     }
 
-    private fun newParser(xml: String): XmlPullParser {
-        val parser = EbookTextSession.createSafeXmlParser()
-        parser.setInput(StringReader(xml))
-        return parser
-    }
+    private fun newParser(xml: String): XmlPullParser =
+        me.hlebkukleuski.fullfilestudio.core.security.XmlSecurity.openSecurePullParser(xml, namespaceAware = true)
 
     private fun local(parser: XmlPullParser): String = parser.name?.substringAfterLast(':')?.lowercase(Locale.ROOT) ?: ""
 

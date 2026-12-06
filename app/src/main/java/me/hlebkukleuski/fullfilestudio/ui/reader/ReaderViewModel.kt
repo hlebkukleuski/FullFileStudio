@@ -19,8 +19,7 @@ package me.hlebkukleuski.fullfilestudio.ui.reader
 
 import android.net.Uri
 import android.os.ParcelFileDescriptor
-import android.system.Os
-import android.system.OsConstants
+import androidx.core.net.toUri
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -28,7 +27,7 @@ import androidx.lifecycle.createSavedStateHandle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
-import java.nio.ByteBuffer
+import java.io.File
 import java.util.Locale
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
@@ -48,11 +47,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 import me.hlebkukleuski.fullfilestudio.bootstrap.FirstLaunchEngineBootstrapper
 import me.hlebkukleuski.fullfilestudio.core.engine.DetectedFormat
 import me.hlebkukleuski.fullfilestudio.core.engine.DocumentSession
-import me.hlebkukleuski.fullfilestudio.core.engine.FileSignatureDetector
 import me.hlebkukleuski.fullfilestudio.core.engine.IIsolatedEngineService
-import me.hlebkukleuski.fullfilestudio.core.engine.LegalLicensePolicy
-import me.hlebkukleuski.fullfilestudio.core.security.MaliciousHeaderSanitizer
 import me.hlebkukleuski.fullfilestudio.di.AppContainer
+import me.hlebkukleuski.fullfilestudio.service.MediaPlaybackController
 import me.hlebkukleuski.fullfilestudio.ui.i18n.AppStrings
 import me.hlebkukleuski.fullfilestudio.ui.i18n.stringsForLanguage
 
@@ -76,11 +73,14 @@ class ReaderViewModel(
 
     private val cleanupScope = CoroutineScope(SupervisorJob() + ioDispatcher)
 
+    @Volatile
+    var currentPersistedViewerState: PersistedViewerState = readPersistedViewerState(savedStateHandle)
+        private set
+
     private val _uiState = MutableStateFlow(
         ReaderUiState(
             lastOpenedUri = savedStateHandle.get<String>(KEY_LAST_OPENED_URI)?.let(Uri::parse),
-            savedPageIndex = (savedStateHandle.get<Int>(KEY_SAVED_PAGE_INDEX) ?: 0).coerceAtLeast(0),
-            savedSheetIndex = (savedStateHandle.get<Int>(KEY_SAVED_SHEET_INDEX) ?: 0).coerceAtLeast(0)
+            viewerState = currentPersistedViewerState
         )
     )
     val uiState: StateFlow<ReaderUiState> = _uiState.asStateFlow()
@@ -120,25 +120,55 @@ class ReaderViewModel(
             is ReaderUiAction.OpenHexFallback -> openHexFallback(action.uri)
             ReaderUiAction.NavigateBack -> popSessionHistory()
             ReaderUiAction.DismissError -> dismissStructuredError()
+            is ReaderUiAction.AttachCompanionTree -> attachCompanionTree(action.treeUri)
+            ReaderUiAction.DismissMissingCompanions -> {
+                _uiState.update { it.copy(missingCompanionResources = emptyList()) }
+            }
             is ReaderUiAction.PageChanged -> updateSavedPageIndex(action.pageIndex)
             is ReaderUiAction.SheetChanged -> updateSavedSheetIndex(action.sheetIndex)
+            is ReaderUiAction.SyncViewerState -> updatePersistedViewerState(action.viewerState, action.sourceSession)
+        }
+    }
+
+    /**
+     * Persists settled [PersistedViewerState] deltas into [SavedStateHandle] without emitting
+     * a new [ReaderUiState] while an active [DocumentSession] is open — preventing root
+     * `ReaderRootScreen` recompositions on viewport pan/zoom/page/search updates.
+     */
+    private fun updatePersistedViewerState(
+        raw: PersistedViewerState,
+        sourceSession: DocumentSession? = null
+    ) {
+        if (sourceSession != null && sourceSession !== _uiState.value.currentSession) {
+            return
+        }
+        val sanitized = raw.copy(
+            pageIndex = raw.pageIndex.coerceAtLeast(0),
+            sheetIndex = raw.sheetIndex.coerceAtLeast(0),
+            zoomScale = raw.zoomScale.coerceIn(0.2f, 8.0f),
+            orbitPitch = raw.orbitPitch.coerceIn(-89f, 89f),
+            reflowFontScale = raw.reflowFontScale.coerceIn(0.5f, 3.5f),
+            htmlZoomPercent = raw.htmlZoomPercent.coerceIn(50, 300)
+        )
+        val prev = currentPersistedViewerState
+        if (sanitized == prev) return
+        currentPersistedViewerState = sanitized
+        writePersistedViewerStateDiff(savedStateHandle, prev, sanitized)
+        if (_uiState.value.currentSession == null) {
+            _uiState.update { state ->
+                if (state.viewerState == sanitized) state else state.copy(viewerState = sanitized)
+            }
         }
     }
 
     private fun updateSavedPageIndex(pageIndex: Int) {
         val safePage = pageIndex.coerceAtLeast(0)
-        savedStateHandle[KEY_SAVED_PAGE_INDEX] = safePage
-        _uiState.update { state ->
-            if (state.savedPageIndex == safePage) state else state.copy(savedPageIndex = safePage)
-        }
+        updatePersistedViewerState(currentPersistedViewerState.copy(pageIndex = safePage))
     }
 
     private fun updateSavedSheetIndex(sheetIndex: Int) {
         val safeSheet = sheetIndex.coerceAtLeast(0)
-        savedStateHandle[KEY_SAVED_SHEET_INDEX] = safeSheet
-        _uiState.update { state ->
-            if (state.savedSheetIndex == safeSheet) state else state.copy(savedSheetIndex = safeSheet)
-        }
+        updatePersistedViewerState(currentPersistedViewerState.copy(sheetIndex = safeSheet))
     }
 
     internal fun currentStrings(): AppStrings =
@@ -200,6 +230,27 @@ class ReaderViewModel(
         }
     }
 
+    suspend fun copyCurrentFileToClipboard(): Boolean = withContext(ioDispatcher) {
+        val uri = _uiState.value.lastOpenedUri ?: return@withContext false
+        val exporter = container.fileClipboardExporter
+        val name = try { intentResolver.extractDisplayName(uri) } catch (_: Throwable) { "" }.ifBlank { "file" }
+        when (uri.scheme) {
+            "content" -> exporter.copyContentUri(uri, name)
+            "file" -> exporter.copyFileUri(uri, name)
+            "virtual" -> {
+                val source = lastVirtualHexPfd ?: return@withContext false
+                exporter.copyFromDescriptor(name, source)
+            }
+            else -> false
+        }
+    }
+
+    suspend fun copyLargeTextToClipboard(text: String): Boolean = withContext(ioDispatcher) {
+        val uri = _uiState.value.lastOpenedUri
+        val name = uri?.let { try { intentResolver.extractDisplayName(it) } catch (_: Throwable) { "" } }.orEmpty().ifBlank { "document" }
+        container.fileClipboardExporter.copyLargeText(name, text)
+    }
+
     private fun replaceVirtualHexPfd(newPfd: ParcelFileDescriptor?) {
         val old = lastVirtualHexPfd
         lastVirtualHexPfd = newPfd
@@ -217,8 +268,8 @@ class ReaderViewModel(
             if (current != null && current != lastFrame.session) {
                 closeSessionAsync(current)
             }
-            savedStateHandle[KEY_SAVED_PAGE_INDEX] = lastFrame.savedPageIndex
-            savedStateHandle[KEY_SAVED_SHEET_INDEX] = lastFrame.savedSheetIndex
+            currentPersistedViewerState = lastFrame.viewerState
+            writePersistedViewerState(savedStateHandle, lastFrame.viewerState)
             _uiState.update {
                 it.copy(
                     currentSession = lastFrame.session,
@@ -226,15 +277,16 @@ class ReaderViewModel(
                     archiveEntries = lastFrame.archiveEntries,
                     activeSessionId = lastFrame.activeSessionId,
                     hasSessionHistory = sessionHistoryStack.isNotEmpty(),
-                    savedPageIndex = lastFrame.savedPageIndex,
-                    savedSheetIndex = lastFrame.savedSheetIndex
+                    missingCompanionResources = emptyList(),
+                    viewerState = lastFrame.viewerState
                 )
             }
         } else {
             closeSessionAsync(current)
             savedStateHandle[KEY_LAST_OPENED_URI] = null
-            savedStateHandle[KEY_SAVED_PAGE_INDEX] = 0
-            savedStateHandle[KEY_SAVED_SHEET_INDEX] = 0
+            val cleared = PersistedViewerState()
+            currentPersistedViewerState = cleared
+            writePersistedViewerState(savedStateHandle, cleared)
             _uiState.update {
                 it.copy(
                     currentSession = null,
@@ -243,8 +295,8 @@ class ReaderViewModel(
                     activeSessionId = -1,
                     hasSessionHistory = false,
                     lastOpenedUri = null,
-                    savedPageIndex = 0,
-                    savedSheetIndex = 0
+                    missingCompanionResources = emptyList(),
+                    viewerState = cleared
                 )
             }
         }
@@ -272,36 +324,102 @@ class ReaderViewModel(
         )
     }
 
-    private fun classifyError(rawMessage: String, hasReadableDescriptor: Boolean = true): StructuredUiError {
-        return when {
-            rawMessage.startsWith("DRM_PROTECTED") -> StructuredUiError(
-                category = UiErrorCategory.CLOSED_LICENSE,
-                message = rawMessage.removePrefix("DRM_PROTECTED:").trim(),
-                allowHexFallback = false
-            )
-            rawMessage.startsWith("UNSUPPORTED_ENCRYPTION") -> StructuredUiError(
-                category = UiErrorCategory.ACCESS_OR_SECURITY,
-                message = rawMessage.removePrefix("UNSUPPORTED_ENCRYPTION:").trim(),
-                allowHexFallback = false
-            )
-            rawMessage.startsWith("PASSWORD_REQUIRED") -> StructuredUiError(
-                category = UiErrorCategory.PASSWORD_REQUIRED,
-                message = rawMessage.removePrefix("PASSWORD_REQUIRED:").trim(),
-                allowHexFallback = false
-            )
-            rawMessage.contains("права", ignoreCase = true) ||
-                rawMessage.contains("permission", ignoreCase = true) ||
-                rawMessage.contains("EACCES", ignoreCase = true) ||
-                rawMessage.contains("not permitted", ignoreCase = true) -> StructuredUiError(
-                category = UiErrorCategory.ACCESS_OR_SECURITY,
-                message = rawMessage,
-                allowHexFallback = hasReadableDescriptor
-            )
-            else -> StructuredUiError(
-                category = UiErrorCategory.FORMAT_STRUCTURE,
-                message = rawMessage.removePrefix("CORRUPTED_PDF:").trim(),
-                allowHexFallback = hasReadableDescriptor
-            )
+    private fun resolveLocalCompanionResources(uri: Uri, proxy: DocumentSession): List<String> {
+        val missing = try { proxy.getMissingResources() } catch (_: Throwable) { emptyList() }
+        if (missing.isEmpty()) return emptyList()
+
+        var anyProvided = false
+        if (uri.scheme.equals("file", ignoreCase = true)) {
+            val basePath = uri.path
+            if (!basePath.isNullOrEmpty()) {
+                val baseFile = File(basePath)
+                val parentDir = baseFile.parentFile
+                val canonicalParent = try { parentDir?.canonicalPath } catch (_: Throwable) { null }
+                for (ref in missing) {
+                    val cleanRef = ref.trim().replace('\\', '/')
+                    val candidateFile = when {
+                        cleanRef == "-wal" || cleanRef == "-shm" -> File("$basePath$cleanRef")
+                        parentDir != null -> {
+                            val rel = File(parentDir, cleanRef.trimStart('/'))
+                            if (rel.isFile) rel else File(parentDir, cleanRef.substringAfterLast('/'))
+                        }
+                        else -> null
+                    } ?: continue
+                    val canonicalCandidate = try { candidateFile.canonicalPath } catch (_: Throwable) { continue }
+                    if (canonicalParent != null && !canonicalCandidate.startsWith("$canonicalParent/")) continue
+                    if (!candidateFile.isFile || !candidateFile.canRead()) continue
+                    val compUri = Uri.fromFile(candidateFile)
+                    val ok = try {
+                        intentResolver.validateUriSecurity(compUri)
+                        val compPfd = intentResolver.openSeekableDescriptor(
+                            uri = compUri,
+                            virtualDupProvider = { null },
+                            bufferingErrorPrefix = "",
+                            onBufferingProgress = {}
+                        )
+                        compPfd?.use { proxy.provideResource(ref, it.fileDescriptor) } ?: false
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    if (ok) anyProvided = true
+                }
+            }
+        } else if (uri.scheme.equals("content", ignoreCase = true)) {
+            val baseDisplayName = intentResolver.extractDisplayName(uri)
+            for (ref in missing) {
+                val compPfd = try {
+                    intentResolver.findPersistedTreeCompanionPfd(baseDisplayName, ref)
+                } catch (_: Throwable) {
+                    null
+                } ?: continue
+                val ok = try {
+                    compPfd.use { proxy.provideResource(ref, it.fileDescriptor) }
+                } catch (_: Throwable) {
+                    false
+                }
+                if (ok) anyProvided = true
+            }
+        }
+
+        if (anyProvided) {
+            try { proxy.applyProvidedResources() } catch (_: Throwable) {}
+        }
+        return try { proxy.getMissingResources() } catch (_: Throwable) { emptyList() }
+    }
+
+    private fun attachCompanionTree(treeUri: Uri) {
+        val activeSession = _uiState.value.currentSession ?: return
+        val targetUri = _uiState.value.lastOpenedUri ?: return
+        viewModelScope.launch(ioDispatcher) {
+            val missing = try { activeSession.getMissingResources() } catch (_: Throwable) { emptyList() }
+            if (missing.isEmpty()) {
+                withContext(mainDispatcher) {
+                    _uiState.update { it.copy(missingCompanionResources = emptyList()) }
+                }
+                return@launch
+            }
+            val baseDisplayName = intentResolver.extractDisplayName(targetUri)
+            var anyProvided = false
+            for (ref in missing) {
+                val compPfd = try {
+                    intentResolver.resolveTreeCompanionPfd(treeUri, baseDisplayName, ref)
+                } catch (_: Throwable) {
+                    null
+                } ?: continue
+                val ok = try {
+                    compPfd.use { activeSession.provideResource(ref, it.fileDescriptor) }
+                } catch (_: Throwable) {
+                    false
+                }
+                if (ok) anyProvided = true
+            }
+            if (anyProvided) {
+                try { activeSession.applyProvidedResources() } catch (_: Throwable) {}
+            }
+            val remaining = try { activeSession.getMissingResources() } catch (_: Throwable) { emptyList() }
+            withContext(mainDispatcher) {
+                _uiState.update { it.copy(missingCompanionResources = remaining) }
+            }
         }
     }
 
@@ -315,11 +433,11 @@ class ReaderViewModel(
             replaceVirtualHexPfd(null)
             savedStateHandle[KEY_LAST_OPENED_URI] = uri.toString()
         }
-        val targetPage = if (isRestoring) _uiState.value.savedPageIndex else 0
-        val targetSheet = if (isRestoring) _uiState.value.savedSheetIndex else 0
+        val targetViewerState = if (isRestoring) currentPersistedViewerState else PersistedViewerState()
+        val targetSheet = targetViewerState.sheetIndex
+        currentPersistedViewerState = targetViewerState
         if (!isRestoring) {
-            savedStateHandle[KEY_SAVED_PAGE_INDEX] = 0
-            savedStateHandle[KEY_SAVED_SHEET_INDEX] = 0
+            writePersistedViewerState(savedStateHandle, targetViewerState)
         }
 
         _uiState.update {
@@ -332,8 +450,8 @@ class ReaderViewModel(
                 pendingUri = uri,
                 lastOpenedUri = uri,
                 structuredError = null,
-                savedPageIndex = targetPage,
-                savedSheetIndex = targetSheet
+                missingCompanionResources = emptyList(),
+                viewerState = targetViewerState
             )
         }
 
@@ -370,79 +488,25 @@ class ReaderViewModel(
                         replaceVirtualHexPfd(hexBackupDup)
                     }
 
-                    val header = ByteBuffer.allocateDirect(4096)
-                    val size = try { Os.fstat(pfd.fileDescriptor).st_size } catch (_: Exception) { -1L }
-                    val read = try {
-                        try { Os.lseek(pfd.fileDescriptor, 0L, OsConstants.SEEK_SET) } catch (_: Throwable) {}
-                        Os.read(pfd.fileDescriptor, header)
-                    } catch (_: Exception) { 0 }
-                    header.flip()
-                    val sig = ByteArray(read.coerceAtLeast(0))
-                    if (read > 0) header.get(sig, 0, sig.size)
-                    header.position(0)
-
-                    val format = FileSignatureDetector.resolveFormat(pfd.fileDescriptor, header, ext, size)
-                    val effectiveExt = intentResolver.resolveEffectiveExtension(format, ext)
-
-                    val legalVerdict = LegalLicensePolicy.evaluate(
-                        format = format,
-                        extension = effectiveExt,
-                        isDrmEncrypted = (format == DetectedFormat.KINDLE_DRM || format == DetectedFormat.KFX)
-                    )
-                    if (!legalVerdict.isLegallyPermitted) {
-                        replaceVirtualHexPfd(null)
-                        withContext(mainDispatcher) {
-                            _uiState.update { state ->
-                                state.copy(
-                                    structuredError = StructuredUiError(
-                                        category = UiErrorCategory.CLOSED_LICENSE,
-                                        message = legalVerdict.explanation,
-                                        allowHexFallback = false
-                                    )
-                                )
-                            }
+                    val rawExt = ext.lowercase(Locale.ROOT).trim()
+                    val (probedFormat, sig) = ReaderHostProbe.probeHostMediaCandidate(pfd.fileDescriptor, rawExt)
+                    val hostExt = rawExt.ifEmpty {
+                        when (probedFormat) {
+                            DetectedFormat.MP4 -> "mp4"
+                            DetectedFormat.MP3 -> "mp3"
+                            else -> ""
                         }
-                        return@launch
                     }
-
-                    val securityReport = MaliciousHeaderSanitizer.inspect(header, format)
-                    if (!securityReport.isSafe) {
-                        val str = currentStrings()
-                        val threat = securityReport.threatDescription ?: str.errorSuspiciousHeader
-                        val isExecutableBinary = format == DetectedFormat.ELF ||
-                            format == DetectedFormat.DEX ||
-                            format == DetectedFormat.APK ||
-                            threat.contains("Executable", ignoreCase = true) ||
-                            threat.contains("PE/Mach-O", ignoreCase = true)
-                        if (isExecutableBinary) {
-                            replaceVirtualHexPfd(null)
-                        }
-                        withContext(mainDispatcher) {
-                            _uiState.update { state ->
-                                state.copy(
-                                    structuredError = StructuredUiError(
-                                        category = UiErrorCategory.ACCESS_OR_SECURITY,
-                                        message = threat,
-                                        allowHexFallback = !isExecutableBinary
-                                    )
-                                )
-                            }
-                        }
-                        return@launch
-                    }
-
-                    val (isMedia, isHostDecodedImage) = container.classifyHostOrMediaFormat(format, effectiveExt, sig)
+                    val isMedia = container.isHostMediaFormat(probedFormat, hostExt, sig)
                     var isRealArchive = false
                     var newEntries: List<String> = emptyList()
+                    var remainingCompanions: List<String> = emptyList()
 
-                    val session: DocumentSession? = if (isMedia || isHostDecodedImage) {
-                        container.createHostOrMediaSession(
+                    val session: DocumentSession? = if (isMedia) {
+                        container.createHostMediaSession(
                             uri = uri,
                             sourcePfd = pfd,
-                            format = format,
-                            effectiveExt = effectiveExt,
-                            isMedia = isMedia,
-                            isHostDecodedImage = isHostDecodedImage,
+                            effectiveExt = hostExt,
                             allowMediaReuse = true
                         )
                     } else {
@@ -452,15 +516,17 @@ class ReaderViewModel(
 
                         val detachedDupPfd = ParcelFileDescriptor.dup(pfd.fileDescriptor)
                         val sessionId = if (!password.isNullOrEmpty()) {
-                            svc.openSessionWithPassword(detachedDupPfd, effectiveExt, password)
+                            svc.openSessionWithPassword(detachedDupPfd, rawExt, password)
                         } else {
-                            svc.openSession(detachedDupPfd, effectiveExt)
+                            svc.openSession(detachedDupPfd, rawExt)
                         }
 
                         if (sessionId >= 0) {
                             try { detachedDupPfd.close() } catch (_: Exception) {}
                             openedRemoteSessionId = sessionId
                             coroutineContext.ensureActive()
+                            val resolvedExt = try { svc.getResolvedExtension(sessionId) } catch (_: Exception) { "" }
+                                .ifEmpty { rawExt }
                             val is3d = try { svc.is3dSession(sessionId) } catch (_: Exception) { false }
                             val arcRes = try { svc.isArchiveSession(sessionId) } catch (_: Exception) { false }
                             isRealArchive = arcRes
@@ -474,11 +540,13 @@ class ReaderViewModel(
                                 controller = this@ReaderViewModel,
                                 sessionId = sessionId,
                                 uri = uri,
-                                extension = effectiveExt,
+                                extension = resolvedExt,
                                 is3dContent = is3d,
                                 hostPfd = hostDupPfd,
                                 sessionPassword = password
-                            )
+                            ).also { proxy ->
+                                remainingCompanions = resolveLocalCompanionResources(uri, proxy)
+                            }
                         } else {
                             try { detachedDupPfd.close() } catch (_: Exception) {}
                             null
@@ -495,7 +563,7 @@ class ReaderViewModel(
                         val immediateError = session.getLastError()
                         withContext(mainDispatcher) {
                             if (immediateError != null && (!isRealArchive || newEntries.isEmpty())) {
-                                val classified = classifyError(immediateError, hasReadableDescriptor = true)
+                                val classified = ReaderHostProbe.classifyError(immediateError, hasReadableDescriptor = true)
                                 if (!classified.allowHexFallback) {
                                     replaceVirtualHexPfd(null)
                                 }
@@ -516,6 +584,7 @@ class ReaderViewModel(
                                         isArchiveSession = isRealArchive,
                                         archiveEntries = newEntries,
                                         pendingUri = null,
+                                        missingCompanionResources = remainingCompanions,
                                         currentSession = session
                                     )
                                 }
@@ -567,7 +636,7 @@ class ReaderViewModel(
                 withContext(mainDispatcher) {
                     _uiState.update { state ->
                         state.copy(
-                            structuredError = classifyError(
+                            structuredError = ReaderHostProbe.classifyError(
                                 rawMessage = "${str.errorFileReadPrefix}: ${e.localizedMessage ?: str.errorCorruptedOrUnsupported}",
                                 hasReadableDescriptor = hasBackupPfd
                             )
@@ -600,12 +669,17 @@ class ReaderViewModel(
             return parts.joinToString("/").lowercase(Locale.ROOT)
         }
         val tried = HashSet<String>()
+        val cleanLowerEntry = entry.trimStart('/').lowercase(Locale.ROOT)
         repeat(8) {
             val missing = try { proxy.getMissingResources() } catch (_: Throwable) { emptyList() }
             var provided = false
             for (ref in missing) {
                 if (!tried.add(ref)) continue
-                val hit = byPath[join(ref)] ?: byBase[ref.substringAfterLast('/').lowercase(Locale.ROOT)]?.firstOrNull() ?: continue
+                val hit = if (ref == "-wal") {
+                    byPath["$cleanLowerEntry-wal"] ?: byBase["${entry.substringAfterLast('/').lowercase(Locale.ROOT)}-wal"]?.firstOrNull()
+                } else {
+                    byPath[join(ref)] ?: byBase[ref.substringAfterLast('/').lowercase(Locale.ROOT)]?.firstOrNull()
+                } ?: continue
                 val vfd = try { svc.openVirtualFile(archiveId, hit) } catch (_: Throwable) { null } ?: continue
                 vfd.use { if (proxy.provideResource(ref, it.fileDescriptor)) provided = true }
             }
@@ -631,7 +705,7 @@ class ReaderViewModel(
                 if (vFd == null) {
                     val parentErr = try { svc.getLastError(parentSessionId) } catch (_: Throwable) { null }
                     val classified = if (!parentErr.isNullOrBlank()) {
-                        classifyError(parentErr, hasReadableDescriptor = false)
+                        ReaderHostProbe.classifyError(parentErr, hasReadableDescriptor = false)
                     } else {
                         StructuredUiError(
                             category = UiErrorCategory.FORMAT_STRUCTURE,
@@ -648,82 +722,32 @@ class ReaderViewModel(
                 vFd.use { pfd ->
                     val hexBackupPfd = try { ParcelFileDescriptor.dup(pfd.fileDescriptor) } catch (_: Throwable) { null }
                     replaceVirtualHexPfd(hexBackupPfd)
-                    val virtualUri = Uri.parse("virtual://${Uri.encode(cleanName)}")
+                    val virtualUri = "virtual://${Uri.encode(cleanName)}".toUri()
 
                     val fileNameOnly = cleanName.substringAfterLast('/')
-                    val rawExt = intentResolver.extractExtensionFromFileName(fileNameOnly)
-                    val header = ByteBuffer.allocateDirect(4096)
-                    val size = try { Os.fstat(pfd.fileDescriptor).st_size } catch (_: Exception) { -1L }
-                    val read = try {
-                        try { Os.lseek(pfd.fileDescriptor, 0L, OsConstants.SEEK_SET) } catch (_: Throwable) {}
-                        Os.read(pfd.fileDescriptor, header)
-                    } catch (_: Exception) { 0 }
-                    header.flip()
-                    val sig = ByteArray(read.coerceAtLeast(0))
-                    if (read > 0) header.get(sig, 0, sig.size)
-                    header.position(0)
-
-                    val format = FileSignatureDetector.resolveFormat(pfd.fileDescriptor, header, rawExt, size)
-                    val effectiveExt = intentResolver.resolveEffectiveExtension(format, rawExt)
-
-                    val legalVerdict = LegalLicensePolicy.evaluate(
-                        format = format,
-                        extension = effectiveExt,
-                        isDrmEncrypted = (format == DetectedFormat.KINDLE_DRM || format == DetectedFormat.KFX)
-                    )
-                    if (!legalVerdict.isLegallyPermitted) {
-                        replaceVirtualHexPfd(null)
-                        withContext(mainDispatcher) {
-                            _uiState.update { state ->
-                                state.copy(
-                                    pendingUri = virtualUri,
-                                    structuredError = StructuredUiError(
-                                        category = UiErrorCategory.CLOSED_LICENSE,
-                                        message = legalVerdict.explanation,
-                                        allowHexFallback = false
-                                    )
-                                )
-                            }
+                    val rawExt = intentResolver.extractExtensionFromFileName(fileNameOnly).lowercase(Locale.ROOT).trim()
+                    val (probedFormat, sig) = ReaderHostProbe.probeHostMediaCandidate(pfd.fileDescriptor, rawExt)
+                    val hostExt = rawExt.ifEmpty {
+                        when (probedFormat) {
+                            DetectedFormat.MP4 -> "mp4"
+                            DetectedFormat.MP3 -> "mp3"
+                            else -> ""
                         }
-                        return@launch
                     }
+                    val isMedia = container.isHostMediaFormat(probedFormat, hostExt, sig)
 
-                    val securityReport = MaliciousHeaderSanitizer.inspect(header, format)
-                    if (!securityReport.isSafe) {
-                        val threat = securityReport.threatDescription ?: str.errorSuspiciousHeader
-                        val isExecutableBinary = format == DetectedFormat.ELF ||
-                            format == DetectedFormat.DEX ||
-                            format == DetectedFormat.APK ||
-                            threat.contains("Executable", ignoreCase = true) ||
-                            threat.contains("PE/Mach-O", ignoreCase = true)
-                        if (isExecutableBinary) {
-                            replaceVirtualHexPfd(null)
-                        }
-                        withContext(mainDispatcher) {
-                            _uiState.update { state ->
-                                state.copy(
-                                    pendingUri = virtualUri,
-                                    structuredError = StructuredUiError(
-                                        category = UiErrorCategory.ACCESS_OR_SECURITY,
-                                        message = threat,
-                                        allowHexFallback = !isExecutableBinary && hexBackupPfd != null
-                                    )
-                                )
-                            }
-                        }
-                        return@launch
-                    }
-
-                    val (isMedia, isHostDecodedImage) = container.classifyHostOrMediaFormat(format, effectiveExt, sig)
-
-                    if (isMedia || isHostDecodedImage) {
-                        val mediaSession = container.createHostOrMediaSession(
+                    if (isMedia) {
+                        val queueDup = try { ParcelFileDescriptor.dup(pfd.fileDescriptor) } catch (_: Throwable) { null }
+                        MediaPlaybackController.registerArchiveQueueItem(
+                            uri = virtualUri.toString(),
+                            title = fileNameOnly,
+                            pfd = queueDup,
+                            extensionHint = hostExt
+                        )
+                        val mediaSession = container.createHostMediaSession(
                             uri = virtualUri,
                             sourcePfd = pfd,
-                            format = format,
-                            effectiveExt = effectiveExt,
-                            isMedia = isMedia,
-                            isHostDecodedImage = isHostDecodedImage,
+                            effectiveExt = hostExt,
                             allowMediaReuse = false
                         )
                         createdSession = mediaSession
@@ -731,7 +755,7 @@ class ReaderViewModel(
                         coroutineContext.ensureActive()
                         withContext(mainDispatcher) {
                             if (!mediaErr.isNullOrBlank()) {
-                                val classified = classifyError(mediaErr, hasReadableDescriptor = hexBackupPfd != null)
+                                val classified = ReaderHostProbe.classifyError(mediaErr, hasReadableDescriptor = hexBackupPfd != null)
                                 if (!classified.allowHexFallback) {
                                     replaceVirtualHexPfd(null)
                                 }
@@ -753,13 +777,13 @@ class ReaderViewModel(
                                             isArchive = snap.isArchiveSession,
                                             archiveEntries = snap.archiveEntries,
                                             activeSessionId = parentSessionId,
-                                            savedPageIndex = snap.savedPageIndex,
-                                            savedSheetIndex = snap.savedSheetIndex
+                                            viewerState = currentPersistedViewerState
                                         )
                                     )
                                 }
-                                savedStateHandle[KEY_SAVED_PAGE_INDEX] = 0
-                                savedStateHandle[KEY_SAVED_SHEET_INDEX] = 0
+                                val resetViewer = PersistedViewerState()
+                                currentPersistedViewerState = resetViewer
+                                writePersistedViewerState(savedStateHandle, resetViewer)
                                 _uiState.update { state ->
                                     state.copy(
                                         lastOpenedUri = virtualUri,
@@ -769,8 +793,7 @@ class ReaderViewModel(
                                         activeSessionId = -1,
                                         currentSession = mediaSession,
                                         hasSessionHistory = sessionHistoryStack.isNotEmpty(),
-                                        savedPageIndex = 0,
-                                        savedSheetIndex = 0
+                                        viewerState = resetViewer
                                     )
                                 }
                                 createdSession = null
@@ -778,12 +801,14 @@ class ReaderViewModel(
                         }
                     } else {
                         val detachedDupPfd = ParcelFileDescriptor.dup(pfd.fileDescriptor)
-                        val newSessionId = svc.openSession(detachedDupPfd, effectiveExt)
+                        val newSessionId = svc.openSession(detachedDupPfd, rawExt)
 
                         if (newSessionId >= 0) {
                             try { detachedDupPfd.close() } catch (_: Exception) {}
                             openedRemoteSessionId = newSessionId
                             coroutineContext.ensureActive()
+                            val resolvedExt = try { svc.getResolvedExtension(newSessionId) } catch (_: Exception) { "" }
+                                .ifEmpty { rawExt }
                             val is3d = try { svc.is3dSession(newSessionId) } catch (_: Exception) { false }
                             val arcRes = try { svc.isArchiveSession(newSessionId) } catch (_: Exception) { false }
                             val newEntries = if (arcRes) {
@@ -795,18 +820,20 @@ class ReaderViewModel(
                                 controller = this@ReaderViewModel,
                                 sessionId = newSessionId,
                                 uri = virtualUri,
-                                extension = effectiveExt,
+                                extension = resolvedExt,
                                 is3dContent = is3d,
                                 hostPfd = hostDupPfd
                             )
                             createdSession = proxy
-                            if (is3d) resolveArchiveCompanions(svc, parentSessionId, cleanName, proxy)
+                            if (is3d || resolvedExt in SQLITE_COMPANION_EXTENSIONS) {
+                                resolveArchiveCompanions(svc, parentSessionId, cleanName, proxy)
+                            }
                             val err = proxy.getLastError()
                             coroutineContext.ensureActive()
 
                             withContext(mainDispatcher) {
                                 if (err != null && (!arcRes || newEntries.isEmpty())) {
-                                    val classified = classifyError(err, hasReadableDescriptor = hexBackupPfd != null)
+                                    val classified = ReaderHostProbe.classifyError(err, hasReadableDescriptor = hexBackupPfd != null)
                                     if (!classified.allowHexFallback) {
                                         replaceVirtualHexPfd(null)
                                     }
@@ -829,13 +856,13 @@ class ReaderViewModel(
                                                 isArchive = snap.isArchiveSession,
                                                 archiveEntries = snap.archiveEntries,
                                                 activeSessionId = parentSessionId,
-                                                savedPageIndex = snap.savedPageIndex,
-                                                savedSheetIndex = snap.savedSheetIndex
+                                                viewerState = currentPersistedViewerState
                                             )
                                         )
                                     }
-                                    savedStateHandle[KEY_SAVED_PAGE_INDEX] = 0
-                                    savedStateHandle[KEY_SAVED_SHEET_INDEX] = 0
+                                    val resetViewer = PersistedViewerState()
+                                    currentPersistedViewerState = resetViewer
+                                    writePersistedViewerState(savedStateHandle, resetViewer)
                                     _uiState.update { state ->
                                         state.copy(
                                             lastOpenedUri = virtualUri,
@@ -845,8 +872,7 @@ class ReaderViewModel(
                                             activeSessionId = newSessionId,
                                             currentSession = proxy,
                                             hasSessionHistory = sessionHistoryStack.isNotEmpty(),
-                                            savedPageIndex = 0,
-                                            savedSheetIndex = 0
+                                            viewerState = resetViewer
                                         )
                                     }
                                     createdSession = null
@@ -892,9 +918,9 @@ class ReaderViewModel(
                     rawErr.startsWith("PASSWORD_REQUIRED")
                 ) {
                     replaceVirtualHexPfd(null)
-                    classifyError(rawErr, hasReadableDescriptor = false)
+                    ReaderHostProbe.classifyError(rawErr, hasReadableDescriptor = false)
                 } else {
-                    classifyError("${str.errorArchiveReadPrefix}: $rawErr", hasReadableDescriptor = lastVirtualHexPfd != null)
+                    ReaderHostProbe.classifyError("${str.errorArchiveReadPrefix}: $rawErr", hasReadableDescriptor = lastVirtualHexPfd != null)
                 }
                 withContext(mainDispatcher) {
                     _uiState.update { state -> state.copy(structuredError = classified) }
@@ -965,15 +991,15 @@ class ReaderViewModel(
                                     isArchive = snap.isArchiveSession,
                                     archiveEntries = snap.archiveEntries,
                                     activeSessionId = snap.activeSessionId,
-                                    savedPageIndex = snap.savedPageIndex,
-                                    savedSheetIndex = snap.savedSheetIndex
+                                    viewerState = currentPersistedViewerState
                                 )
                             )
                         } else {
                             closeSessionAsync(snap.currentSession)
                         }
-                        savedStateHandle[KEY_SAVED_PAGE_INDEX] = 0
-                        savedStateHandle[KEY_SAVED_SHEET_INDEX] = 0
+                        val resetViewer = PersistedViewerState()
+                        currentPersistedViewerState = resetViewer
+                        writePersistedViewerState(savedStateHandle, resetViewer)
                         _uiState.update { state ->
                             state.copy(
                                 activeSessionId = if (openedRemoteSessionId >= 0) openedRemoteSessionId else state.activeSessionId,
@@ -981,8 +1007,7 @@ class ReaderViewModel(
                                 archiveEntries = emptyList(),
                                 currentSession = hexSession,
                                 hasSessionHistory = sessionHistoryStack.isNotEmpty(),
-                                savedPageIndex = 0,
-                                savedSheetIndex = 0
+                                viewerState = resetViewer
                             )
                         }
                         hexSession = null
@@ -1035,7 +1060,8 @@ class ReaderViewModel(
                 isArchiveSession = false,
                 archiveEntries = emptyList(),
                 activeSessionId = -1,
-                hasSessionHistory = false
+                hasSessionHistory = false,
+                missingCompanionResources = emptyList()
             )
         }
         unbindServiceSafely()
@@ -1044,13 +1070,74 @@ class ReaderViewModel(
     override fun onCleared() {
         renderClient.setConnectionListener(null)
         releaseAllSessionsAndUnbind()
-        super.onCleared()
     }
 
     companion object {
+        private val SQLITE_COMPANION_EXTENSIONS = setOf("db", "db3", "s3db", "sl3", "sqlite", "sqlite3")
         const val KEY_LAST_OPENED_URI = "last_opened_uri"
         const val KEY_SAVED_PAGE_INDEX = "saved_page_index"
         const val KEY_SAVED_SHEET_INDEX = "saved_sheet_index"
+        const val KEY_SAVED_ZOOM_SCALE = "saved_zoom_scale"
+        const val KEY_SAVED_PAN_OFFSET_X = "saved_pan_offset_x"
+        const val KEY_SAVED_PAN_OFFSET_Y = "saved_pan_offset_y"
+        const val KEY_SAVED_ORBIT_YAW = "saved_orbit_yaw"
+        const val KEY_SAVED_ORBIT_PITCH = "saved_orbit_pitch"
+        const val KEY_SAVED_REFLOW_FONT_SCALE = "saved_reflow_font_scale"
+        const val KEY_SAVED_HTML_BROWSER_MODE = "saved_html_browser_mode"
+        const val KEY_SAVED_HTML_ZOOM_PERCENT = "saved_html_zoom_percent"
+        const val KEY_SAVED_SEARCH_VISIBLE = "saved_search_visible"
+        const val KEY_SAVED_SEARCH_QUERY = "saved_search_query"
+
+        private fun readPersistedViewerState(handle: SavedStateHandle): PersistedViewerState {
+            return PersistedViewerState(
+                pageIndex = (handle.get<Int>(KEY_SAVED_PAGE_INDEX) ?: 0).coerceAtLeast(0),
+                sheetIndex = (handle.get<Int>(KEY_SAVED_SHEET_INDEX) ?: 0).coerceAtLeast(0),
+                zoomScale = (handle.get<Float>(KEY_SAVED_ZOOM_SCALE) ?: 1f).coerceIn(0.2f, 8.0f),
+                panOffsetX = handle.get<Float>(KEY_SAVED_PAN_OFFSET_X) ?: 0f,
+                panOffsetY = handle.get<Float>(KEY_SAVED_PAN_OFFSET_Y) ?: 0f,
+                orbitYaw = handle.get<Float>(KEY_SAVED_ORBIT_YAW) ?: 25f,
+                orbitPitch = (handle.get<Float>(KEY_SAVED_ORBIT_PITCH) ?: -20f).coerceIn(-89f, 89f),
+                reflowFontScale = (handle.get<Float>(KEY_SAVED_REFLOW_FONT_SCALE) ?: 1f).coerceIn(0.5f, 3.5f),
+                htmlBrowserMode = handle.get<Boolean>(KEY_SAVED_HTML_BROWSER_MODE),
+                htmlZoomPercent = (handle.get<Int>(KEY_SAVED_HTML_ZOOM_PERCENT) ?: 100).coerceIn(50, 300),
+                isSearchVisible = handle.get<Boolean>(KEY_SAVED_SEARCH_VISIBLE) ?: false,
+                searchQuery = handle.get<String>(KEY_SAVED_SEARCH_QUERY) ?: ""
+            )
+        }
+
+        private fun writePersistedViewerState(handle: SavedStateHandle, state: PersistedViewerState) {
+            handle[KEY_SAVED_PAGE_INDEX] = state.pageIndex
+            handle[KEY_SAVED_SHEET_INDEX] = state.sheetIndex
+            handle[KEY_SAVED_ZOOM_SCALE] = state.zoomScale
+            handle[KEY_SAVED_PAN_OFFSET_X] = state.panOffsetX
+            handle[KEY_SAVED_PAN_OFFSET_Y] = state.panOffsetY
+            handle[KEY_SAVED_ORBIT_YAW] = state.orbitYaw
+            handle[KEY_SAVED_ORBIT_PITCH] = state.orbitPitch
+            handle[KEY_SAVED_REFLOW_FONT_SCALE] = state.reflowFontScale
+            handle[KEY_SAVED_HTML_BROWSER_MODE] = state.htmlBrowserMode
+            handle[KEY_SAVED_HTML_ZOOM_PERCENT] = state.htmlZoomPercent
+            handle[KEY_SAVED_SEARCH_VISIBLE] = state.isSearchVisible
+            handle[KEY_SAVED_SEARCH_QUERY] = state.searchQuery
+        }
+
+        private fun writePersistedViewerStateDiff(
+            handle: SavedStateHandle,
+            prev: PersistedViewerState,
+            next: PersistedViewerState
+        ) {
+            if (prev.pageIndex != next.pageIndex) handle[KEY_SAVED_PAGE_INDEX] = next.pageIndex
+            if (prev.sheetIndex != next.sheetIndex) handle[KEY_SAVED_SHEET_INDEX] = next.sheetIndex
+            if (prev.zoomScale != next.zoomScale) handle[KEY_SAVED_ZOOM_SCALE] = next.zoomScale
+            if (prev.panOffsetX != next.panOffsetX) handle[KEY_SAVED_PAN_OFFSET_X] = next.panOffsetX
+            if (prev.panOffsetY != next.panOffsetY) handle[KEY_SAVED_PAN_OFFSET_Y] = next.panOffsetY
+            if (prev.orbitYaw != next.orbitYaw) handle[KEY_SAVED_ORBIT_YAW] = next.orbitYaw
+            if (prev.orbitPitch != next.orbitPitch) handle[KEY_SAVED_ORBIT_PITCH] = next.orbitPitch
+            if (prev.reflowFontScale != next.reflowFontScale) handle[KEY_SAVED_REFLOW_FONT_SCALE] = next.reflowFontScale
+            if (prev.htmlBrowserMode != next.htmlBrowserMode) handle[KEY_SAVED_HTML_BROWSER_MODE] = next.htmlBrowserMode
+            if (prev.htmlZoomPercent != next.htmlZoomPercent) handle[KEY_SAVED_HTML_ZOOM_PERCENT] = next.htmlZoomPercent
+            if (prev.isSearchVisible != next.isSearchVisible) handle[KEY_SAVED_SEARCH_VISIBLE] = next.isSearchVisible
+            if (prev.searchQuery != next.searchQuery) handle[KEY_SAVED_SEARCH_QUERY] = next.searchQuery
+        }
 
         fun factory(container: AppContainer): ViewModelProvider.Factory = viewModelFactory {
             initializer {

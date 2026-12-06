@@ -1,5 +1,6 @@
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import java.io.File
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -40,8 +41,8 @@ android {
         applicationId = "me.hlebkukleuski.fullfilestudio"
         minSdk = 30
         targetSdk = 37
-        versionCode = 4
-        versionName = "0.9.9"
+        versionCode = 5
+        versionName = "1.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -76,32 +77,76 @@ android {
         }
     }
 
+    fun quoted(value: String): String = "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+
+    val ratingsDatabaseUrl = "https://fullfile-studio-default-rtdb.asia-southeast1.firebasedatabase.app"
+    val firebaseWebApiKey = "AIzaSyC_wwUtYBGKIie9ZMAkA_T8EOpoHl4jfUs"
+    val githubSponsorsUrl = "https://github.com/sponsors/hlebkukleuski"
+    val buyMeACoffeeUrl = "https://buymeacoffee.com/hlebkukleuski"
+    val cryptoDonationWallets = linkedMapOf(
+        "BTC" to "",
+        "ETH" to "",
+        "XMR" to "",
+        "SOL" to "",
+        "TON" to ""
+    )
+
     flavorDimensions += "distribution"
     productFlavors {
         create("googlePlay") {
             dimension = "distribution"
             buildConfigField("boolean", "ALLOW_CUSTOM_SERVER_DOWNLOADS", "false")
             buildConfigField("String", "SERVER_BASE_URL", "\"https://hlebkukleuski.github.io/FullFileStudio\"")
+            ndk {
+                abiFilters += listOf("arm64-v8a", "x86_64")
+            }
         }
         create("standalone") {
             dimension = "distribution"
+            ndk {
+                abiFilters += listOf("arm64-v8a", "x86_64")
+            }
             buildConfigField("boolean", "ALLOW_CUSTOM_SERVER_DOWNLOADS", "true")
             buildConfigField("String", "SERVER_BASE_URL", "\"https://hlebkukleuski.github.io/FullFileStudio\"")
+            buildConfigField("String", "RATINGS_DATABASE_URL", quoted(ratingsDatabaseUrl))
+            buildConfigField("String", "FIREBASE_WEB_API_KEY", quoted(firebaseWebApiKey))
+            buildConfigField("String", "DONATION_GITHUB_SPONSORS_URL", quoted(githubSponsorsUrl))
+            buildConfigField("String", "DONATION_BUY_ME_A_COFFEE_URL", quoted(buyMeACoffeeUrl))
+            buildConfigField(
+                "String[]",
+                "DONATION_CRYPTO_WALLETS",
+                cryptoDonationWallets.entries.joinToString(prefix = "{", postfix = "}") { (ticker, address) ->
+                    quoted("$ticker:$address")
+                }
+            )
         }
     }
 
-    val keystorePropertiesFile = rootProject.file("keystore.properties")
-    val releaseSigningConfig = if (keystorePropertiesFile.exists()) {
+    val keystoreCandidates = listOfNotNull(
+        System.getenv("FFS_KEYSTORE_PROPERTIES")?.takeIf { it.isNotBlank() }?.let(::File),
+        File(System.getProperty("user.home"), ".config/fullfilestudio/keystore.properties"),
+        rootProject.file("keystore.properties")
+    )
+    val keystorePropertiesFile = keystoreCandidates.firstOrNull { it.isFile }
+    val releaseSigningConfig = if (keystorePropertiesFile != null) {
         val props = Properties()
         keystorePropertiesFile.inputStream().use { stream -> props.load(stream) }
-        signingConfigs.create("release") {
-            storeFile = rootProject.file(props.getProperty("storeFile") ?: "release-key.jks")
-            storePassword = props.getProperty("storePassword")
-            keyAlias = props.getProperty("keyAlias")
-            keyPassword = props.getProperty("keyPassword")
-            enableV1Signing = false
-            enableV2Signing = true
-            enableV3Signing = true
+        val configuredStore = props.getProperty("storeFile") ?: "release-key.jks"
+        val resolvedStoreFile = File(configuredStore).let { candidate ->
+            if (candidate.isAbsolute) candidate else keystorePropertiesFile.parentFile.resolve(configuredStore)
+        }
+        if (resolvedStoreFile.isFile) {
+            signingConfigs.create("release") {
+                storeFile = resolvedStoreFile
+                storePassword = props.getProperty("storePassword")
+                keyAlias = props.getProperty("keyAlias")
+                keyPassword = props.getProperty("keyPassword")
+                enableV1Signing = false
+                enableV2Signing = true
+                enableV3Signing = true
+            }
+        } else {
+            null
         }
     } else {
         null
@@ -116,22 +161,21 @@ android {
     buildTypes {
         debug {
             signingConfig = signingConfigs.getByName("debug")
+            ndk {
+                abiFilters += listOf("arm64-v8a", "x86_64")
+            }
         }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            signingConfig = releaseSigningConfig
+            if (releaseSigningConfig != null) {
+                signingConfig = releaseSigningConfig
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
         }
-    }
-}
-
-androidComponents {
-    beforeVariants { variantBuilder ->
-        variantBuilder.enableAndroidTest = false
     }
 }
 
@@ -178,6 +222,11 @@ dependencies {
     testImplementation(libs.robolectric)
     testImplementation(libs.androidx.test.core)
     testImplementation(libs.onnxruntime.jvm)
+
+    androidTestImplementation(libs.junit)
+    androidTestImplementation(libs.androidx.test.core)
+    androidTestImplementation(libs.androidx.test.ext.junit)
+    androidTestImplementation(libs.androidx.test.runner)
 }
 
 afterEvaluate {
@@ -189,31 +238,93 @@ afterEvaluate {
     val vCode = appExt.defaultConfig.versionCode ?: 1
     val vName = appExt.defaultConfig.versionName ?: "0.9.0"
 
-    // Set to true ONLY when preparing and publishing an official public release
-    val isPublishReleaseNotes = true
+    val isPublishReleaseNotes = providers.gradleProperty("publishReleaseNotes")
+        .map { it.equals("true", ignoreCase = true) }
+        .orElse(false)
+        .get()
+    val isForceRepublish = providers.gradleProperty("forceRepublish")
+        .map { it.equals("true", ignoreCase = true) }
+        .orElse(false)
+        .get()
     val docsVersionFile = rootProject.file("docs/version.json")
     val docsIndexFile = rootProject.file("docs/index.html")
     val docsChangelogFile = rootProject.file("docs/changelog.html")
     val changelogFile = rootProject.file("CHANGELOG.txt")
     val releaseNotesFile = rootProject.file("RELEASE_NOTES.txt")
+    val standaloneReleaseApkFile = layout.buildDirectory.file("outputs/apk/standalone/release/app-standalone-release.apk")
+
+    fun escapeJson(raw: String): String = buildString(raw.length + 16) {
+        for (ch in raw) {
+            when (ch) {
+                '\\' -> append("\\\\")
+                '"' -> append("\\\"")
+                '\n' -> append("\\n")
+                '\r' -> append("\\r")
+                '\t' -> append("\\t")
+                else -> if (ch.code < 0x20) append("\\u%04x".format(ch.code)) else append(ch)
+            }
+        }
+    }
+
+    fun escapeHtml(raw: String): String = raw
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\"", "&quot;")
+        .replace("'", "&#39;")
+
+    fun sha256HexOf(file: File): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buf = ByteArray(65536)
+            while (true) {
+                val r = input.read(buf)
+                if (r <= 0) break
+                md.update(buf, 0, r)
+            }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
 
     val generateVersionJsonTask = tasks.register("generateVersionJson") {
         inputs.property("versionCode", vCode)
         inputs.property("versionName", vName)
         inputs.property("isPublishReleaseNotes", isPublishReleaseNotes)
-        outputs.file(docsVersionFile)
-        outputs.file(docsIndexFile)
-        outputs.file(docsChangelogFile)
-        outputs.file(changelogFile)
+        inputs.property("isForceRepublish", isForceRepublish)
 
         doLast {
             if (!isPublishReleaseNotes) {
-                logger.lifecycle("isPublishReleaseNotes = false: Skipping automated CHANGELOG and docs update.")
+                logger.lifecycle("publishReleaseNotes=false: skipping CHANGELOG and docs/version.json update.")
                 return@doLast
             }
-            val customRelNotes = if (releaseNotesFile.exists()) {
-                releaseNotesFile.readText().lines().firstOrNull { it.isNotBlank() }?.trim() ?: ""
-            } else ""
+            val builtApk = standaloneReleaseApkFile.get().asFile
+            require(builtApk.isFile) {
+                "Standalone release APK not found at ${builtApk.absolutePath}; run :app:assembleStandaloneRelease first."
+            }
+            val apkSha256 = sha256HexOf(builtApk)
+            if (docsVersionFile.exists()) {
+                val published = docsVersionFile.readText()
+                val publishedCode = Regex(""""versionCode"\s*:\s*(\d+)""").find(published)?.groupValues?.get(1)?.toIntOrNull()
+                val publishedName = Regex(""""versionName"\s*:\s*"([^"]*)"""").find(published)?.groupValues?.get(1)
+                val publishedSha = Regex(""""sha256"\s*:\s*"([0-9a-fA-F]*)"""").find(published)?.groupValues?.get(1)?.lowercase(Locale.ROOT)
+                if (publishedCode != null && vCode < publishedCode) {
+                    throw GradleException(
+                        "docs/version.json already publishes versionCode $publishedCode ($publishedName); refusing to publish older versionCode $vCode."
+                    )
+                }
+                val sameVersion = publishedCode == vCode || publishedName == vName
+                if (sameVersion && publishedSha != null && publishedSha != apkSha256 && !isForceRepublish) {
+                    throw GradleException(
+                        "Version $vName (code $vCode) is already published in docs/version.json with SHA-256 $publishedSha, " +
+                            "but this build produced $apkSha256. Republishing would break in-app updates for users who " +
+                            "already downloaded the released APK. Bump versionCode/versionName for a new release, or pass " +
+                            "-PforceRepublish=true only if the released APK on GitHub will be replaced with this exact file."
+                    )
+                }
+            }
+            val releaseLines = if (releaseNotesFile.exists()) releaseNotesFile.readText().lines().map { it.trim() } else emptyList()
+            val customRelNotes = releaseLines.firstOrNull { it.isNotBlank() && !it.startsWith("- ") } ?: ""
+            val releaseBullets = releaseLines.filter { it.startsWith("- ") }.map { it.removePrefix("- ").trim() }.filter { it.isNotEmpty() }
             val relNotesText = if (customRelNotes.isNotEmpty()) customRelNotes else "FullFileStudio v$vName Release"
 
             if (docsVersionFile.exists()) {
@@ -222,9 +333,10 @@ afterEvaluate {
   "applicationId": "me.hlebkukleuski.fullfilestudio",
   "license": "GPL-3.0-or-later",
   "versionCode": $vCode,
-  "versionName": "$vName",
-  "apkUrl": "https://github.com/hlebkukleuski/FullFileStudio/releases/download/v$vName/fullfilestudio-v$vName-imp-release.apk",
-  "releaseNotes": "$relNotesText"
+  "versionName": "${escapeJson(vName)}",
+  "apkUrl": "https://github.com/hlebkukleuski/FullFileStudio/releases/download/v${escapeJson(vName)}/fullfilestudio-v${escapeJson(vName)}-imp-release.apk",
+  "sha256": "$apkSha256",
+  "releaseNotes": "${escapeJson(relNotesText)}"
 }
 """
                 )
@@ -238,148 +350,78 @@ afterEvaluate {
                     Regex("""https://github\.com/hlebkukleuski/FullFileStudio/releases/latest/download/fullfilestudio-[a-z0-9.\-]+\.apk"""),
                     "https://github.com/hlebkukleuski/FullFileStudio/releases/download/v${vName}/fullfilestudio-v${vName}-imp-release.apk"
                 )
+                    .replace(Regex("""(<span class="mono" data-release-version>)v[0-9.]+(</span>)"""), "\$1v$vName\$2")
+                    .replace(Regex("""(<span id="release-version-badge" class="verify-badge">)[^<]*(</span>)"""), "\$1v$vName (code $vCode)\$2")
+                    .replace(Regex("""(<code id="release-sha256" class="checksum-value">)[0-9a-f]*(</code>)"""), "\$1$apkSha256\$2")
+                    .replace(Regex("""(sha256sum fullfilestudio-v)[0-9.]+(-imp-release\.apk)"""), "\$1$vName\$2")
                 docsIndexFile.writeText(updatedHtml)
             }
             if (changelogFile.exists()) {
-                val existingText = changelogFile.readText()
-                val entryPrefix = "$vName - "
                 val dateStr = SimpleDateFormat("dd.MM.yyyy", Locale.US).format(Date())
-                val newEntry = "$vName - $dateStr - $relNotesText"
-
-                val lines = existingText.lines().toMutableList()
-                val existingIndex = lines.indexOfFirst { it.startsWith(entryPrefix) }
-                if (existingIndex >= 0) {
-                    lines[existingIndex] = newEntry
-                    changelogFile.writeText(lines.joinToString("\n"))
+                val newBlock = listOf("$vName - $dateStr - $relNotesText") + releaseBullets.map { "  - $it" }
+                val lines = changelogFile.readText().lines()
+                val start = lines.indexOfFirst { it.startsWith("$vName - ") }
+                val updated = if (start >= 0) {
+                    var end = start + 1
+                    while (end < lines.size && lines[end].startsWith("  - ")) end++
+                    lines.subList(0, start) + newBlock + lines.subList(end, lines.size)
                 } else {
-                    changelogFile.writeText("$newEntry\n$existingText")
+                    newBlock + lines
                 }
+                changelogFile.writeText(updated.joinToString("\n").trimEnd() + "\n")
             }
 
             if (docsChangelogFile.exists() && changelogFile.exists()) {
-                val changelogLines = changelogFile.readText().lines().filter { it.isNotBlank() }
-                val cardsHtml = changelogLines.joinToString("\n\n") { line ->
-                    val parts = line.split(" - ", limit = 3)
-                    val ver = parts.getOrNull(0)?.trim() ?: ""
-                    val date = parts.getOrNull(1)?.trim() ?: ""
-                    val desc = parts.getOrNull(2)?.trim() ?: ""
-                    """        <div class="changelog-card">
-            <div>
-                <span class="version-badge">v$ver</span>
-                <span class="release-date">$date</span>
-            </div>
-            <div class="release-title">FullFileStudio v$ver Release</div>
-            <div class="release-desc">
-                $desc
-            </div>
-        </div>"""
+                data class ChangelogEntry(val version: String, val date: String, val summary: String, val bullets: MutableList<String>)
+                val entries = mutableListOf<ChangelogEntry>()
+                for (line in changelogFile.readText().lines()) {
+                    if (line.startsWith("  - ")) {
+                        entries.lastOrNull()?.bullets?.add(line.removePrefix("  - ").trim())
+                    } else if (line.isNotBlank()) {
+                        val parts = line.split(" - ", limit = 3)
+                        entries += ChangelogEntry(
+                            parts[0].trim(),
+                            parts.getOrElse(1) { "" }.trim(),
+                            parts.getOrElse(2) { "" }.trim(),
+                            mutableListOf()
+                        )
+                    }
                 }
-
-                val fullHtml = """<!--
-  Copyright (C) 2026 Hleb Kukleuski <hlebkukleuskiprojectssupport@gmail.com>
-
-  This program is free software: you can redistribute it and/or modify
-  it under the terms of the GNU General Public License as published by
-  the Free Software Foundation, either version 3 of the License, or
-  (at your option) any later version.
-
-  This program is distributed in the hope that it will be useful,
-  but WITHOUT ANY WARRANTY; without even the implied warranty of
-  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
-  GNU General Public License for more details.
-
-  You should have received a copy of the GNU General Public License
-  along with this program. If not, see <https://gnu.org>.
--->
-<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Release History — FullFileStudio</title>
-    <link rel="icon" type="image/png" href="favicon.png">
-    <link rel="apple-touch-icon" href="favicon.png">
-    <meta property="og:title" content="Release History — FullFileStudio">
-    <meta property="og:description" content="Complete version changelog for FullFileStudio on Android">
-    <meta property="og:image" content="https://fullfile.studio/og-image.png">
-    <meta property="og:type" content="website">
-    <meta name="twitter:card" content="summary">
-    <meta name="twitter:image" content="https://fullfile.studio/og-image.png">
-    <style>
-        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; background: #101014; color: #f5f7fa; margin: 0; padding: 0; line-height: 1.6; }
-        .container { max-width: 800px; margin: 0 auto; padding: 40px 20px; text-align: left; }
-        h1 { font-size: 2.5rem; color: #00E676; margin-bottom: 10px; text-align: center; }
-        p.subtitle { font-size: 1.1rem; color: #a6adc8; margin-bottom: 30px; text-align: center; }
-        .nav-btn {
-            display: inline-flex;
-            align-items: center;
-            gap: 8px;
-            padding: 10px 20px;
-            background: #1e1e2e;
-            color: #00E676;
-            border: 1px solid #00E676;
-            border-radius: 12px;
-            font-weight: 600;
-            font-size: 0.95rem;
-            text-decoration: none;
-            transition: all 0.2s ease;
-            margin-bottom: 28px;
-        }
-        .nav-btn:hover {
-            background: #00E676;
-            color: #101014;
-            transform: translateY(-2px);
-            box-shadow: 0 4px 12px rgba(0, 230, 118, 0.25);
-        }
-        .nav-icon { width: 18px; height: 18px; }
-        .changelog-card { background: #1e1e2e; border: 1px solid #313244; border-radius: 14px; padding: 24px; margin-bottom: 20px; }
-        .version-badge { display: inline-block; background: #00E676; color: #101014; font-weight: bold; padding: 4px 12px; border-radius: 8px; font-size: 0.95rem; margin-right: 12px; }
-        .release-date { color: #a6adc8; font-size: 0.95rem; }
-        .release-title { font-weight: bold; font-size: 1.2rem; color: #cdd6f4; margin-top: 14px; margin-bottom: 8px; }
-        .release-desc { color: #bac2de; font-size: 0.98rem; }
-        .legal-footer { margin-top: 60px; font-size: 0.9rem; color: #6c7086; border-top: 1px solid #313244; padding-top: 20px; text-align: center; }
-        .legal-footer a { color: #00E676; text-decoration: none; margin: 0 10px; transition: color 0.2s; }
-        .legal-footer a:hover { color: #00C853; text-decoration: underline; }
-    </style>
-</head>
-<body>
-    <div class="container">
-        <a href="index.html" class="nav-btn">
-            <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-                <line x1="19" y1="12" x2="5" y2="12"></line>
-                <polyline points="12 19 5 12 12 5"></polyline>
-            </svg>
-            <span>Home</span>
-        </a>
-
-        <h1>Release History</h1>
-        <p class="subtitle">Complete version changelog for FullFileStudio on Android</p>
-
-$cardsHtml
-
-        <div class="legal-footer">
-            <p><a href="https://github.com/hlebkukleuski/FullFileStudio" target="_blank" rel="noopener">GitHub Repository</a></p>
-            <p>Developed by Hleb Kukleuski &bull; Licensed under GNU GPL v3.0</p>
-            <p>
-                <a href="index.html">Home</a> |
-                <a href="privacy.html">Privacy Policy</a> |
-                <a href="terms.html">Terms &amp; License Notice</a> |
-                <a href="licenses.html">Open Source Notices</a>
-            </p>
-        </div>
-    </div>
-</body>
-</html>
-"""
-                docsChangelogFile.writeText(fullHtml)
+                val cardsHtml = entries.joinToString("\n\n") { entry ->
+                    val version = escapeHtml(entry.version)
+                    buildString {
+                        append("        <article class=\"changelog-card\">\n")
+                        append("          <div class=\"changelog-top\">\n")
+                        append("            <span class=\"version-tag\">v$version</span>\n")
+                        append("            <span class=\"release-date\">${escapeHtml(entry.date)}</span>\n")
+                        append("          </div>\n")
+                        append("          <h2>FullFileStudio v$version Release</h2>\n")
+                        append("          <p>${escapeHtml(entry.summary)}</p>\n")
+                        if (entry.bullets.isNotEmpty()) {
+                            append("          <ul>\n")
+                            entry.bullets.forEach { append("            <li>${escapeHtml(it)}</li>\n") }
+                            append("          </ul>\n")
+                        }
+                        append("        </article>")
+                    }
+                }
+                val page = docsChangelogFile.readText()
+                val startMarker = "<!-- changelog:start -->"
+                val endMarker = "<!-- changelog:end -->"
+                val startIndex = page.indexOf(startMarker)
+                val endIndex = page.indexOf(endMarker)
+                require(startIndex >= 0 && endIndex > startIndex) {
+                    "docs/changelog.html must contain $startMarker and $endMarker around the release list"
+                }
+                docsChangelogFile.writeText(
+                    page.substring(0, startIndex + startMarker.length) + "\n" + cardsHtml + "\n        " + page.substring(endIndex)
+                )
             }
         }
     }
 
-    tasks.matching {
-        (it.name.startsWith("assemble") || it.name.startsWith("bundle")) && it.name.contains("Release")
-    }.configureEach {
-        finalizedBy(generateVersionJsonTask)
+    if (isPublishReleaseNotes) {
+        assembleReleaseTask?.finalizedBy(generateVersionJsonTask)
     }
 
     if (assembleReleaseTask != null) {
@@ -407,5 +449,15 @@ $cardsHtml
         }
         bundleGooglePlayReleaseTask.finalizedBy(copyGooglePlayAab)
         tasks.findByName("produceGooglePlayReleaseBundleIdeListingFile")?.mustRunAfter(copyGooglePlayAab)
+    }
+
+    tasks.register<Exec>("verifyReleaseBinaryCompliance") {
+        group = "verification"
+        description = "Verifies Google Play DEX/manifest isolation, ART Baseline Profile packaging, release signing, and 16 KB ELF alignment."
+        workingDir = rootProject.projectDir
+        commandLine("python3", "scripts/verify_play_isolation_and_alignment.py")
+        tasks.findByName("assembleGooglePlayRelease")?.let { dependsOn(it) }
+        tasks.findByName("assembleStandaloneRelease")?.let { dependsOn(it) }
+        tasks.findByName("bundleGooglePlayRelease")?.let { dependsOn(it) }
     }
 }

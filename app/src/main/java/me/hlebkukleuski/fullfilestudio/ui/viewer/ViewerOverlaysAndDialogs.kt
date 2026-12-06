@@ -19,6 +19,8 @@ package me.hlebkukleuski.fullfilestudio.ui.viewer
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.widget.Toast
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -50,8 +52,12 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SecondaryScrollableTabRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import me.hlebkukleuski.fullfilestudio.ui.icons.AppIcons
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -76,6 +82,7 @@ fun SpeakerNotesDialog(
 ) {
     val palette = LocalAppPalette.current
     val strings = LocalAppStrings.current
+    val context = LocalContext.current
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -89,6 +96,7 @@ fun SpeakerNotesDialog(
                 TextButton(
                     onClick = {
                         clipManager?.setPrimaryClip(ClipData.newPlainText("Slide Notes", speakerNotes))
+                        Toast.makeText(context, "${strings.copyActionButton}: ${speakerNotes.take(40)}", Toast.LENGTH_SHORT).show()
                         onDismiss()
                     }
                 ) {
@@ -160,7 +168,7 @@ fun FloatingTextSelectionBar(
                     shape = RoundedCornerShape(18.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = palette.accent),
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                    modifier = Modifier.height(36.dp)
+                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 44.dp)
                 ) {
                     Text(
                         text = strings.copyActionButton,
@@ -174,7 +182,7 @@ fun FloatingTextSelectionBar(
                     onClick = onSelectAll,
                     shape = RoundedCornerShape(18.dp),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                    modifier = Modifier.height(36.dp)
+                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 44.dp)
                 ) {
                     Text(
                         text = strings.selectAllActionButton,
@@ -187,9 +195,14 @@ fun FloatingTextSelectionBar(
                 TextButton(
                     onClick = onClear,
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                    modifier = Modifier.height(36.dp)
+                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                 ) {
-                    Text("✕", color = palette.secondaryText, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    Icon(
+                        imageVector = AppIcons.Close,
+                        contentDescription = strings.closeBtn,
+                        tint = palette.secondaryText,
+                        modifier = Modifier.size(18.dp)
+                    )
                 }
             }
         }
@@ -212,11 +225,15 @@ fun ViewerSessionErrorOverlay(
     Box(
         modifier = modifier
             .fillMaxWidth(0.9f)
+            .heightIn(max = 460.dp)
             .background(palette.surface, RoundedCornerShape(20.dp))
             .border(1.5.dp, palette.errorBadge, RoundedCornerShape(20.dp))
             .padding(20.dp)
     ) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Column(
+            modifier = Modifier.verticalScroll(rememberScrollState()),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
             Box(
                 modifier = Modifier
                     .background(palette.errorBadge.copy(alpha = 0.2f), RoundedCornerShape(8.dp))
@@ -255,7 +272,11 @@ fun ViewerSessionErrorOverlay(
                         onClick = onOpenHexFallbackRequest,
                         colors = ButtonDefaults.buttonColors(containerColor = palette.errorBadge)
                     ) {
-                        Text(strings.openInHexBtn, color = Color.Black, fontWeight = FontWeight.Bold)
+                        Text(
+                            text = strings.openInHexBtn,
+                            color = if (palette.isDark) Color(0xFF11111B) else Color.White,
+                            fontWeight = FontWeight.Bold
+                        )
                     }
                 }
                 OutlinedButton(onClick = onDismiss) {
@@ -334,7 +355,7 @@ fun SpreadsheetDockedCopyBar(
                             shape = RoundedCornerShape(18.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = palette.accent),
                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                            modifier = Modifier.height(34.dp)
+                            modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 44.dp)
                         ) {
                             Text(
                                 text = strings.copyActionButton,
@@ -347,9 +368,14 @@ fun SpreadsheetDockedCopyBar(
                         TextButton(
                             onClick = onClear,
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                            modifier = Modifier.height(34.dp)
+                            modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                         ) {
-                            Text("✕", color = palette.secondaryText, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                            Icon(
+                                imageVector = AppIcons.Close,
+                                contentDescription = strings.closeBtn,
+                                tint = palette.secondaryText,
+                                modifier = Modifier.size(18.dp)
+                            )
                         }
                     }
                 }
@@ -391,6 +417,76 @@ fun SpreadsheetSheetTabsRow(
                     )
                 }
             )
+        }
+    }
+}
+
+@Composable
+fun TextRecognitionIndicator(
+    visible: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val palette = LocalAppPalette.current
+    val strings = LocalAppStrings.current
+    AnimatedVisibility(
+        visible = visible,
+        modifier = modifier.padding(bottom = 14.dp),
+        enter = fadeIn(),
+        exit = fadeOut()
+    ) {
+        Surface(
+            shape = RoundedCornerShape(20.dp),
+            color = palette.surface.copy(alpha = 0.94f),
+            border = BorderStroke(1.dp, palette.border),
+            shadowElevation = 4.dp
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = AppIcons.TextSnippet,
+                    contentDescription = null,
+                    tint = palette.accent,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(text = strings.recognizingTextLabel, color = palette.primaryText, fontSize = 13.sp)
+            }
+        }
+    }
+}
+
+@Composable
+fun CopyAllTextProgressPill(
+    label: String,
+    onStop: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val palette = LocalAppPalette.current
+    val strings = LocalAppStrings.current
+    Surface(
+        modifier = modifier.padding(bottom = 14.dp),
+        shape = RoundedCornerShape(22.dp),
+        color = palette.surface.copy(alpha = 0.96f),
+        border = BorderStroke(1.dp, palette.accent),
+        shadowElevation = 6.dp
+    ) {
+        Row(
+            modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = AppIcons.TextSnippet,
+                contentDescription = null,
+                tint = palette.accent,
+                modifier = Modifier.size(16.dp)
+            )
+            Text(text = label, color = palette.primaryText, fontSize = 13.sp)
+            TextButton(onClick = onStop, modifier = Modifier.sizeIn(minHeight = 44.dp)) {
+                Text(strings.cancelCopyAllAction, color = palette.accent, fontWeight = FontWeight.SemiBold)
+            }
         }
     }
 }

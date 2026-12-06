@@ -18,7 +18,6 @@
 package me.hlebkukleuski.fullfilestudio.core.document
 
 import android.graphics.Color
-import java.io.ByteArrayInputStream
 import java.util.Locale
 import kotlin.math.max
 import kotlin.math.min
@@ -69,8 +68,7 @@ class DmlNode(val name: String, val attrs: Map<String, String>, val children: Mu
         fun parse(bytes: ByteArray?): DmlNode? {
             if (bytes == null || bytes.isEmpty()) return null
             return try {
-                val parser = EbookTextSession.createSafeXmlParser()
-                parser.setInput(ByteArrayInputStream(bytes), null)
+                val parser = me.hlebkukleuski.fullfilestudio.core.security.XmlSecurity.openSecurePullParser(bytes, namespaceAware = true)
                 val stack = ArrayList<DmlNode>()
                 var root: DmlNode? = null
                 var count = 0
@@ -121,13 +119,44 @@ class DmlNode(val name: String, val attrs: Map<String, String>, val children: Mu
     }
 }
 
-class DmlPackage(private val parts: Map<String, ByteArray>) {
+class DmlPackage(
+    private val partLoader: (String) -> ByteArray?,
+    private val onClose: () -> Unit = {}
+) : AutoCloseable {
+    constructor(parts: Map<String, ByteArray>) : this(
+        partLoader = { normPath ->
+            parts[normPath] ?: parts.entries.firstOrNull { it.key.equals(normPath, ignoreCase = true) }?.value
+        }
+    )
+
     private val xmlCache = HashMap<String, DmlNode?>()
     private val relCache = HashMap<String, Map<String, DmlRel>>()
+    private val binaryLruCache = object : android.util.LruCache<String, ByteArray>(16 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: ByteArray): Int = value.size.coerceAtLeast(1)
+    }
 
     class DmlRel(val id: String, val type: String, val target: String, val external: Boolean)
 
-    fun bytes(path: String): ByteArray? = parts[normalize(path)] ?: parts.entries.firstOrNull { it.key.equals(normalize(path), true) }?.value
+    fun bytes(path: String): ByteArray? {
+        val norm = normalize(path)
+        synchronized(binaryLruCache) {
+            binaryLruCache.get(norm)?.let { return it }
+        }
+        val loaded = partLoader(norm) ?: return null
+        if (loaded.size <= 8 * 1024 * 1024) {
+            synchronized(binaryLruCache) {
+                binaryLruCache.put(norm, loaded)
+            }
+        }
+        return loaded
+    }
+
+    override fun close() {
+        synchronized(binaryLruCache) { binaryLruCache.evictAll() }
+        synchronized(xmlCache) { xmlCache.clear() }
+        synchronized(relCache) { relCache.clear() }
+        onClose()
+    }
 
     fun xml(path: String): DmlNode? = synchronized(xmlCache) { xmlCache.getOrPut(normalize(path)) { DmlNode.parse(bytes(path)) } }
 

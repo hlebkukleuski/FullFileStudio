@@ -2,21 +2,20 @@
 .gradle/
 .kotlin/
 build/
-**/build/
+build-logic/**/bin/
 
 # Android Studio / IntelliJ IDEA
 .idea/
 *.iml
+*.hprof
 captures/
 local.properties
-/local.properties
 
 # Native C/C++ (CMake / NDK)
 .cxx/
-**/.cxx/
 .externalNativeBuild/
 
-# Build artifacts & Signing keys
+# Build outputs & local signing credentials
 *.apk
 *.aab
 *.apks
@@ -28,17 +27,18 @@ local.properties
 keystore.properties
 key.properties
 
-# Project exports, backups & local test assets
-project_source_code_export/
-project_export_part_*.txt
-PROJECT_FILE_TREE.txt
-test files/
-*.bak
-*.orig
-
-# OS & Editor temporary files
+# OS & editor temporary files
 .DS_Store
-**/.DS_Store
 Thumbs.db
 *.swp
 *~
+*.bak
+*.orig
+__pycache__/
+*.pyc
+
+# Firebase CLI state and private credentials
+.firebase/
+*-debug.log
+firebase-service-account*.json
+*-firebase-adminsdk-*.json

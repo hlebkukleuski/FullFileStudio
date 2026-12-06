@@ -41,14 +41,12 @@ import android.text.style.StrikethroughSpan
 import android.text.style.StyleSpan
 import android.text.style.TypefaceSpan
 import android.text.style.UnderlineSpan
-import java.io.ByteArrayInputStream
-import java.io.InputStreamReader
 import java.nio.charset.StandardCharsets
 import java.util.Locale
 import java.util.TreeMap
-import me.hlebkukleuski.fullfilestudio.core.document.EbookTextSession
 import me.hlebkukleuski.fullfilestudio.core.document.EmbeddedImageScanner
 import me.hlebkukleuski.fullfilestudio.core.document.OfficeFonts
+import me.hlebkukleuski.fullfilestudio.core.security.XmlSecurity
 import org.xmlpull.v1.XmlPullParser
 
 internal object OdpEngine {
@@ -675,6 +673,55 @@ internal object OdpEngine {
         return OdpDocument(pageWidthCm, pageHeightCm, slides, mediaMap)
     }
 
+    fun slideTextWithBoxes(doc: OdpDocument, slide: OdpSlide): String {
+        val pw = doc.pageWidthCm.coerceAtLeast(1f)
+        val ph = doc.pageHeightCm.coerceAtLeast(1f)
+        val sb = StringBuilder()
+        fun emitLines(lines: List<String>, box: OdpBox?) {
+            val clean = lines.map { it.trim() }.filter { it.isNotEmpty() }
+            if (clean.isEmpty()) return
+            if (box == null || box.width <= 0f || box.height <= 0f) {
+                clean.forEach { sb.append(it).append('\n') }
+                return
+            }
+            val nl = (box.left / pw).coerceIn(0f, 0.99f)
+            val nt = (box.top / ph).coerceIn(0f, 0.99f)
+            val nr = (box.right / pw).coerceIn(nl + 0.005f, 1f)
+            val nb = (box.bottom / ph).coerceIn(nt + 0.005f, 1f)
+            val stepH = (nb - nt) / clean.size.coerceAtLeast(1)
+            for ((i, line) in clean.withIndex()) {
+                val lt = nt + i * stepH
+                val lb = (lt + stepH).coerceIn(lt + 0.004f, 1f)
+                sb.append(String.format(Locale.US, "[PDF_BOX:%.4f,%.4f,%.4f,%.4f]%s\n", nl, lt, nr, lb, line))
+            }
+        }
+        for (el in slide.elements) {
+            val tbl = el.table
+            if (tbl != null && tbl.rows.isNotEmpty()) {
+                val box = el.rectCm
+                val rowCount = tbl.rows.size.coerceAtLeast(1)
+                val rowH = if (box != null) box.height / rowCount else 0f
+                for ((rIdx, row) in tbl.rows.withIndex()) {
+                    val rowText = row.filter { !it.covered }
+                        .joinToString("\t") { c -> c.paragraphs.joinToString(" ") { p -> p.runs.joinToString("") { it.text } }.trim() }
+                        .trim()
+                    if (rowText.isNotEmpty()) {
+                        val rowBox = if (box != null && rowH > 0f) {
+                            OdpBox(box.left, box.top + rIdx * rowH, box.right, box.top + (rIdx + 1) * rowH)
+                        } else {
+                            box
+                        }
+                        emitLines(listOf(rowText), rowBox)
+                    }
+                }
+            } else if (el.paragraphs.isNotEmpty()) {
+                val pLines = el.paragraphs.map { p -> p.runs.joinToString("") { it.text }.trim() }
+                emitLines(pLines, el.rectCm)
+            }
+        }
+        return sb.toString().trim()
+    }
+
     fun drawSlide(
         canvas: Canvas,
         doc: OdpDocument,
@@ -1070,8 +1117,7 @@ internal object OdpEngine {
 
     private fun parseXmlTree(bytes: ByteArray): XmlNode? {
         return try {
-            val xpp = EbookTextSession.createSafeXmlParser()
-            xpp.setInput(InputStreamReader(ByteArrayInputStream(bytes), StandardCharsets.UTF_8))
+            val xpp = me.hlebkukleuski.fullfilestudio.core.security.XmlSecurity.openSecurePullParser(bytes, "UTF-8", namespaceAware = true)
             val stack = ArrayList<XmlNode>()
             var root: XmlNode? = null
             var ev = xpp.eventType

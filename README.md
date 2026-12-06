@@ -14,7 +14,7 @@
 | **Target SDK** | API 37 |
 | **Runtime & Language** | Kotlin, Java 25, C++20 |
 | **Architecture** | 10-Module DAG, UDF (`ReaderViewModel`), Process Isolation (AIDL IPC) & 16 KB `SharedMemory` |
-| **License** | `GPL-3.0-or-later` (Dual Licensing available for clean-room modules — see [LICENSING.md](LICENSING.md)) |
+| **License** | `GPL-3.0-or-later` (Dual Licensing available for first-party author-owned modules — see [LICENSING.md](LICENSING.md)) |
 
 [Features](#features) • [Security & Privacy](#security--privacy) • [Supported Formats](#supported-formats) • [Project Structure](#project-structure) • [Engineering Docs](docs/ARCHITECTURE.md) • [Third-Party Licenses](#third-party-licenses) • [License](#license)
 
@@ -40,7 +40,7 @@ By decoupling UI rendering from file parsing using unprivileged Linux process sa
 
 ## Security & Privacy
 
-- **Zero Network Permissions (Google Play Build):** The `googlePlay` build strips `INTERNET` and `ACCESS_NETWORK_STATE` entirely and bundles all engines offline. The `standalone` build uses HTTPS/TLS 1.3 exclusively for optional GitHub Releases update checks.
+- **Zero Network Permissions (Google Play Build):** The `googlePlay` build strips `INTERNET` and `ACCESS_NETWORK_STATE` entirely and bundles all engines offline. The `standalone` build uses HTTPS/TLS 1.3 AEAD with SPKI CA Trust-Anchor pinning, manifest SHA-256 verification, and APK signing-certificate matching exclusively for optional GitHub Releases update checks.
 - **Sandbox Memory Isolation:** File parsing runs in an isolated process (`:render`) with seccomp filtering and read-only `SharedMemory` tile transfer.
 - **Respect for Passwords & DRM:** Supports user-supplied passwords for encrypted PDF, Office (DOC/DOCX/XLS/XLSX/PPT/PPTX/ODF), DWG, 7Z, and MS Access databases; cleanly rejects unsupported encrypted formats (ZIP, RAR, Parquet, Realm, DuckDB, OneNote) without password bypass or HEX fallback; explicitly refuses DRM-protected containers (Kindle KFX/DRM, Office IRM/RMS, DRM EPUB incl. Adobe ADEPT / Readium LCP / Apple FairPlay, DRM PDF handlers, and DRM MP4/MKV media) and enforces PDF copy-restriction permissions (`/P` bit 5).
 - **Cryptographic Package Integrity & 16 KB Alignment:** Signed with APK Signature Scheme v2/v3 and aligned to Android 15+ 16 KB page boundaries.
@@ -76,7 +76,7 @@ FullFileStudio/
 │   └── engine-document/        # PDF, Word (DOC/DOCX/ODT/RTF), XLS/PPT/ONE, SVG (MPL-2.0), GLES30 mesh renderer, images & free Office fonts
 ├── features/
 │   ├── office/                 # OOXML/ODF spreadsheets, presentations, and RFC 4180 CSV/TSV streaming grid
-│   ├── cadvector/              # Clean-room 3D/CAD models (USD, GLTF/Draco/meshopt, DAE/ZAE, STEP, IGES, DXF, STL, OBJ, 3MF, PLY, OFF, 3DS)
+│   ├── cadvector/              # Permissive & first-party 3D/CAD models (USD, GLTF/Draco/meshopt, DAE/ZAE, STEP, IGES, DXF, STL, OBJ, 3MF, PLY, OFF, 3DS)
 │   ├── archives/               # Streaming archives & disk images (ZIP, 7Z, RAR4/5, TAR, GZ, BZ2, XZ, ISO)
 │   └── gpl-engines/            # Strictly GPL-3.0-or-later module isolating GPL-derived engines (BLEND, FBX, DjVu, DWG/ACIS, MOBI/AZW3, MS Access)
 ├── docs/                       # System architecture (ARCHITECTURE.md), performance budget (PERFORMANCE.md), ADRs (docs/adr/)
@@ -101,7 +101,7 @@ FullFileStudio incorporates GPL-3.0-compatible open-source components including 
 
 This project's application source code and compiled binaries are licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** — see [LICENSE](LICENSE) for details.
 
-**Dual Licensing (Clean-Room Modules):** The author's original clean-room modules (`:core:engine-api`, `:core:security`, `:core:engine-media`, `:core:engine-database`, `:core:engine-document` excluding file-level `MPL-2.0` `svg/*.kt`, `:features:office`, `:features:archives`, and `:features:cadvector`) are physically separated from `:features:gpl-engines` and are also available under alternative (non-copyleft) written licenses from the copyright holder (for example, for charitable/humanitarian organizations, healthcare/medical organizations, or commercial agreements). The `:features:gpl-engines` module is strictly `GPL-3.0-or-later` only. See [LICENSING.md](LICENSING.md) for full details and [CLA.md](CLA.md) for contributor terms.
+**Dual Licensing (First-Party Modules vs Third-Party Ports):** First-party author-owned code inside non-GPL modules (`:core:engine-api`, `:core:security`, `:core:engine-media`, `:core:engine-database`, `:core:engine-document`, `:features:office`, `:features:archives`, and `:features:cadvector`) is physically separated from `:features:gpl-engines` and is available under alternative written licenses from the copyright holder, while permissively licensed upstream ports in those modules (`Apache-2.0`, `MIT`, `BSD-2-Clause`, `TOST-1.0`, and file-level `MPL-2.0` `svg/*.kt`) remain governed by their respective permissive upstream licenses. The `:features:gpl-engines` module is strictly `GPL-3.0-or-later` only. See [LICENSING.md](LICENSING.md) for the complete provenance matrix and [CLA.md](CLA.md) for contributor terms.
 
 Unmodified open-source font assets under `core/engine-document/src/main/assets/fonts/office/` are bundled as separate data assets ("mere aggregation" under GPL-3.0 §5) under their respective free font licenses (SIL OFL 1.1, GUST Font License 1.0 / LPPL 1.3c, and DejaVu / Bitstream Vera License).
 

@@ -20,6 +20,8 @@
 
 package me.hlebkukleuski.fullfilestudio.core.database
 
+import java.io.File
+import java.io.RandomAccessFile
 import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets
 import java.util.Locale
@@ -28,7 +30,60 @@ fun interface SqlitePageSource {
     fun readAt(offset: Long, dst: ByteArray, length: Int): Int
 }
 
-class SqliteReader(private val source: SqlitePageSource, private val fileSize: Long) {
+class SqliteReader @JvmOverloads constructor(
+    private val source: SqlitePageSource,
+    private val fileSize: Long,
+    private val walSource: SqlitePageSource? = null,
+    private val walSize: Long = 0L
+) {
+
+    companion object {
+        private const val LEAF_MILESTONE_STRIDE = 16
+
+        /**
+         * Opens [dbFile] together with its sibling `-wal` Write-Ahead Log file if present on disk.
+         */
+        fun openFile(dbFile: File): Pair<SqliteReader, AutoCloseable> {
+            val mainRaf = RandomAccessFile(dbFile, "r")
+            val walCandidate = File(dbFile.path + "-wal")
+            val walRaf = if (walCandidate.isFile && walCandidate.length() >= 32L) {
+                try { RandomAccessFile(walCandidate, "r") } catch (_: Throwable) { null }
+            } else {
+                null
+            }
+            val mainSync = Any()
+            val walSync = Any()
+            val reader = try {
+                SqliteReader(
+                    source = SqlitePageSource { offset, dst, length ->
+                        synchronized(mainSync) {
+                            mainRaf.seek(offset)
+                            mainRaf.read(dst, 0, length)
+                        }
+                    },
+                    fileSize = mainRaf.length(),
+                    walSource = walRaf?.let { w ->
+                        SqlitePageSource { offset, dst, length ->
+                            synchronized(walSync) {
+                                w.seek(offset)
+                                w.read(dst, 0, length)
+                            }
+                        }
+                    },
+                    walSize = walRaf?.length() ?: 0L
+                )
+            } catch (t: Throwable) {
+                try { walRaf?.close() } catch (_: Throwable) {}
+                try { mainRaf.close() } catch (_: Throwable) {}
+                throw t
+            }
+            val closer = AutoCloseable {
+                try { walRaf?.close() } catch (_: Throwable) {}
+                try { mainRaf.close() } catch (_: Throwable) {}
+            }
+            return reader to closer
+        }
+    }
 
     class SchemaEntry(
         val type: String,
@@ -50,35 +105,69 @@ class SqliteReader(private val source: SqlitePageSource, private val fileSize: L
 
     class Row(val rowid: Long, val values: Array<Any?>)
 
+    /**
+     * Compact sparse leaf-milestone index for a single B-tree root (`O(P_leaf / 64)` memory).
+     * Stores one `(cumulativeRowOffset, ancestorPageStack, ancestorChildIndices)` bookmark every
+     * [LEAF_MILESTONE_STRIDE] non-empty leaf pages during the initial header-only row-count walk.
+     */
+    private class LeafMilestoneIndex(
+        val totalRows: Long,
+        val rowStarts: LongArray,
+        val ancestorPages: Array<LongArray>,
+        val ancestorChildIndices: Array<IntArray>
+    )
+
     val pageSize: Int
     private val usableSize: Int
     private val textCharset: Charset
     private val pageCount: Long
+    private val walPageOffsets: Map<Long, Long>
     val schema: List<SchemaEntry>
     private val tableInfoCache = HashMap<String, TableInfo>()
+    private val milestoneIndexCache = HashMap<Long, LeafMilestoneIndex>()
     private val pageCache = object : LinkedHashMap<Long, ByteArray>(64, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, ByteArray>?): Boolean = size > 256
     }
 
     init {
-        require(fileSize >= 100) { "File is too small to be an SQLite database" }
-        val header = readBytes(0, 100)
-        val magic = String(header, 0, 16, StandardCharsets.US_ASCII)
-        require(magic == "SQLite format 3\u0000") { "Missing SQLite header" }
-        val rawPageSize = u16(header, 16)
-        pageSize = if (rawPageSize == 1) 65536 else rawPageSize
+        require(fileSize >= 100 || walSize >= 32 + 24 + 512) { "File is too small to be an SQLite database" }
+        val initialHeader = if (fileSize >= 100) {
+            readFromSource(source, 0L, 100)
+        } else {
+            ByteArray(100)
+        }
+        if (fileSize >= 100) {
+            val magic = String(initialHeader, 0, 16, StandardCharsets.US_ASCII)
+            require(magic == "SQLite format 3\u0000") { "Missing SQLite header" }
+        }
+        val rawPageSize = if (fileSize >= 100) u16(initialHeader, 16) else 0
+        val mainPageSize = if (rawPageSize == 1) 65536 else rawPageSize
+        val parsedWal = parseWalIndex(mainPageSize)
+        walPageOffsets = parsedWal.first
+
+        val effectiveHeader = if (walPageOffsets.containsKey(1L) && walSource != null) {
+            readFromSource(walSource, walPageOffsets.getValue(1L), 100)
+        } else {
+            require(fileSize >= 100) { "File is too small to be an SQLite database" }
+            initialHeader
+        }
+        val effMagic = String(effectiveHeader, 0, 16, StandardCharsets.US_ASCII)
+        require(effMagic == "SQLite format 3\u0000") { "Missing SQLite header" }
+        val effRawPageSize = u16(effectiveHeader, 16)
+        pageSize = if (effRawPageSize == 1) 65536 else effRawPageSize
         require(pageSize in 512..65536 && pageSize and (pageSize - 1) == 0) { "Invalid page size $pageSize" }
-        val reserved = header[20].toInt() and 0xFF
+        val reserved = effectiveHeader[20].toInt() and 0xFF
         usableSize = pageSize - reserved
         require(usableSize >= 480) { "Invalid reserved space" }
-        textCharset = when (u32(header, 56).toInt()) {
+        textCharset = when (u32(effectiveHeader, 56).toInt()) {
             2 -> StandardCharsets.UTF_16LE
             3 -> StandardCharsets.UTF_16BE
             else -> StandardCharsets.UTF_8
         }
-        val headerPages = u32(header, 28)
+        val headerPages = u32(effectiveHeader, 28)
         val pagesFromSize = (fileSize + pageSize - 1) / pageSize
-        pageCount = if (headerPages in 1..pagesFromSize) headerPages else pagesFromSize
+        val basePages = if (headerPages in 1..pagesFromSize) headerPages else pagesFromSize
+        pageCount = if (parsedWal.second > 0L) parsedWal.second else basePages
         schema = readSchema()
     }
 
@@ -88,17 +177,116 @@ class SqliteReader(private val source: SqlitePageSource, private val fileSize: L
         ((b[off].toLong() and 0xFF) shl 24) or ((b[off + 1].toLong() and 0xFF) shl 16) or
                 ((b[off + 2].toLong() and 0xFF) shl 8) or (b[off + 3].toLong() and 0xFF)
 
-    private fun readBytes(offset: Long, length: Int): ByteArray {
-        val out = ByteArray(length)
+    private fun u32Le(b: ByteArray, off: Int): Long =
+        (b[off].toLong() and 0xFF) or ((b[off + 1].toLong() and 0xFF) shl 8) or
+                ((b[off + 2].toLong() and 0xFF) shl 16) or ((b[off + 3].toLong() and 0xFF) shl 24)
+
+    private fun walChecksum(
+        data: ByteArray,
+        offset: Int,
+        byteLen: Int,
+        bigEndianWords: Boolean,
+        s0In: Long,
+        s1In: Long
+    ): Pair<Long, Long> {
+        var s0 = s0In and 0xFFFFFFFFL
+        var s1 = s1In and 0xFFFFFFFFL
+        var i = offset
+        val end = offset + byteLen
+        while (i + 8 <= end) {
+            val w0 = if (bigEndianWords) u32(data, i) else u32Le(data, i)
+            val w1 = if (bigEndianWords) u32(data, i + 4) else u32Le(data, i + 4)
+            s0 = (s0 + w0 + s1) and 0xFFFFFFFFL
+            s1 = (s1 + w1 + s0) and 0xFFFFFFFFL
+            i += 8
+        }
+        return s0 to s1
+    }
+
+    /**
+     * Parses the SQLite 3 Write-Ahead Log (`-wal`) file format (`https://www.sqlite.org/fileformat2.html#walformat`),
+     * validating magic (`0x377f0682` / `0x377f0683`), frame salts, cumulative 64-bit checksums, and commit boundaries.
+     */
+    private fun parseWalIndex(expectedMainPageSize: Int): Pair<Map<Long, Long>, Long> {
+        val ws = walSource ?: return emptyMap<Long, Long>() to 0L
+        if (walSize < 32L) return emptyMap<Long, Long>() to 0L
+        return try {
+            val wh = readFromSource(ws, 0L, 32)
+            val magic = u32(wh, 0)
+            val bigEndianWords = when (magic) {
+                0x377F0682L -> false
+                0x377F0683L -> true
+                else -> return emptyMap<Long, Long>() to 0L
+            }
+            val walPageSz = u32(wh, 8).toInt()
+            if (walPageSz !in 512..65536 || (walPageSz and (walPageSz - 1)) != 0) {
+                return emptyMap<Long, Long>() to 0L
+            }
+            if (expectedMainPageSize in 512..65536 && walPageSz != expectedMainPageSize) {
+                return emptyMap<Long, Long>() to 0L
+            }
+            val salt1 = u32(wh, 16)
+            val salt2 = u32(wh, 20)
+            val hdrCksum1 = u32(wh, 24)
+            val hdrCksum2 = u32(wh, 28)
+            var (s0, s1) = walChecksum(wh, 0, 24, bigEndianWords, 0L, 0L)
+            if (s0 != hdrCksum1 || s1 != hdrCksum2) {
+                return emptyMap<Long, Long>() to 0L
+            }
+
+            val committed = HashMap<Long, Long>()
+            val pending = HashMap<Long, Long>()
+            var committedDbPages = 0L
+            val frameTotalBytes = 24L + walPageSz.toLong()
+            val frameHeader = ByteArray(24)
+            val framePayload = ByteArray(walPageSz)
+            var pos = 32L
+            while (pos + frameTotalBytes <= walSize) {
+                if (!readExactOrFalse(ws, pos, frameHeader, 24)) break
+                val pageNo = u32(frameHeader, 0)
+                val dbSizeAfterCommit = u32(frameHeader, 4)
+                val fSalt1 = u32(frameHeader, 8)
+                val fSalt2 = u32(frameHeader, 12)
+                val fCksum1 = u32(frameHeader, 16)
+                val fCksum2 = u32(frameHeader, 20)
+                if (pageNo <= 0L || fSalt1 != salt1 || fSalt2 != salt2) break
+                val payloadOff = pos + 24L
+                if (!readExactOrFalse(ws, payloadOff, framePayload, walPageSz)) break
+                val c1 = walChecksum(frameHeader, 0, 8, bigEndianWords, s0, s1)
+                val c2 = walChecksum(framePayload, 0, walPageSz, bigEndianWords, c1.first, c1.second)
+                if (c2.first != fCksum1 || c2.second != fCksum2) break
+                s0 = c2.first
+                s1 = c2.second
+                pending[pageNo] = payloadOff
+                if (dbSizeAfterCommit > 0L) {
+                    committed.putAll(pending)
+                    pending.clear()
+                    committedDbPages = dbSizeAfterCommit
+                }
+                pos += frameTotalBytes
+            }
+            committed to committedDbPages
+        } catch (_: Throwable) {
+            emptyMap<Long, Long>() to 0L
+        }
+    }
+
+    private fun readExactOrFalse(src: SqlitePageSource, offset: Long, out: ByteArray, length: Int): Boolean {
         var done = 0
+        val scratch = if (done == 0) out else ByteArray(length)
         while (done < length) {
-            val chunk = ByteArray(length - done)
-            val r = source.readAt(offset + done, chunk, length - done)
-            if (r <= 0) break
-            System.arraycopy(chunk, 0, out, done, r)
+            val chunk = if (done == 0) scratch else ByteArray(length - done)
+            val r = src.readAt(offset + done, chunk, length - done)
+            if (r <= 0) return false
+            if (chunk !== out) System.arraycopy(chunk, 0, out, done, r)
             done += r
         }
-        require(done == length) { "Unexpected end of database file" }
+        return done == length
+    }
+
+    private fun readFromSource(src: SqlitePageSource, offset: Long, length: Int): ByteArray {
+        val out = ByteArray(length)
+        require(readExactOrFalse(src, offset, out, length)) { "Unexpected end of database file" }
         return out
     }
 
@@ -107,7 +295,17 @@ class SqliteReader(private val source: SqlitePageSource, private val fileSize: L
         synchronized(pageCache) {
             pageCache[number]?.let { return it }
         }
-        val data = readBytes((number - 1) * pageSize, pageSize)
+        val walOff = walPageOffsets[number]
+        val data = if (walOff != null && walSource != null) {
+            readFromSource(walSource, walOff, pageSize)
+        } else {
+            val mainOff = (number - 1) * pageSize
+            if (mainOff + pageSize <= fileSize) {
+                readFromSource(source, mainOff, pageSize)
+            } else {
+                ByteArray(pageSize)
+            }
+        }
         synchronized(pageCache) { pageCache[number] = data }
         return data
     }
@@ -331,28 +529,276 @@ class SqliteReader(private val source: SqlitePageSource, private val fileSize: L
         val info = tableInfo(name)
         if (info.entry.type != "table" || info.entry.rootPage <= 0) return emptyList()
         val out = ArrayList<Row>(minOf(limit, 4096).coerceAtLeast(0))
-        if (limit <= 0) return out
+        if (limit <= 0 || offset < 0L) return out
         if (minRowid != null && !info.withoutRowid) {
-            seekRowid(info.entry.rootPage, minRowid) { rowid, record ->
+            if (offset >= 64L) {
+                val minMax = minMaxRowid(name)
+                if (minMax == null || minRowid > minMax.second) return out
+                if (minRowid <= minMax.first) {
+                    val index = milestoneIndexForRoot(info.entry.rootPage)
+                    if (offset >= index.totalRows) return out
+                    walkFromMilestoneIndex(info.entry.rootPage, index, offset) { rowid, record ->
+                        out.add(materialize(info, rowid, record))
+                        out.size < limit
+                    }
+                    return out
+                }
+            }
+            var remSkip = offset
+            seekRowid(info.entry.rootPage, minRowid, skipCountRef = { remSkip }, onSkipped = { remSkip -= it }) { rowid, record ->
                 out.add(materialize(info, rowid, record))
                 out.size < limit
             }
             return out
         }
-        var skipped = 0L
-        forEachCell(info.entry.rootPage) { rowid, record ->
-            if (skipped < offset) {
-                skipped++
-                true
-            } else {
-                out.add(materialize(info, rowid, record))
-                out.size < limit
-            }
+        val index = milestoneIndexForRoot(info.entry.rootPage)
+        if (offset >= index.totalRows) return out
+        walkFromMilestoneIndex(info.entry.rootPage, index, offset) { rowid, record ->
+            out.add(materialize(info, rowid, record))
+            out.size < limit
         }
         return out
     }
 
-    private fun seekRowid(rootPage: Long, minRowid: Long, visitor: (Long, Array<Any?>) -> Boolean) {
+    /**
+     * Resolves the `_rowid_` at 0-based ordinal [offset] using the table's sparse
+     * [LeafMilestoneIndex] (`O(log M + S)` where `S < 64` leaf headers after the initial
+     * header-only row-count pass, with `O(P_leaf / 64)` cached milestone memory).
+     */
+    fun rowIdAtOffset(name: String, offset: Long): Long? {
+        if (offset < 0L) return null
+        val info = tableInfo(name)
+        if (info.withoutRowid || info.entry.type != "table" || info.entry.rootPage <= 0) return null
+        val index = milestoneIndexForRoot(info.entry.rootPage)
+        if (offset >= index.totalRows) return null
+        var resolved: Long? = null
+        walkRowIdsFromMilestoneIndex(info.entry.rootPage, index, offset) { rowid ->
+            resolved = rowid
+            false
+        }
+        return resolved
+    }
+
+    private fun findMilestoneSlot(rowStarts: LongArray, targetOffset: Long): Int {
+        var lo = 0
+        var hi = rowStarts.size - 1
+        var best = -1
+        while (lo <= hi) {
+            val mid = (lo + hi) ushr 1
+            if (rowStarts[mid] <= targetOffset) {
+                best = mid
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        return best
+    }
+
+    private fun walkRowIdsFromMilestoneIndex(
+        rootPage: Long,
+        index: LeafMilestoneIndex,
+        targetOffset: Long,
+        visitor: (Long) -> Boolean
+    ) {
+        val slot = findMilestoneSlot(index.rowStarts, targetOffset)
+        if (slot < 0) return
+        val skipRemaining = longArrayOf(targetOffset - index.rowStarts[slot])
+        val pagesStack = index.ancestorPages[slot]
+        val idxStack = index.ancestorChildIndices[slot]
+        if (pagesStack.isEmpty()) {
+            walkRowIdSubtree(rootPage, 0, HashSet(), skipRemaining, visitor)
+            return
+        }
+        val leafPage = pagesStack.last()
+        if (!visitTableLeafRowIds(leafPage, skipRemaining, visitor)) return
+        for (level in (pagesStack.size - 2) downTo 0) {
+            val parentPage = pagesStack[level]
+            val resumeAfterChildIdx = idxStack[level]
+            val data = page(parentPage)
+            val h = headerOffset(parentPage)
+            val cellCount = u16(data, h + 3)
+            for (cIdx in (resumeAfterChildIdx + 1)..cellCount) {
+                val child = if (cIdx < cellCount) u32(data, u16(data, h + 12 + cIdx * 2)) else u32(data, h + 8)
+                if (!walkRowIdSubtree(child, level + 1, HashSet(), skipRemaining, visitor)) return
+            }
+        }
+    }
+
+    private fun visitTableLeafRowIds(pageNo: Long, skipRemaining: LongArray, visitor: (Long) -> Boolean): Boolean {
+        val data = page(pageNo)
+        val h = headerOffset(pageNo)
+        val type = data[h].toInt() and 0xFF
+        if (type != 0x0D) return true
+        val cellCount = u16(data, h + 3)
+        if (skipRemaining[0] >= cellCount.toLong()) {
+            skipRemaining[0] -= cellCount.toLong()
+            return true
+        }
+        val startCell = skipRemaining[0].toInt()
+        skipRemaining[0] = 0L
+        for (i in startCell until cellCount) {
+            var off = u16(data, h + 8 + i * 2)
+            val payloadSize = varint(data, off)
+            off += payloadSize.length
+            val rowid = varint(data, off).value
+            if (!visitor(rowid)) return false
+        }
+        return true
+    }
+
+    private fun walkRowIdSubtree(
+        pageNo: Long,
+        depth: Int,
+        visited: HashSet<Long>,
+        skipRemaining: LongArray,
+        visitor: (Long) -> Boolean
+    ): Boolean {
+        require(depth < 64 && visited.add(pageNo)) { "Corrupted b-tree structure" }
+        val data = page(pageNo)
+        val h = headerOffset(pageNo)
+        val type = data[h].toInt() and 0xFF
+        val cellCount = u16(data, h + 3)
+        when (type) {
+            0x0D -> return visitTableLeafRowIds(pageNo, skipRemaining, visitor)
+            0x05 -> {
+                for (i in 0..cellCount) {
+                    val child = if (i < cellCount) u32(data, u16(data, h + 12 + i * 2)) else u32(data, h + 8)
+                    if (!walkRowIdSubtree(child, depth + 1, visited, skipRemaining, visitor)) return false
+                }
+                return true
+            }
+            else -> throw IllegalArgumentException("Unexpected table b-tree page type $type")
+        }
+    }
+
+    private fun walkFromMilestoneIndex(
+        rootPage: Long,
+        index: LeafMilestoneIndex,
+        targetOffset: Long,
+        visitor: (rowid: Long, values: Array<Any?>) -> Boolean
+    ) {
+        val slot = findMilestoneSlot(index.rowStarts, targetOffset)
+        if (slot < 0) return
+        val skipRemaining = longArrayOf(targetOffset - index.rowStarts[slot])
+        val pagesStack = index.ancestorPages[slot]
+        val idxStack = index.ancestorChildIndices[slot]
+        if (pagesStack.isEmpty()) {
+            walkSubtreeSkipping(rootPage, 0, HashSet(), skipRemaining, visitor)
+            return
+        }
+        val leafPage = pagesStack.last()
+        if (!visitLeafSkipping(leafPage, skipRemaining, visitor)) return
+        for (level in (pagesStack.size - 2) downTo 0) {
+            val parentPage = pagesStack[level]
+            val resumeAfterChildIdx = idxStack[level]
+            val data = page(parentPage)
+            val h = headerOffset(parentPage)
+            val type = data[h].toInt() and 0xFF
+            val isIndex = type == 0x02
+            val cellCount = u16(data, h + 3)
+            if (isIndex && resumeAfterChildIdx in 0 until cellCount) {
+                val dividerOff = u16(data, h + 12 + resumeAfterChildIdx * 2)
+                if (skipRemaining[0] > 0L) {
+                    skipRemaining[0]--
+                } else {
+                    val payloadSize = varint(data, dividerOff + 4)
+                    val record = decodeRecord(readPayload(data, dividerOff + 4 + payloadSize.length, payloadSize.value, false))
+                    if (!visitor(0L, record)) return
+                }
+            }
+            for (cIdx in (resumeAfterChildIdx + 1)..cellCount) {
+                val child = if (cIdx < cellCount) u32(data, u16(data, h + 12 + cIdx * 2)) else u32(data, h + 8)
+                if (!walkSubtreeSkipping(child, level + 1, HashSet(), skipRemaining, visitor)) return
+                if (isIndex && cIdx < cellCount) {
+                    val dividerOff = u16(data, h + 12 + cIdx * 2)
+                    if (skipRemaining[0] > 0L) {
+                        skipRemaining[0]--
+                    } else {
+                        val payloadSize = varint(data, dividerOff + 4)
+                        val record = decodeRecord(readPayload(data, dividerOff + 4 + payloadSize.length, payloadSize.value, false))
+                        if (!visitor(0L, record)) return
+                    }
+                }
+            }
+        }
+    }
+
+    private fun visitLeafSkipping(
+        pageNo: Long,
+        skipRemaining: LongArray,
+        visitor: (rowid: Long, values: Array<Any?>) -> Boolean
+    ): Boolean {
+        val data = page(pageNo)
+        val h = headerOffset(pageNo)
+        val type = data[h].toInt() and 0xFF
+        val cellCount = u16(data, h + 3)
+        if (skipRemaining[0] >= cellCount.toLong()) {
+            skipRemaining[0] -= cellCount.toLong()
+            return true
+        }
+        val startCell = skipRemaining[0].toInt()
+        skipRemaining[0] = 0L
+        val isTable = type == 0x0D
+        for (i in startCell until cellCount) {
+            var off = u16(data, h + 8 + i * 2)
+            val payloadSize = varint(data, off)
+            off += payloadSize.length
+            var rowid = 0L
+            if (isTable) {
+                val r = varint(data, off)
+                rowid = r.value
+                off += r.length
+            }
+            if (!visitor(rowid, decodeRecord(readPayload(data, off, payloadSize.value, isTable)))) return false
+        }
+        return true
+    }
+
+    private fun walkSubtreeSkipping(
+        pageNo: Long,
+        depth: Int,
+        visited: HashSet<Long>,
+        skipRemaining: LongArray,
+        visitor: (rowid: Long, values: Array<Any?>) -> Boolean
+    ): Boolean {
+        require(depth < 64 && visited.add(pageNo)) { "Corrupted b-tree structure" }
+        val data = page(pageNo)
+        val h = headerOffset(pageNo)
+        val type = data[h].toInt() and 0xFF
+        val cellCount = u16(data, h + 3)
+        when (type) {
+            0x0D, 0x0A -> return visitLeafSkipping(pageNo, skipRemaining, visitor)
+            0x05, 0x02 -> {
+                val isIndex = type == 0x02
+                for (i in 0 until cellCount) {
+                    val off = u16(data, h + 12 + i * 2)
+                    val leftChild = u32(data, off)
+                    if (!walkSubtreeSkipping(leftChild, depth + 1, visited, skipRemaining, visitor)) return false
+                    if (isIndex) {
+                        if (skipRemaining[0] > 0L) {
+                            skipRemaining[0]--
+                        } else {
+                            val payloadSize = varint(data, off + 4)
+                            val record = decodeRecord(readPayload(data, off + 4 + payloadSize.length, payloadSize.value, false))
+                            if (!visitor(0L, record)) return false
+                        }
+                    }
+                }
+                if (!walkSubtreeSkipping(u32(data, h + 8), depth + 1, visited, skipRemaining, visitor)) return false
+            }
+            else -> throw IllegalArgumentException("Unexpected b-tree page type $type on page $pageNo")
+        }
+        return true
+    }
+
+    private fun seekRowid(
+        rootPage: Long,
+        minRowid: Long,
+        skipCountRef: () -> Long = { 0L },
+        onSkipped: (Long) -> Unit = {},
+        visitor: (Long, Array<Any?>) -> Boolean
+    ) {
         val path = ArrayList<Pair<Long, Int>>()
         var current = rootPage
         var depth = 0
@@ -372,6 +818,10 @@ class SqliteReader(private val source: SqlitePageSource, private val fileSize: L
                     off += r.length
                     if (!started && r.value < minRowid) continue
                     started = true
+                    if (skipCountRef() > 0L) {
+                        onSkipped(1L)
+                        continue
+                    }
                     if (!visitor(r.value, decodeRecord(readPayload(data, off, payloadSize.value, true)))) return
                 }
                 break
@@ -396,13 +846,14 @@ class SqliteReader(private val source: SqlitePageSource, private val fileSize: L
             val cellCount = u16(data, h + 3)
             for (next in idx + 1..cellCount) {
                 val child = if (next < cellCount) u32(data, u16(data, h + 12 + next * 2)) else u32(data, h + 8)
-                var stop = false
-                forEachCell(child) { rowid, record ->
-                    val go = visitor(rowid, record)
-                    if (!go) stop = true
-                    go
+                val skipArr = longArrayOf(skipCountRef())
+                val initialSkip = skipArr[0]
+                val keepGoing = walkSubtreeSkipping(child, 0, HashSet(), skipArr) { rowid, record ->
+                    visitor(rowid, record)
                 }
-                if (stop) return
+                val consumed = initialSkip - skipArr[0]
+                if (consumed > 0L) onSkipped(consumed)
+                if (!keepGoing) return
             }
         }
     }
@@ -410,24 +861,127 @@ class SqliteReader(private val source: SqlitePageSource, private val fileSize: L
     fun countRows(name: String): Long {
         val info = tableInfo(name)
         if (info.entry.type != "table" || info.entry.rootPage <= 0) return 0L
-        return countCells(info.entry.rootPage, 0, HashSet())
+        return milestoneIndexForRoot(info.entry.rootPage).totalRows
     }
 
-    private fun countCells(pageNo: Long, depth: Int, visited: HashSet<Long>): Long {
-        require(depth < 64 && visited.add(pageNo)) { "Corrupted b-tree structure" }
-        val data = page(pageNo)
-        val h = headerOffset(pageNo)
-        val type = data[h].toInt() and 0xFF
-        val cellCount = u16(data, h + 3)
-        return when (type) {
-            0x0D, 0x0A -> cellCount.toLong()
-            0x05, 0x02 -> {
-                var total = if (type == 0x02) cellCount.toLong() else 0L
-                for (i in 0 until cellCount) total += countCells(u32(data, u16(data, h + 12 + i * 2)), depth + 1, visited)
-                total + countCells(u32(data, h + 8), depth + 1, visited)
+    private fun readPageHeader8(number: Long, scratch8: ByteArray): Boolean {
+        if (number !in 1..pageCount) return false
+        val h = headerOffset(number)
+        synchronized(pageCache) {
+            pageCache[number]?.let { cached ->
+                if (h + 8 <= cached.size) {
+                    System.arraycopy(cached, h, scratch8, 0, 8)
+                    return true
+                }
             }
-            else -> throw IllegalArgumentException("Unexpected b-tree page type $type")
         }
+        val walOff = walPageOffsets[number]
+        if (walOff != null && walSource != null) {
+            return readExactOrFalse(walSource, walOff + h, scratch8, 8)
+        }
+        val mainOff = (number - 1) * pageSize + h
+        if (mainOff + 8 <= fileSize) {
+            return readExactOrFalse(source, mainOff, scratch8, 8)
+        }
+        java.util.Arrays.fill(scratch8, 0.toByte())
+        return true
+    }
+
+    private fun milestoneIndexForRoot(rootPage: Long): LeafMilestoneIndex {
+        synchronized(milestoneIndexCache) {
+            milestoneIndexCache[rootPage]?.let { return it }
+        }
+        val rowStarts = ArrayList<Long>()
+        val ancestorPages = ArrayList<LongArray>()
+        val ancestorChildIndices = ArrayList<IntArray>()
+        val pageStack = LongArray(64)
+        val childIdxStack = IntArray(64)
+        val headerScratch = ByteArray(8)
+        var cumulativeRows = 0L
+        var leafVisits = 0
+
+        fun build(pageNo: Long, depth: Int, visited: HashSet<Long>) {
+            require(depth < 64 && visited.add(pageNo)) { "Corrupted b-tree structure" }
+            pageStack[depth] = pageNo
+            require(readPageHeader8(pageNo, headerScratch)) { "Unexpected end of database file" }
+            val type = headerScratch[0].toInt() and 0xFF
+            val cellCount = u16(headerScratch, 3)
+            when (type) {
+                0x0D, 0x0A -> {
+                    if (cellCount > 0) {
+                        if (leafVisits % LEAF_MILESTONE_STRIDE == 0) {
+                            rowStarts.add(cumulativeRows)
+                            ancestorPages.add(pageStack.copyOf(depth + 1))
+                            ancestorChildIndices.add(childIdxStack.copyOf(depth))
+                        }
+                        leafVisits++
+                        cumulativeRows += cellCount.toLong()
+                    }
+                }
+                0x05, 0x02 -> {
+                    val data = page(pageNo)
+                    val h = headerOffset(pageNo)
+                    val isIndex = type == 0x02
+                    for (i in 0 until cellCount) {
+                        childIdxStack[depth] = i
+                        val off = u16(data, h + 12 + i * 2)
+                        build(u32(data, off), depth + 1, visited)
+                        if (isIndex) cumulativeRows++
+                    }
+                    childIdxStack[depth] = cellCount
+                    build(u32(data, h + 8), depth + 1, visited)
+                }
+                else -> throw IllegalArgumentException("Unexpected b-tree page type $type")
+            }
+        }
+
+        build(rootPage, 0, HashSet())
+        val built = LeafMilestoneIndex(
+            totalRows = cumulativeRows,
+            rowStarts = LongArray(rowStarts.size) { rowStarts[it] },
+            ancestorPages = ancestorPages.toTypedArray(),
+            ancestorChildIndices = ancestorChildIndices.toTypedArray()
+        )
+        synchronized(milestoneIndexCache) {
+            milestoneIndexCache[rootPage] = built
+        }
+        return built
+    }
+
+    /**
+     * Resolves `(MIN(_rowid_), MAX(_rowid_))` in O(log N) via two root-to-leaf B-tree walks
+     * (leftmost leaf cell 0 and rightmost leaf cell `cellCount - 1`).
+     */
+    fun minMaxRowid(name: String): Pair<Long, Long>? {
+        val info = tableInfo(name)
+        if (info.withoutRowid || info.entry.type != "table" || info.entry.rootPage <= 0) return null
+        var minVal: Long? = null
+        seekRowid(info.entry.rootPage, Long.MIN_VALUE) { rowid, _ ->
+            minVal = rowid
+            false
+        }
+        val lo = minVal ?: return null
+        var cur = info.entry.rootPage
+        var depth = 0
+        var hi: Long? = null
+        while (depth++ < 64) {
+            val data = page(cur)
+            val h = headerOffset(cur)
+            val type = data[h].toInt() and 0xFF
+            val cellCount = u16(data, h + 3)
+            if (type == 0x0D) {
+                if (cellCount > 0) {
+                    var off = u16(data, h + 8 + (cellCount - 1) * 2)
+                    val payloadSize = varint(data, off)
+                    off += payloadSize.length
+                    hi = varint(data, off).value
+                }
+                break
+            }
+            require(type == 0x05) { "Unexpected page type $type" }
+            cur = u32(data, h + 8)
+        }
+        return hi?.let { lo to it }
     }
 }
 
@@ -704,7 +1258,8 @@ class SqliteConnection(private val reader: SqliteReader) : SqliteDbConnection {
     private val objectType = Regex("""(?is)^\s*SELECT\s+type\s+FROM\s+sqlite_master\s+WHERE\s+name\s*=\s*\?.*$""")
     private val tableInfo = Regex("""(?is)^\s*PRAGMA\s+table_info\s*\(\s*$identifier\s*\)\s*;?\s*$""")
     private val countAll = Regex("""(?is)^\s*SELECT\s+COUNT\(\*\)\s+FROM\s+$identifier\s*;?\s*$""")
-    private val selectRowid = Regex("""(?is)^\s*SELECT\s+\*\s+FROM\s+$identifier\s+WHERE\s+_rowid_\s*>=\s*(-?\d+)\s+LIMIT\s+(\d+)\s*;?\s*$""")
+    private val minMaxRowid = Regex("""(?is)^\s*SELECT\s+MIN\(_rowid_\)\s*,\s*MAX\(_rowid_\)\s+FROM\s+$identifier\s*;?\s*$""")
+    private val selectRowid = Regex("""(?is)^\s*SELECT\s+\*\s+FROM\s+$identifier\s+WHERE\s+_rowid_\s*>=\s*(-?\d+)\s+LIMIT\s+(\d+)(?:\s+OFFSET\s+(\d+))?\s*;?\s*$""")
     private val selectLimitOffset = Regex("""(?is)^\s*SELECT\s+\*\s+FROM\s+$identifier\s+LIMIT\s+(\d+)(?:\s+OFFSET\s+(\d+))?\s*;?\s*$""")
 
     override fun execSQL(sql: String) {
@@ -744,12 +1299,25 @@ class SqliteConnection(private val reader: SqliteReader) : SqliteDbConnection {
         countAll.matchEntire(sql)?.let { m ->
             return SqliteTableCursor(arrayOf("COUNT(*)"), listOf(arrayOf<Any?>(reader.countRows(objectName(m.groupValues[1])))))
         }
+        minMaxRowid.matchEntire(sql)?.let { m ->
+            val name = objectName(m.groupValues[1])
+            val info = reader.tableInfo(name)
+            if (info.withoutRowid || info.entry.type != "table") {
+                throw UnsupportedOperationException("no such column: _rowid_")
+            }
+            val bounds = reader.minMaxRowid(name)
+            val row = if (bounds != null) arrayOf<Any?>(bounds.first, bounds.second) else arrayOf<Any?>(null, null)
+            return SqliteTableCursor(arrayOf("MIN(_rowid_)", "MAX(_rowid_)"), listOf(row))
+        }
         selectRowid.matchEntire(sql)?.let { m ->
             val name = objectName(m.groupValues[1])
             val info = reader.tableInfo(name)
             if (info.withoutRowid) throw UnsupportedOperationException("no such column: _rowid_")
-            val rows = reader.scanRows(name, 0, m.groupValues[3].toInt(), minRowid = m.groupValues[2].toLong())
-            return SqliteTableCursor(columnsOf(name), rows.map { it.values })
+            val minId = m.groupValues[2].toLong()
+            val limit = m.groupValues[3].toInt()
+            val extraOffset = m.groupValues[4].toLongOrNull() ?: 0L
+            val fetched = reader.scanRows(name, extraOffset, limit, minRowid = minId)
+            return SqliteTableCursor(columnsOf(name), fetched.map { it.values })
         }
         selectLimitOffset.matchEntire(sql)?.let { m ->
             val name = objectName(m.groupValues[1])

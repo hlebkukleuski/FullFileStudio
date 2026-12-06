@@ -311,10 +311,10 @@ class BuiltIn3dMeshSession(
                 }
             }
         } catch (e: Exception) {
-            lastErrorMsg = "Ошибка разбора 3D/CAD модели: ${e.localizedMessage}"
+            lastErrorMsg = "3D/CAD model parse error: ${e.localizedMessage}"
         }
         if (vertexCount == 0 && previewBitmap == null && lastErrorMsg == null) {
-            lastErrorMsg = "Модель $modelType пуста, повреждена или не содержит поддерживаемой геометрии."
+            lastErrorMsg = "3D/CAD model ($modelType) is empty, corrupted, or contains no supported geometry."
         }
     }
 
@@ -749,7 +749,7 @@ class BuiltIn3dMeshSession(
                         if (r <= 0) break
                         total += r
                         if (total > 16 * 1024 * 1024 && (total / compLen) > 150) {
-                            throw SecurityException("Превышен безопасный коэффициент сжатия GZIP.")
+                            throw SecurityException("GZIP decompression ratio limit exceeded.")
                         }
                         bos.write(tmp, 0, r)
                     }
@@ -978,7 +978,7 @@ class BuiltIn3dMeshSession(
                                 entryRead += r
                                 totalUnpacked += r
                                 if (totalUnpacked > 48 * 1024 * 1024L && (totalUnpacked / compContainerLen) > 150L) {
-                                    throw SecurityException("Превышен безопасный коэффициент сжатия USDZ.")
+                                    throw SecurityException("USDZ decompression ratio limit exceeded.")
                                 }
                             }
                             val entryBytes = bos.toByteArray()
@@ -1235,7 +1235,7 @@ class BuiltIn3dMeshSession(
                                 entryRead += r
                                 totalUnpacked += r
                                 if (totalUnpacked > 48 * 1024 * 1024L && totalUnpacked / fileSize > 150L) {
-                                    throw SecurityException("Превышен безопасный коэффициент сжатия 3MF.")
+                                    throw SecurityException("3MF decompression ratio limit exceeded.")
                                 }
                             }
                             if (isRels) rels = bos.toByteArray() else models[entry.name] = bos.toByteArray()
@@ -2008,6 +2008,6 @@ class BuiltIn3dMeshSession(
 }
 
 /**
- * Clean-Room parser for Microsoft OneNote (`.one`) revision store files based on the open
+ * Native parser for Microsoft OneNote (`.one`) revision store files based on the open
  * `[MS-ONE]` and `[MS-ONESTORE]` specifications published under the Microsoft Open Specifications Promise (OSP).
  */

@@ -1,0 +1,41 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "ratings": {
+      ".read": true,
+      "$uid": {
+        ".write": "auth != null && auth.uid === $uid && newData.exists() && (!data.exists() || data.child('updatedAt').val() < now - 10000)",
+        ".validate": "newData.hasChildren(['stars', 'version', 'updatedAt'])",
+        "stars": {
+          ".validate": "newData.isNumber() && newData.val() % 1 === 0 && newData.val() >= 1 && newData.val() <= 5"
+        },
+        "version": {
+          ".validate": "newData.isString() && newData.val().length <= 32"
+        },
+        "updatedAt": {
+          ".validate": "newData.val() === now"
+        },
+        "$other": {
+          ".validate": false
+        }
+      }
+    },
+    "sponsors": {
+      ".read": true,
+      "$uid": {
+        ".write": "auth != null && auth.uid === $uid && (!newData.exists() || !data.exists() || data.child('since').val() < now - 60000)",
+        ".validate": "newData.hasChildren(['name', 'since'])",
+        "name": {
+          ".validate": "newData.isString() && newData.val().length >= 2 && newData.val().length <= 32 && (newData.val().matches(/^[0-9 _'A-Za-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u017F-]+$/) || newData.val().matches(/^[0-9 _'\u0400-\u0481\u048A-\u04FF-]+$/) || newData.val().matches(/^[0-9 _'\u4E00-\u9FFF-]+$/)) && newData.val().matches(/[A-Za-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u017F\u0400-\u0481\u048A-\u04FF\u4E00-\u9FFF]/) && !newData.val().beginsWith(' ') && !newData.val().endsWith(' ') && !newData.val().contains('  ') && !newData.val().toLowerCase().contains('http') && !newData.val().toLowerCase().contains('www')"
+        },
+        "since": {
+          ".validate": "newData.val() === now"
+        },
+        "$other": {
+          ".validate": false
+        }
+      }
+    }
+  }
+}

@@ -1,9 +1,9 @@
 # FullFileStudio — Third-Party Open Source Notices & Licenses
 
 FullFileStudio is free software licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)**.
-See [LICENSE](LICENSE) for the full license text and [LICENSING.md](LICENSING.md) for dual-licensing terms governing the clean-room modules. The complete Corresponding Source code is publicly available at [https://github.com/hlebkukleuski/FullFileStudio](https://github.com/hlebkukleuski/FullFileStudio).
+See [LICENSE](LICENSE) for the full license text and [LICENSING.md](LICENSING.md) for dual-licensing terms governing first-party code in the non-GPL modules. The complete Corresponding Source code is publicly available at [https://github.com/hlebkukleuski/FullFileStudio](https://github.com/hlebkukleuski/FullFileStudio).
 
-All verbatim third-party license texts and notices are bundled offline inside the APK under `app/src/main/assets/licenses/` and displayed in-app under **Settings → Open Source Licenses**.
+All verbatim third-party license texts and notices are bundled offline inside the APK under `app/src/main/assets/licenses/` and displayed in-app under **Settings → 3. Third-Party Licenses**.
 
 ---
 
@@ -24,6 +24,7 @@ All verbatim third-party license texts and notices are bundled offline inside th
 | **Kotlin, Coroutines, Serialization & JetBrains Annotations** | 2.4.21 / 1.11.0 / 1.7.3 / 23.0.0 | JetBrains s.r.o. | Apache-2.0 | `Apache-2.0.txt` |
 | **JSpecify Annotations** (`org.jspecify:jspecify`) | 1.0.0 | The JSpecify Authors | Apache-2.0 | `Apache-2.0.txt` |
 | **Gradle Wrapper** (build tool) | 9.8.1 | Gradle, Inc. | Apache-2.0 | `Apache-2.0.txt` |
+| **Material Design Icons** (vector path data embedded in `AppIcons.kt`) | — | Google LLC | Apache-2.0 | `Apache-2.0.txt` |
 
 ### Apache & TOST-1.0 NOTICE Reproductions
 - **PaddleOCR**: This product includes software developed at PaddlePaddle (`https://github.com/PaddlePaddle/PaddleOCR`). Models: PP-OCRv4 (`det/inference.onnx`, `rec/inference.onnx`), PP-OCRv5 (`rec/eslav_ppocrv5_rec.onnx`, `rec/latin_ppocrv5_rec.onnx`), and character dictionaries. These unmodified pre-trained weights are bundled as separate Apache-2.0 data assets alongside FullFileStudio's GPL-3.0 code (`scripts/prepare_paddleocr_onnx.py`).

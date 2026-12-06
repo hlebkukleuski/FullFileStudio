@@ -19,7 +19,6 @@ import java.nio.ByteBuffer
 import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets
 import me.hlebkukleuski.fullfilestudio.core.engine.DocumentSession
-import me.hlebkukleuski.fullfilestudio.core.engine.PackedTileKey
 import me.hlebkukleuski.fullfilestudio.core.security.ZeroCacheReadableSource
 
 class PlainTextSession(private val pfd: ParcelFileDescriptor) : DocumentSession {
@@ -123,7 +122,7 @@ class PlainTextSession(private val pfd: ParcelFileDescriptor) : DocumentSession 
             return
         }
         val cleanPageIndex = pageIndex and PAGE_INDEX_MASK
-        val zoom = (zoomPermille / 1000f).coerceIn(0.5f, 5f)
+        val zoom = (zoomPermille / 1000f).coerceIn(0.5f, 8.0f)
         val canvas = Canvas(bitmap)
         canvas.drawColor(if (isLightTheme) Color.rgb(250, 248, 242) else Color.rgb(0x14, 0x15, 0x1C))
         textPaint.color = if (isLightTheme) Color.rgb(30, 32, 38) else Color.rgb(0xEC, 0xEF, 0xF4)
@@ -146,9 +145,6 @@ class PlainTextSession(private val pfd: ParcelFileDescriptor) : DocumentSession 
         }
     }
 
-    override fun renderTile(key: PackedTileKey, bitmap: Bitmap) {
-        renderTile(key.zoom, key.x, key.y, 1000, bitmap)
-    }
 
     override fun search(query: String, startPage: Int): Long {
         if (query.isBlank()) return -1L

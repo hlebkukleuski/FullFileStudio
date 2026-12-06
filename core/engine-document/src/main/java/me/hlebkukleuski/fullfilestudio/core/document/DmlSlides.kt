@@ -137,6 +137,95 @@ class DmlPresentation(val pkg: DmlPackage) {
         return sb.toString()
     }
 
+    fun slideTextWithBoxes(index: Int): String {
+        val slide = slides.getOrNull(index) ?: return ""
+        val sw = slideWidth.toFloat().coerceAtLeast(1f)
+        val sh = slideHeight.toFloat().coerceAtLeast(1f)
+        val sb = StringBuilder()
+        fun emitBoxedText(raw: String, x: Float, y: Float, w: Float, h: Float) {
+            val lines = raw.lines().map { it.trim() }.filter { it.isNotEmpty() }
+            if (lines.isEmpty()) return
+            val nl = (x / sw).coerceIn(0f, 0.99f)
+            val nt = (y / sh).coerceIn(0f, 0.99f)
+            val nr = ((x + w) / sw).coerceIn(nl + 0.005f, 1f)
+            val nb = ((y + h) / sh).coerceIn(nt + 0.005f, 1f)
+            val stepH = (nb - nt) / lines.size.coerceAtLeast(1)
+            for ((i, line) in lines.withIndex()) {
+                val lt = nt + i * stepH
+                val lb = (lt + stepH).coerceIn(lt + 0.004f, 1f)
+                sb.append(String.format(Locale.US, "[PDF_BOX:%.4f,%.4f,%.4f,%.4f]%s\n", nl, lt, nr, lb, line))
+            }
+        }
+        fun walk(node: DmlNode?, depth: Int, ox: Float, oy: Float, sx: Float, sy: Float) {
+            if (node == null || depth > 32) return
+            for (c in node.children) {
+                when (c.name) {
+                    "sp" -> {
+                        if (c.path("nvSpPr", "cNvPr")?.bool("hidden") == true) continue
+                        val t = paragraphsText(c.child("txBody")).trim()
+                        if (t.isEmpty()) continue
+                        val xf = c.path("spPr", "xfrm")
+                        val off = xf?.child("off")
+                        val ext = xf?.child("ext")
+                        if (off != null && ext != null) {
+                            val x = ox + (off.long("x") ?: 0L).toFloat() * sx
+                            val y = oy + (off.long("y") ?: 0L).toFloat() * sy
+                            val w = (ext.long("cx") ?: 0L).toFloat() * sx
+                            val h = (ext.long("cy") ?: 0L).toFloat() * sy
+                            if (w > 0f && h > 0f) {
+                                emitBoxedText(t, x, y, w, h)
+                            } else {
+                                sb.append(t).append('\n')
+                            }
+                        } else {
+                            sb.append(t).append('\n')
+                        }
+                    }
+                    "grpSp" -> {
+                        val xf = c.path("grpSpPr", "xfrm")
+                        val off = xf?.child("off")
+                        val ext = xf?.child("ext")
+                        val chOff = xf?.child("chOff")
+                        val chExt = xf?.child("chExt")
+                        val cx = (off?.long("x") ?: 0L).toFloat()
+                        val cy = (off?.long("y") ?: 0L).toFloat()
+                        val cw = (ext?.long("cx") ?: 0L).toFloat()
+                        val ch = (ext?.long("cy") ?: 0L).toFloat()
+                        val csx = if (cw > 0f && (chExt?.long("cx") ?: 0L) > 0L) cw / chExt!!.long("cx")!!.toFloat() else 1f
+                        val csy = if (ch > 0f && (chExt?.long("cy") ?: 0L) > 0L) ch / chExt!!.long("cy")!!.toFloat() else 1f
+                        val cox = ox + (cx - (chOff?.long("x") ?: 0L).toFloat() * csx) * sx
+                        val coy = oy + (cy - (chOff?.long("y") ?: 0L).toFloat() * csy) * sy
+                        walk(c, depth + 1, cox, coy, sx * csx, sy * csy)
+                    }
+                    "graphicFrame" -> {
+                        val tbl = c.path("graphic", "graphicData", "tbl") ?: continue
+                        val xf = c.child("xfrm")
+                        val gx = ox + (xf?.child("off")?.long("x") ?: 0L).toFloat() * sx
+                        val gy = oy + (xf?.child("off")?.long("y") ?: 0L).toFloat() * sy
+                        val gw = (xf?.child("ext")?.long("cx") ?: 0L).toFloat() * sx
+                        val gh = (xf?.child("ext")?.long("cy") ?: 0L).toFloat() * sy
+                        val rows = tbl.all("tr")
+                        val rCount = rows.size.coerceAtLeast(1)
+                        val rH = if (gh > 0f) gh / rCount else 0f
+                        for ((rIdx, tr) in rows.withIndex()) {
+                            val cells = tr.all("tc").map { paragraphsText(it.child("txBody")).replace('\n', ' ').trim() }
+                            if (cells.any { it.isNotEmpty() }) {
+                                val line = cells.joinToString("\t")
+                                if (gw > 0f && rH > 0f) {
+                                    emitBoxedText(line, gx, gy + rIdx * rH, gw, rH)
+                                } else {
+                                    sb.append(line).append('\n')
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        walk(slide.spTree, 0, 0f, 0f, 1f, 1f)
+        return sb.toString().trim()
+    }
+
     fun slideText(index: Int): String {
         val slide = slides.getOrNull(index) ?: return ""
         val sb = StringBuilder()

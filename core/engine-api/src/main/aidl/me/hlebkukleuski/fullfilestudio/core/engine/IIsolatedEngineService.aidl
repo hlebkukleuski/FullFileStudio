@@ -23,17 +23,22 @@ import me.hlebkukleuski.fullfilestudio.core.engine.ISessionStateCallback;
 
 interface IIsolatedEngineService {
     int openSession(in ParcelFileDescriptor pfd, String extension);
+    SharedMemory acquireTileArena(int sessionId, boolean regionChannel, int minSlotBytes);
+    int renderTileToArena(int sessionId, int pageIndex, int tileX, int tileY, int zoomPermille, int width, int height);
+    int renderRegionTileToArena(int sessionId, int pageIndex, int tileCenterX, int tileCenterY, int referenceWidth, int referenceHeight, int zoomPermille, int tileWidth, int tileHeight);
     boolean renderTile(int sessionId, int pageIndex, int tileX, int tileY, int zoomPermille, int width, int height, in SharedMemory sharedMemory);
+    boolean renderRegionTile(int sessionId, int pageIndex, int tileCenterX, int tileCenterY, int referenceWidth, int referenceHeight, int zoomPermille, int tileWidth, int tileHeight, in SharedMemory sharedMemory);
+    void configureRenderOptions(int sessionId, boolean isLightTheme, int localeOrdinal, int slideAnimationStep, int illustrationOnlyIndex);
     long search(int sessionId, String query, int startPage);
     void closeSession(int sessionId);
     int getPageCount(int sessionId);
     boolean is3dSession(int sessionId);
-    SharedMemory exportMeshScene(int sessionId);
+    int getMeshSceneEncodedSize(int sessionId);
+    boolean exportMeshScene(int sessionId, in SharedMemory sharedMemory);
     String getPageText(int sessionId, int pageIndex);
     float getDocumentWidth(int sessionId);
     float getDocumentHeight(int sessionId);
 
-    // State & Structured Error Reporting
     void registerSessionStateCallback(int sessionId, ISessionStateCallback callback);
     long getStateVersion(int sessionId);
     String getLastError(int sessionId);
@@ -41,12 +46,10 @@ interface IIsolatedEngineService {
     boolean provideResource(int sessionId, String name, in ParcelFileDescriptor pfd);
     boolean applyProvidedResources(int sessionId);
 
-    // Archive Support
     boolean isArchiveSession(int sessionId);
     String[] getArchiveEntries(int sessionId);
     ParcelFileDescriptor openVirtualFile(int sessionId, String entryPath);
 
-    // Spreadsheet & Database Support
     String[] getSheetNames(int sessionId);
     int getActiveSheetIndex(int sessionId);
     void setActiveSheetIndex(int sessionId, int index);
@@ -56,4 +59,9 @@ interface IIsolatedEngineService {
     float[] getRowHeights(int sessionId);
     int openSessionWithPassword(in ParcelFileDescriptor pfd, String extension, String password);
     boolean isCopyRestricted(int sessionId);
+    String getResolvedExtension(int sessionId);
+    String probeMediaFile(in ParcelFileDescriptor pfd, String extensionHint);
+    SharedMemory parseAviIndexIsolated(in ParcelFileDescriptor pfd);
+    SharedMemory extractSubtitlesIsolated(in ParcelFileDescriptor pfd, String extensionHint);
+    SharedMemory parseExternalSubtitlesIsolated(in ParcelFileDescriptor pfd, String nameHint);
 }

@@ -387,4 +387,22 @@ class WordDocEngineTest {
         val rel = (dots.x - 72f) / cw
         assertEquals(Math.round(rel).toFloat(), rel, 0.05f)
     }
+
+    @Test
+    fun wordPagedDocumentPreservesPageTextWhilePageTextWithBoxesEmitsNormalizedBoxes() {
+        val (w, t, d) = streams("Lists")
+        val paged = WordPagedDocument.open(w, t, d)!!
+        val plain = paged.pageText(0)
+        assertTrue(plain.contains("Unordered list 1"))
+        assertFalse("pageText() must remain plain text without coordinate tags", plain.contains("[PDF_BOX:"))
+
+        val boxed = paged.pageTextWithBoxes(0)
+        assertTrue("pageTextWithBoxes() must emit [PDF_BOX:...] tags", boxed.contains("[PDF_BOX:"))
+        assertTrue(boxed.contains("Unordered list 1"))
+        val tagRegex = Regex("""\[PDF_BOX:(\d\.\d{4}),(\d\.\d{4}),(\d\.\d{4}),(\d\.\d{4})\]""")
+        val firstTag = tagRegex.find(boxed)
+        assertNotNull(firstTag)
+        val (l, tp, r, b) = firstTag!!.destructured.toList().map { it.toFloat() }
+        assertTrue("Normalized box bounds invalid: $l,$tp,$r,$b", l in 0f..1f && tp in 0f..1f && r > l && b > tp && r <= 1f && b <= 1f)
+    }
 }

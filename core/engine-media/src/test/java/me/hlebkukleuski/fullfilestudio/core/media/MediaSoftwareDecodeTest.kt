@@ -17,7 +17,11 @@
 
 package me.hlebkukleuski.fullfilestudio.core.media
 
+import java.nio.ByteBuffer
+import me.hlebkukleuski.fullfilestudio.core.engine.DetectedFormat
+import me.hlebkukleuski.fullfilestudio.core.engine.FileSignatureDetector
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -142,5 +146,46 @@ class MediaSoftwareDecodeTest {
         assertNotNull(srt)
         assertEquals("a", srt!!.textAt(1_000))
         assertNull(srt.textAt(9_000))
+    }
+
+    @Test
+    fun utf16LeBomAndTypeScriptTextNotMisdetectedAsMediaWhileMpegTsSynchronizes() {
+        val utf16LeBomDoc = byteArrayOf(
+            0xFF.toByte(), 0xFE.toByte(),
+            'H'.code.toByte(), 0x00,
+            'i'.code.toByte(), 0x00,
+            '!'.code.toByte(), 0x00
+        )
+        assertNotEquals(
+            "UTF-16LE BOM 0xFF 0xFE must never trigger MP3 frame-sync misdetection",
+            DetectedFormat.MP3,
+            FileSignatureDetector.resolveFormat(ByteBuffer.wrap(utf16LeBomDoc), "txt", utf16LeBomDoc.size.toLong())
+        )
+        assertNotEquals(
+            "UTF-16LE BOM 0xFF 0xFE with no extension hint must never trigger MP3 frame-sync misdetection",
+            DetectedFormat.MP3,
+            FileSignatureDetector.resolveFormat(ByteBuffer.wrap(utf16LeBomDoc), "", utf16LeBomDoc.size.toLong())
+        )
+        assertNotEquals(
+            "UTF-16LE BOM 0xFF 0xFE with .bin extension must never trigger MP3 frame-sync misdetection",
+            DetectedFormat.MP3,
+            FileSignatureDetector.resolveFormat(ByteBuffer.wrap(utf16LeBomDoc), "bin", utf16LeBomDoc.size.toLong())
+        )
+
+        val tsText = "export interface User { id: number; name: string; }\n".toByteArray(Charsets.UTF_8)
+        assertNotEquals(
+            "Plain .ts TypeScript source must not be classified as MPEG-TS video",
+            DetectedFormat.MP4,
+            FileSignatureDetector.resolveFormat(ByteBuffer.wrap(tsText), "ts", tsText.size.toLong())
+        )
+
+        val mpegTs = ByteArray(188 * 3)
+        mpegTs[0] = 0x47
+        mpegTs[188] = 0x47
+        mpegTs[376] = 0x47
+        assertEquals(
+            DetectedFormat.MP4,
+            FileSignatureDetector.resolveFormat(ByteBuffer.wrap(mpegTs), "ts", mpegTs.size.toLong())
+        )
     }
 }

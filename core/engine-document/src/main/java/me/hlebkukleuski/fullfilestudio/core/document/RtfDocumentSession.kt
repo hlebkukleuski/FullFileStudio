@@ -509,7 +509,7 @@ class RtfDocumentSession(private val pfd: ParcelFileDescriptor) : DocumentSessio
         } else {
             cleanIdx
         }
-        val zoom = (zoomPermille / 1000f).coerceIn(0.5f, 5f)
+        val zoom = (zoomPermille / 1000f).coerceIn(0.5f, 8.0f)
         val canvas = Canvas(bitmap)
 
         EbookTextSession.renderRichDocumentPageToCanvas(

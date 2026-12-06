@@ -65,6 +65,17 @@ class Gles30MeshRenderer {
     private var normalSamplerHandle = 0
     private var uploadedStamp = 0L
     private var uploadedNormalTextures: IntArray? = null
+    private var cachedPolyColors: IntArray? = null
+    private var cachedVertexColors: IntArray? = null
+    private var cachedUvs: FloatArray? = null
+    private var cachedTriTextures: IntArray? = null
+    private var cachedSlotPoly = IntArray(0)
+    private var cachedBucket = IntArray(0)
+    private var cachedNormals = FloatArray(0)
+    private var cachedChunkFloats = FloatArray(0)
+    private var cachedChunkByteBuf: ByteBuffer? = null
+    private var allocatedTriVboFloats = 0
+    private var allocatedLineVboFloats = 0
 
     private val mvpMatrix = FloatArray(16)
     private val mvMatrix = FloatArray(16)
@@ -189,102 +200,180 @@ class Gles30MeshRenderer {
         val defaultWireColor = if (isLightTheme) Color.rgb(0, 121, 107) else Color.rgb(0, 230, 118)
 
         val totalPolys = vertexCount / 9
-        val normals = FloatArray(totalPolys * 3)
-        val bucket = IntArray(totalPolys)
         val texCount = textures.size
-        val bucketSizes = HashMap<Int, Int>()
+
+        val reuseTopology = vertexCount == uploadedSourceCount &&
+            isLightTheme == uploadedIsLightTheme &&
+            textures === uploadedTextures &&
+            polyColors === cachedPolyColors &&
+            vertexColors === cachedVertexColors &&
+            uvs === cachedUvs &&
+            triTextures === cachedTriTextures &&
+            triNormalTextures === uploadedNormalTextures &&
+            cachedBucket.size == totalPolys
+
+        if (cachedNormals.size < totalPolys * 3) {
+            cachedNormals = FloatArray(totalPolys * 3)
+        }
+        val normals = cachedNormals
+
+        val bucket: IntArray
+        val slotPoly: IntArray
+        val totalTris: Int
         var lineVerts = 0
 
-        fun texOf(p: Int): Int {
-            if (uvs == null || triTextures == null || p >= triTextures.size) return -1
-            val t = triTextures[p]
-            return if (t in 0 until texCount && !textures[t].isRecycled) t else -1
-        }
-
-        fun normalTexOf(p: Int): Int {
-            if (uvs == null || triNormalTextures == null || p >= triNormalTextures.size) return -1
-            val t = triNormalTextures[p]
-            return if (t in 0 until texCount && !textures[t].isRecycled) t else -1
-        }
-
-        for (p in 0 until totalPolys) {
-            val b0 = p * 9
-            if (b0 + 8 >= vertices.size) {
-                bucket[p] = -1
-                continue
-            }
-            val ux = vertices[b0 + 3] - vertices[b0]
-            val uy = vertices[b0 + 4] - vertices[b0 + 1]
-            val uz = vertices[b0 + 5] - vertices[b0 + 2]
-            val vx = vertices[b0 + 6] - vertices[b0]
-            val vy = vertices[b0 + 7] - vertices[b0 + 1]
-            val vz = vertices[b0 + 8] - vertices[b0 + 2]
-            val crX = uy * vz - uz * vy
-            val crY = uz * vx - ux * vz
-            val crZ = ux * vy - uy * vx
-            val len = sqrt(crX * crX + crY * crY + crZ * crZ)
-            val isLine = vertices[b0 + 6] == vertices[b0] && vertices[b0 + 7] == vertices[b0 + 1] && vertices[b0 + 8] == vertices[b0 + 2]
-            if (isLine) {
-                bucket[p] = -1
-                lineVerts += 2
-                continue
-            }
-            if (len <= 0f) {
-                bucket[p] = -2
-                continue
-            }
-            normals[p * 3] = crX / len
-            normals[p * 3 + 1] = crY / len
-            normals[p * 3 + 2] = crZ / len
-            val tex = texOf(p)
-            var translucent = tex >= 0 && textureTranslucent[tex]
-            if (!translucent) {
-                val color = if (p < polyColors.size && polyColors[p] != 0) polyColors[p] else defaultTriColor
-                translucent = Color.alpha(color) < 250
-                if (!translucent && vertexColors != null) {
-                    for (k in 0 until 3) {
-                        val c = vertexColors.getOrElse(p * 3 + k) { 0 }
-                        if (c != 0 && Color.alpha(c) < 250) translucent = true
-                    }
+        if (reuseTopology) {
+            bucket = cachedBucket
+            slotPoly = cachedSlotPoly
+            totalTris = slotPoly.size
+            for (p in 0 until totalPolys) {
+                val b = bucket[p]
+                if (b == -1) {
+                    lineVerts += 2
+                    continue
+                }
+                if (b < 0) continue
+                val b0 = p * 9
+                if (b0 + 8 >= vertices.size) continue
+                val ux = vertices[b0 + 3] - vertices[b0]
+                val uy = vertices[b0 + 4] - vertices[b0 + 1]
+                val uz = vertices[b0 + 5] - vertices[b0 + 2]
+                val vx = vertices[b0 + 6] - vertices[b0]
+                val vy = vertices[b0 + 7] - vertices[b0 + 1]
+                val vz = vertices[b0 + 8] - vertices[b0 + 2]
+                val crX = uy * vz - uz * vy
+                val crY = uz * vx - ux * vz
+                val crZ = ux * vy - uy * vx
+                val len = sqrt(crX * crX + crY * crY + crZ * crZ)
+                if (len > 0f) {
+                    normals[p * 3] = crX / len
+                    normals[p * 3 + 1] = crY / len
+                    normals[p * 3 + 2] = crZ / len
                 }
             }
-            val b = ((tex + 1) * (texCount + 1) + (normalTexOf(p) + 1)) * 2 + (if (translucent) 1 else 0)
-            bucket[p] = b
-            bucketSizes[b] = (bucketSizes[b] ?: 0) + 1
-        }
+        } else {
+            bucket = IntArray(totalPolys)
+            val bucketSizes = HashMap<Int, Int>()
 
-        val order = bucketSizes.keys.sortedWith(compareBy({ it % 2 }, { it }))
-        val starts = HashMap<Int, Int>()
-        var acc = 0
-        for (b in order) {
-            starts[b] = acc
-            acc += bucketSizes[b] ?: 0
-        }
-        val totalTris = acc
-        val ranges = ArrayList<DrawRange>()
-        var opaqueTris = 0
-        for (b in order) {
-            val combo = b / 2
-            ranges.add(DrawRange(combo / (texCount + 1) - 1, combo % (texCount + 1) - 1, (starts[b] ?: 0) * 3, (bucketSizes[b] ?: 0) * 3))
-            if (b % 2 == 0) opaqueTris += bucketSizes[b] ?: 0
+            fun texOf(p: Int): Int {
+                if (uvs == null || triTextures == null || p >= triTextures.size) return -1
+                val t = triTextures[p]
+                return if (t in 0 until texCount && !textures[t].isRecycled) t else -1
+            }
+
+            fun normalTexOf(p: Int): Int {
+                if (uvs == null || triNormalTextures == null || p >= triNormalTextures.size) return -1
+                val t = triNormalTextures[p]
+                return if (t in 0 until texCount && !textures[t].isRecycled) t else -1
+            }
+
+            for (p in 0 until totalPolys) {
+                val b0 = p * 9
+                if (b0 + 8 >= vertices.size) {
+                    bucket[p] = -1
+                    continue
+                }
+                val ux = vertices[b0 + 3] - vertices[b0]
+                val uy = vertices[b0 + 4] - vertices[b0 + 1]
+                val uz = vertices[b0 + 5] - vertices[b0 + 2]
+                val vx = vertices[b0 + 6] - vertices[b0]
+                val vy = vertices[b0 + 7] - vertices[b0 + 1]
+                val vz = vertices[b0 + 8] - vertices[b0 + 2]
+                val crX = uy * vz - uz * vy
+                val crY = uz * vx - ux * vz
+                val crZ = ux * vy - uy * vx
+                val len = sqrt(crX * crX + crY * crY + crZ * crZ)
+                val isLine = vertices[b0 + 6] == vertices[b0] && vertices[b0 + 7] == vertices[b0 + 1] && vertices[b0 + 8] == vertices[b0 + 2]
+                if (isLine) {
+                    bucket[p] = -1
+                    lineVerts += 2
+                    continue
+                }
+                if (len <= 0f) {
+                    bucket[p] = -2
+                    continue
+                }
+                normals[p * 3] = crX / len
+                normals[p * 3 + 1] = crY / len
+                normals[p * 3 + 2] = crZ / len
+                val tex = texOf(p)
+                var translucent = tex >= 0 && textureTranslucent[tex]
+                if (!translucent) {
+                    val color = if (p < polyColors.size && polyColors[p] != 0) polyColors[p] else defaultTriColor
+                    translucent = Color.alpha(color) < 250
+                    if (!translucent && vertexColors != null) {
+                        for (k in 0 until 3) {
+                            val c = vertexColors.getOrElse(p * 3 + k) { 0 }
+                            if (c != 0 && Color.alpha(c) < 250) translucent = true
+                        }
+                    }
+                }
+                val b = ((tex + 1) * (texCount + 1) + (normalTexOf(p) + 1)) * 2 + (if (translucent) 1 else 0)
+                bucket[p] = b
+                bucketSizes[b] = (bucketSizes[b] ?: 0) + 1
+            }
+
+            val order = bucketSizes.keys.sortedWith(compareBy({ it % 2 }, { it }))
+            val starts = HashMap<Int, Int>()
+            var acc = 0
+            for (b in order) {
+                starts[b] = acc
+                acc += bucketSizes[b] ?: 0
+            }
+            totalTris = acc
+            val ranges = ArrayList<DrawRange>(order.size)
+            var opaqueTris = 0
+            for (b in order) {
+                val combo = b / 2
+                ranges.add(DrawRange(combo / (texCount + 1) - 1, combo % (texCount + 1) - 1, (starts[b] ?: 0) * 3, (bucketSizes[b] ?: 0) * 3))
+                if (b % 2 == 0) opaqueTris += bucketSizes[b] ?: 0
+            }
+
+            slotPoly = IntArray(totalTris)
+            if (totalTris > 0) {
+                val cursor = HashMap(starts)
+                for (p in 0 until totalPolys) {
+                    val b = bucket[p]
+                    if (b < 0) continue
+                    val c = cursor[b] ?: continue
+                    slotPoly[c] = p
+                    cursor[b] = c + 1
+                }
+            }
+
+            triRanges = ranges
+            opaqueTriVertexCount = opaqueTris * 3
+            alphaTriVertexCount = (totalTris - opaqueTris) * 3
+            cachedBucket = bucket
+            cachedSlotPoly = slotPoly
+            cachedPolyColors = polyColors
+            cachedVertexColors = vertexColors
+            cachedUvs = uvs
+            cachedTriTextures = triTextures
         }
 
         if (totalTris > 0 && triVboId != 0) {
-            val slotPoly = IntArray(totalTris)
-            val cursor = HashMap(starts)
-            for (p in 0 until totalPolys) {
-                val b = bucket[p]
-                if (b < 0) continue
-                val c = cursor[b] ?: continue
-                slotPoly[c] = p
-                cursor[b] = c + 1
-            }
             val chunkTris = minOf(totalTris, UPLOAD_CHUNK_TRIS)
-            val floats = FloatArray(chunkTris * 3 * STRIDE_FLOATS)
-            val chunkBuf = ByteBuffer.allocateDirect(floats.size * 4).order(ByteOrder.nativeOrder())
+            val neededChunkFloats = chunkTris * 3 * STRIDE_FLOATS
+            if (cachedChunkFloats.size < neededChunkFloats) {
+                cachedChunkFloats = FloatArray(neededChunkFloats)
+            }
+            val floats = cachedChunkFloats
+            val existBuf = cachedChunkByteBuf
+            val chunkBuf = if (existBuf != null && existBuf.capacity() >= neededChunkFloats * 4) {
+                existBuf
+            } else {
+                ByteBuffer.allocateDirect(neededChunkFloats * 4).order(ByteOrder.nativeOrder()).also {
+                    cachedChunkByteBuf = it
+                }
+            }
             val chunkFloats = chunkBuf.asFloatBuffer()
+            val requiredVboFloats = totalTris * 3 * STRIDE_FLOATS
             GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, triVboId)
-            GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, totalTris * 3 * STRIDE_FLOATS * 4, null, GLES30.GL_STATIC_DRAW)
+            if (!reuseTopology || allocatedTriVboFloats < requiredVboFloats) {
+                GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, requiredVboFloats * 4, null, GLES30.GL_DYNAMIC_DRAW)
+                allocatedTriVboFloats = requiredVboFloats
+            }
             var slotStart = 0
             while (slotStart < totalTris) {
                 val count = minOf(chunkTris, totalTris - slotStart)
@@ -341,6 +430,7 @@ class Gles30MeshRenderer {
                 chunkFloats.clear()
                 chunkFloats.put(floats, 0, n)
                 chunkBuf.position(0)
+                chunkBuf.limit(n * 4)
                 GLES30.glBufferSubData(GLES30.GL_ARRAY_BUFFER, slotStart * 3 * STRIDE_FLOATS * 4, n * 4, chunkBuf)
                 slotStart += count
             }
@@ -371,16 +461,19 @@ class Gles30MeshRenderer {
                 }
             }
             lineVerts = o / STRIDE_FLOATS
-            val lineByteBuf = ByteBuffer.allocateDirect(lineVerts * STRIDE_FLOATS * 4).order(ByteOrder.nativeOrder())
-            lineByteBuf.asFloatBuffer().put(lineFloats, 0, lineVerts * STRIDE_FLOATS)
+            val reqLineFloats = lineVerts * STRIDE_FLOATS
+            val lineByteBuf = ByteBuffer.allocateDirect(reqLineFloats * 4).order(ByteOrder.nativeOrder())
+            lineByteBuf.asFloatBuffer().put(lineFloats, 0, reqLineFloats)
             GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, lineVboId)
-            GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, lineVerts * STRIDE_FLOATS * 4, lineByteBuf, GLES30.GL_STATIC_DRAW)
+            if (!reuseTopology || allocatedLineVboFloats < reqLineFloats) {
+                GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, reqLineFloats * 4, lineByteBuf, GLES30.GL_DYNAMIC_DRAW)
+                allocatedLineVboFloats = reqLineFloats
+            } else {
+                GLES30.glBufferSubData(GLES30.GL_ARRAY_BUFFER, 0, reqLineFloats * 4, lineByteBuf)
+            }
         }
 
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
-        triRanges = ranges
-        opaqueTriVertexCount = opaqueTris * 3
-        alphaTriVertexCount = (totalTris - opaqueTris) * 3
         lineVertexCount = lineVerts
         uploadedSourceArray = vertices
         uploadedSourceCount = vertexCount
@@ -532,6 +625,17 @@ class Gles30MeshRenderer {
         }
         uploadedSourceArray = null
         uploadedSourceCount = -1
+        cachedPolyColors = null
+        cachedVertexColors = null
+        cachedUvs = null
+        cachedTriTextures = null
+        cachedSlotPoly = IntArray(0)
+        cachedBucket = IntArray(0)
+        cachedNormals = FloatArray(0)
+        cachedChunkFloats = FloatArray(0)
+        cachedChunkByteBuf = null
+        allocatedTriVboFloats = 0
+        allocatedLineVboFloats = 0
         isCompiled = false
     }
 

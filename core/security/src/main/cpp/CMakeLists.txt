@@ -19,7 +19,7 @@ project("fullfilestudio_security")
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-set(COMMON_SECURITY_FLAGS "-O3 -flto=thin -fvisibility=hidden -ffunction-sections -fdata-sections -fsanitize=cfi -fstack-protector-strong -D_FORTIFY_SOURCE=3 -fno-exceptions -fno-rtti")
+set(COMMON_SECURITY_FLAGS "-Wall -Wextra -Werror -Wunused-function -Wunused-parameter -O3 -flto=thin -fvisibility=hidden -ffunction-sections -fdata-sections -fsanitize=cfi -fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3 -fno-exceptions -fno-rtti")
 
 if(ANDROID_ABI STREQUAL "arm64-v8a")
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${COMMON_SECURITY_FLAGS} -ffixed-x18 -fsanitize=shadow-call-stack")

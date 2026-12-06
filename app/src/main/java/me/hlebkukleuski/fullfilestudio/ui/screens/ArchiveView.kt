@@ -17,24 +17,34 @@
 
 package me.hlebkukleuski.fullfilestudio.ui.screens
 
+import me.hlebkukleuski.fullfilestudio.ui.settings.SettingsLauncherButton
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import me.hlebkukleuski.fullfilestudio.ui.icons.AppIcons
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -94,25 +104,41 @@ fun ArchiveView(
             .navigationBarsPadding()
     ) {
         TopAppBar(
+            modifier = Modifier.statusBarsPadding().displayCutoutPadding(),
             title = {
                 Text(
                     text = strings.archiveContentsTitle,
                     color = palette.primaryText,
-                    fontWeight = FontWeight.SemiBold
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             },
             navigationIcon = {
                 if (onBackClick != null) {
-                    TextButton(onClick = onBackClick) {
+                    TextButton(
+                        onClick = onBackClick,
+                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                    ) {
+                        Icon(
+                            imageVector = AppIcons.ArrowBack,
+                            contentDescription = strings.backButton,
+                            tint = palette.accent,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
                         Text(strings.backButton, color = palette.accent, fontWeight = FontWeight.Bold)
                     }
                 }
             },
             actions = {
                 if (onOpenSettingsClick != null) {
-                    TextButton(onClick = onOpenSettingsClick) {
-                        Text("⚙", color = palette.primaryText)
-                    }
+                    SettingsLauncherButton(
+                        onClick = onOpenSettingsClick,
+                        iconSize = 20.dp,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        outlinedWhenPlain = false
+                    )
                 }
             },
             colors = TopAppBarDefaults.topAppBarColors(containerColor = palette.surface)

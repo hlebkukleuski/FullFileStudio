@@ -27,17 +27,7 @@ internal class ColladaParser(private val root: Element, private val out: GltfOut
 
     companion object {
         fun parse(bytes: ByteArray): Element? {
-            val f = javax.xml.parsers.DocumentBuilderFactory.newInstance()
-            try {
-                f.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
-            } catch (_: Throwable) {}
-            try {
-                f.setFeature("http://xml.org/sax/features/external-general-entities", false)
-                f.setFeature("http://xml.org/sax/features/external-parameter-entities", false)
-            } catch (_: Throwable) {}
-            f.isExpandEntityReferences = false
-            f.isNamespaceAware = false
-            val doc = f.newDocumentBuilder().parse(java.io.ByteArrayInputStream(bytes))
+            val doc = me.hlebkukleuski.fullfilestudio.core.security.XmlSecurity.parseSecureDom(bytes, namespaceAware = false)
             return doc.documentElement?.takeIf { name(it) == "COLLADA" }
         }
 

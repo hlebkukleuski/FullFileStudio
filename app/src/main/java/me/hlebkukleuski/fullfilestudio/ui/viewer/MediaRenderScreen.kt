@@ -17,10 +17,30 @@
 
 package me.hlebkukleuski.fullfilestudio.ui.viewer
 
+import me.hlebkukleuski.fullfilestudio.ui.theme.LocalSupportState
+import androidx.compose.foundation.layout.widthIn
+import me.hlebkukleuski.fullfilestudio.ui.components.AdaptiveButtonLabel
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.runtime.SideEffect
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.runtime.rememberUpdatedState
+import android.content.ClipboardManager
+import android.content.ClipData
+import me.hlebkukleuski.fullfilestudio.ui.settings.SettingsLauncherButton
+import android.app.Activity
+import android.content.Context
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.graphics.SurfaceTexture
 import android.media.AudioFormat
-import android.provider.OpenableColumns
-import android.view.SurfaceHolder
-import android.view.SurfaceView
+import android.media.AudioManager
+import android.view.Surface
+import android.view.TextureView
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -37,7 +57,10 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.displayCutoutPadding
@@ -49,22 +72,26 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -72,192 +99,63 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
-import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import java.util.Locale
-import kotlin.math.floor
+import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import me.hlebkukleuski.fullfilestudio.core.engine.DocumentSession
 import me.hlebkukleuski.fullfilestudio.core.media.AudioQualitySpec
 import me.hlebkukleuski.fullfilestudio.core.media.MediaPlaybackSession
 import me.hlebkukleuski.fullfilestudio.data.settings.AppAudioQualityMode
 import me.hlebkukleuski.fullfilestudio.data.settings.AppLanguage
 import me.hlebkukleuski.fullfilestudio.service.MediaPlaybackController
+import me.hlebkukleuski.fullfilestudio.ui.icons.AppIcons
 import me.hlebkukleuski.fullfilestudio.ui.i18n.localizeEngineMessage
 import me.hlebkukleuski.fullfilestudio.ui.i18n.stringsForLanguage
 import me.hlebkukleuski.fullfilestudio.ui.settings.localizedAudioQualityAuto
 import me.hlebkukleuski.fullfilestudio.ui.settings.rememberActiveAudioDeviceCapabilities
-import me.hlebkukleuski.fullfilestudio.ui.theme.AppPalette
 import me.hlebkukleuski.fullfilestudio.ui.theme.LocalAppPalette
 import me.hlebkukleuski.fullfilestudio.ui.theme.LocalAppSettingsManager
 import me.hlebkukleuski.fullfilestudio.ui.theme.LocalAppStrings
 
-@Composable
-internal fun AnimationPlaybackBar(
-    duration: Float,
-    time: Float,
-    playing: Boolean,
-    clips: List<String>,
-    clip: Int,
-    onClip: (Int) -> Unit,
-    onToggle: () -> Unit,
-    onSeek: (Float) -> Unit
-) {
-    val palette = LocalAppPalette.current
-    val strings = LocalAppStrings.current
-    fun clock(t: Float): String {
-        val tenths = (t.coerceAtLeast(0f) * 10f).roundToInt()
-        val minutes = tenths / 600
-        val rest = tenths % 600
-        return String.format(Locale.ROOT, "%d:%02d.%d", minutes, rest / 10, rest % 10)
-    }
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Button(onClick = onToggle) {
-            Text(if (playing) strings.pauseMedia else strings.playMedia, fontSize = 14.sp)
-        }
-        Spacer(Modifier.width(8.dp))
-        Slider(
-            value = time.coerceIn(0f, duration),
-            onValueChange = onSeek,
-            valueRange = 0f..duration,
-            modifier = Modifier.weight(1f)
-        )
-        Spacer(Modifier.width(8.dp))
-        Text("${clock(time)} / ${clock(duration)}", color = palette.secondaryText, fontSize = 13.sp)
-        if (clips.size > 1) {
-            Spacer(Modifier.width(6.dp))
-            PlayerMenuButton(clips.getOrNull(clip)?.ifBlank { "#${clip + 1}" } ?: "#${clip + 1}", palette) { close ->
-                for ((i, name) in clips.withIndex()) {
-                    DropdownMenuItem(
-                        text = { Text((if (i == clip) "✓ " else "") + name.ifBlank { "#${i + 1}" }) },
-                        onClick = { onClip(i); close() }
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-internal fun MissingResourcesBanner(session: DocumentSession, trigger: Int, onApplied: () -> Unit) {
-    val palette = LocalAppPalette.current
-    val strings = LocalAppStrings.current
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var missing by remember(session) { mutableStateOf<List<String>>(emptyList()) }
-    var busy by remember(session) { mutableStateOf(false) }
-    LaunchedEffect(session, trigger) {
-        missing = withContext(Dispatchers.IO) { try { session.getMissingResources() } catch (_: Throwable) { emptyList() } }
-    }
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-        if (uris.isEmpty()) return@rememberLauncherForActivityResult
-        busy = true
-        scope.launch {
-            withContext(Dispatchers.IO) {
-                var any = false
-                for (u in uris) {
-                    val name = try {
-                        context.contentResolver.query(u, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-                            if (c.moveToFirst()) c.getString(0) else null
-                        }
-                    } catch (_: Throwable) { null } ?: u.lastPathSegment?.substringAfterLast('/') ?: continue
-                    try {
-                        context.contentResolver.openFileDescriptor(u, "r")?.use { pfd ->
-                            if (session.provideResource(name, pfd.fileDescriptor)) any = true
-                        }
-                    } catch (_: Throwable) {}
-                }
-                if (any) try { session.applyProvidedResources() } catch (_: Throwable) {}
-                missing = try { session.getMissingResources() } catch (_: Throwable) { emptyList() }
-                any
-            }.let { if (it) onApplied() }
-            busy = false
-        }
-    }
-    if (missing.isEmpty()) return
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(top = 8.dp)
-            .background(palette.background, RoundedCornerShape(10.dp))
-            .border(1.dp, palette.border, RoundedCornerShape(10.dp))
-            .padding(horizontal = 12.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(strings.missingResourcesTitle, color = palette.primaryText, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-            Text(
-                missing.take(6).joinToString(", ") { it.substringAfterLast('/') } + if (missing.size > 6) " …" else "",
-                color = palette.secondaryText,
-                fontSize = 12.sp,
-                maxLines = 2
-            )
-        }
-        Spacer(Modifier.width(8.dp))
-        OutlinedButton(enabled = !busy, onClick = { picker.launch(arrayOf("*/*")) }) {
-            Text(strings.attachResourcesButton, color = palette.primaryText, fontSize = 13.sp)
-        }
-    }
-}
-
-@Composable
-internal fun SubtitleOverlay(text: String, modifier: Modifier = Modifier, fontSize: TextUnit = 17.sp) {
-    Text(
-        text = text,
-        color = Color.White,
-        fontSize = fontSize,
-        textAlign = TextAlign.Center,
-        modifier = modifier
-            .background(Color(0xB3000000), RoundedCornerShape(6.dp))
-            .padding(horizontal = 10.dp, vertical = 4.dp)
-    )
-}
-
-@Composable
-internal fun PlayerMenuButton(label: String, palette: AppPalette, content: @Composable (close: () -> Unit) -> Unit) {
-    var open by remember { mutableStateOf(false) }
-    Box {
-        OutlinedButton(onClick = { open = true }, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
-            Text(label, color = palette.primaryText, fontSize = 13.sp, maxLines = 1)
-        }
-        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-            content { open = false }
-        }
-    }
-}
+private const val FRAME_OCR_SETTLE_MS = 450L
+private const val FRAME_OCR_CAPTURE_WIDTH = 1280
 
 @Composable
 fun MediaRenderScreen(
     session: MediaPlaybackSession,
     onOpenFileRequest: () -> Unit,
     onOpenSettingsRequest: () -> Unit = {},
+    onCopyFileRequest: (suspend () -> Boolean)? = null,
     modifier: Modifier
 ) {
     val palette = LocalAppPalette.current
@@ -284,6 +182,7 @@ fun MediaRenderScreen(
     val queue by controller.queue.collectAsState()
     val queueIndex by controller.index.collectAsState()
     val subtitle by controller.subtitleText.collectAsState()
+    val subtitleCues by controller.subtitleCues.collectAsState()
     val audioTracks by controller.audioTracks.collectAsState()
     val textTracks by controller.textTracks.collectAsState()
     val selectedAudio by controller.selectedAudio.collectAsState()
@@ -295,8 +194,10 @@ fun MediaRenderScreen(
     val subtitlePicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
-        if (uri != null && !controller.loadSubtitles(uri)) {
-            Toast.makeText(context, strings.mediaSubtitlesFailed, Toast.LENGTH_SHORT).show()
+        if (uri != null) {
+            controller.loadSubtitles(uri) { ok ->
+                if (!ok) Toast.makeText(context, strings.mediaSubtitlesFailed, Toast.LENGTH_SHORT).show()
+            }
         }
     }
     var showQueue by remember { mutableStateOf(false) }
@@ -322,7 +223,11 @@ fun MediaRenderScreen(
         val (liveRate, liveEnc) = liveOutputConfig
         if (liveRate > 0) {
             val rateKhz = if (liveRate % 1000 == 0) "${liveRate / 1000}" else String.format(Locale.US, "%.1f", liveRate / 1000.0)
-            val bitLabel = if (liveEnc == AudioFormat.ENCODING_PCM_FLOAT) "24-bit" else "16-bit"
+            val bitLabel = when (liveEnc) {
+                AudioFormat.ENCODING_PCM_32BIT -> "32-bit"
+                AudioFormat.ENCODING_PCM_FLOAT, AudioFormat.ENCODING_PCM_24BIT_PACKED -> "24-bit"
+                else -> "16-bit"
+            }
             "$rateKhz kHz / $bitLabel"
         } else {
             when (audioQualityMode) {
@@ -336,15 +241,22 @@ fun MediaRenderScreen(
 
     LaunchedEffect(strings, activeAudioDevice, effectiveAudioQualityText) {
         val devName = activeAudioDevice.getLocalizedDeviceName(strings)
-        val info = "${activeAudioDevice.deviceTypeIcon} $devName • $effectiveAudioQualityText"
+        val info = listOf(activeAudioDevice.deviceTypeIcon, devName, effectiveAudioQualityText)
+            .filter { it.isNotBlank() }
+            .joinToString(" • ")
         controller.metadataProvider = { x -> Triple(titleOf(x), artistOf(x), info) }
         controller.notifyState()
     }
 
     key(s) {
+        val view = LocalView.current
+        val uiScope = rememberCoroutineScope()
+        val isInPip = LocalIsInPictureInPicture.current
         var currentPosition by remember { mutableFloatStateOf(0f) }
         var duration by remember { mutableFloatStateOf(1f) }
         val isPrepared by s.isPrepared.collectAsState()
+        val hasVideo by s.hasVideoState.collectAsState()
+        val videoRotation by s.videoRotationDegrees.collectAsState()
         val playbackError by s.playbackError.collectAsState()
         val resolvedTitle = titleOf(s)
         val resolvedArtist = artistOf(s)
@@ -357,60 +269,352 @@ fun MediaRenderScreen(
         var videoOffset by remember { mutableStateOf(Offset.Zero) }
         var lastVideoTapMs by remember { mutableLongStateOf(0L) }
         var lastVideoTapPos by remember { mutableStateOf(Offset.Zero) }
+        var singleTapJob by remember { mutableStateOf<Job?>(null) }
+        var aspectMode by remember { mutableStateOf(VideoAspectMode.FIT) }
+        var showVideoHud by remember { mutableStateOf(true) }
+        var gestureIndicatorText by remember { mutableStateOf<String?>(null) }
+        var videoTextureView by remember { mutableStateOf<TextureView?>(null) }
+        val frameText = remember(s) { FrameTextSelectionState() }
+        val frameSelectionMenu = rememberSelectionActionMenu(strings)
+        val videoRootOffset = remember { mutableStateOf(Offset.Zero) }
+        val latestIsPlaying by rememberUpdatedState(isPlaying)
+        val haptic = LocalHapticFeedback.current
+        val clipboard = remember(context) { context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager }
+        val supportState = LocalSupportState.current
 
-        LaunchedEffect(isPrepared) {
-            if (isPrepared) {
-                try {
-                    duration = s.mediaPlayer.duration.toFloat().coerceAtLeast(1f)
-                    val vw = s.mediaPlayer.videoWidth
-                    val vh = s.mediaPlayer.videoHeight
-                    if (vw > 0 && vh > 0) videoAspectRatio = (vw.toFloat() / vh.toFloat()).coerceIn(0.2f, 5.0f)
-                    s.mediaPlayer.setOnVideoSizeChangedListener { _, w, h ->
-                        if (w > 0 && h > 0) videoAspectRatio = (w.toFloat() / h.toFloat()).coerceIn(0.2f, 5.0f)
+        fun showFrameSelectionMenu() {
+            val bounds = frameText.selectionBounds() ?: return
+            frameSelectionMenu.show(
+                rectInRoot = bounds.translate(videoRootOffset.value),
+                menuActions = SelectionMenuActions(
+                    selectedText = { frameText.selectedText() },
+                    onCopy = {
+                        val text = frameText.selectedText()
+                        if (text.isNotEmpty()) {
+                            clipboard?.setPrimaryClip(ClipData.newPlainText("Video Frame Text", text))
+                            Toast.makeText(context, "${strings.copyActionButton}: ${text.take(40)}", Toast.LENGTH_SHORT).show()
+                            supportState?.onLongTextRecognized(frameText.chars.size)
+                        }
+                        frameText.clearSelection()
+                    },
+                    onSelectAll = {
+                        frameText.selectAll()
+                        showFrameSelectionMenu()
                     }
-                } catch (_: Exception) {}
+                )
+            )
+        }
+
+        DisposableEffect(s) {
+            onDispose {
+                singleTapJob?.cancel()
+                try { s.mediaPlayer.setOnVideoSizeChangedListener(null) } catch (_: Exception) {}
             }
         }
 
-        LaunchedEffect(isPrepared, isPlaying, isDragging) {
-            while (isPrepared && !isDragging) {
+        DisposableEffect(view, hasVideo, isPlaying) {
+            view.keepScreenOn = hasVideo && isPlaying
+            onDispose {
+                view.keepScreenOn = false
+            }
+        }
+
+        LaunchedEffect(hasVideo, showVideoHud, isPlaying, isDragging, isInPip) {
+            if (hasVideo && showVideoHud && isPlaying && !isDragging && !isInPip) {
+                delay(3500L)
+                showVideoHud = false
+            }
+        }
+
+        LaunchedEffect(gestureIndicatorText) {
+            if (gestureIndicatorText != null) {
+                delay(1100L)
+                gestureIndicatorText = null
+            }
+        }
+
+        LaunchedEffect(s, isPrepared, videoRotation) {
+            if (isPrepared) {
                 try {
-                    currentPosition = s.mediaPlayer.currentPosition.toFloat()
-                    sliderPosition = currentPosition
+                    duration = s.mediaPlayer.duration.toFloat().coerceAtLeast(1f)
+                    val (dw, dh) = s.resolveDisplayVideoSize(s.mediaPlayer.videoWidth, s.mediaPlayer.videoHeight)
+                    if (dw > 0 && dh > 0) videoAspectRatio = (dw.toFloat() / dh.toFloat()).coerceIn(0.2f, 5.0f)
+                    s.mediaPlayer.setOnVideoSizeChangedListener { _, w, h ->
+                        val (rw, rh) = s.resolveDisplayVideoSize(w, h)
+                        if (rw > 0 && rh > 0) videoAspectRatio = (rw.toFloat() / rh.toFloat()).coerceIn(0.2f, 5.0f)
+                    }
                 } catch (_: Exception) {}
+            } else {
+                duration = 1f
+                currentPosition = 0f
+                sliderPosition = 0f
+            }
+        }
+
+        LaunchedEffect(s, isPrepared, isPlaying, isDragging) {
+            if (!isPrepared) {
+                currentPosition = 0f
+                sliderPosition = 0f
+                return@LaunchedEffect
+            }
+            while (isActive) {
+                if (!isDragging) {
+                    try {
+                        val pos = s.mediaPlayer.currentPosition.toFloat().coerceIn(0f, duration)
+                        currentPosition = pos
+                        sliderPosition = pos
+                    } catch (_: Exception) {}
+                }
                 if (!isPlaying) break
                 delay(250)
             }
         }
 
+        LaunchedEffect(s, isPlaying, hasVideo, isPrepared, videoTextureView, currentPosition, videoAspectRatio, isInPip) {
+            frameSelectionMenu.hide()
+            if (isPlaying || !hasVideo || !isPrepared || isInPip) {
+                frameText.clear()
+                frameText.isRecognizing = false
+                return@LaunchedEffect
+            }
+            frameText.clear()
+            delay(FRAME_OCR_SETTLE_MS)
+            val textureView = videoTextureView ?: return@LaunchedEffect
+            if (!textureView.isAvailable) return@LaunchedEffect
+            val captureWidth = FRAME_OCR_CAPTURE_WIDTH
+            val captureHeight = (captureWidth / videoAspectRatio.coerceIn(0.2f, 5f)).roundToInt().coerceIn(64, FRAME_OCR_CAPTURE_WIDTH * 3)
+            val frame = try { textureView.getBitmap(captureWidth, captureHeight) } catch (_: Throwable) { null } ?: return@LaunchedEffect
+            frameText.isRecognizing = true
+            try {
+                val chars = recognizeFrameChars(frame, currentLang.code, FRAME_OCR_DISPATCHER)
+                if (!latestIsPlaying) frameText.replaceChars(chars)
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+            } finally {
+                frameText.isRecognizing = false
+                if (!frame.isRecycled) frame.recycle()
+            }
+        }
 
-        Column(
-            modifier = modifier
-                .fillMaxSize()
-                .background(palette.background)
-                .statusBarsPadding()
-                .navigationBarsPadding()
-                .displayCutoutPadding()
-        ) {
-            Row(
+        val controlsVisible = !isInPip && (!hasVideo || showVideoHud)
+        val insetsModifier = if (isInPip) {
+            Modifier
+        } else {
+            Modifier.statusBarsPadding().navigationBarsPadding().displayCutoutPadding()
+        }
+
+        @Composable
+        fun RenderTopBar(overlay: Boolean) {
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(palette.surface)
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                    .background(if (overlay) palette.surface.copy(alpha = 0.88f) else palette.surface)
+                    .then(if (overlay) Modifier.statusBarsPadding().displayCutoutPadding() else Modifier)
             ) {
-                OutlinedButton(onClick = onOpenSettingsRequest) {
-                    Text("⚙", color = palette.primaryText)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        SettingsLauncherButton(
+                            onClick = onOpenSettingsRequest,
+                            shape = ButtonDefaults.outlinedShape
+                        )
+                        if (onCopyFileRequest != null) {
+                            OutlinedButton(
+                                onClick = {
+                                    uiScope.launch {
+                                        val ok = try { onCopyFileRequest() } catch (ce: kotlinx.coroutines.CancellationException) { throw ce } catch (_: Throwable) { false }
+                                        Toast.makeText(
+                                            context,
+                                            if (ok) strings.copiedFileMessage else strings.copyFileFailedMessage,
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                },
+                                modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            ) {
+                                Icon(
+                                    imageVector = AppIcons.ContentCopy,
+                                    contentDescription = strings.copyFileAction,
+                                    tint = palette.primaryText,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+                    Button(
+                        onClick = onOpenFileRequest,
+                        modifier = Modifier.widthIn(max = 200.dp).height(48.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp)
+                    ) {
+                        AdaptiveButtonLabel(strings.changeFileButton, color = LocalContentColor.current)
+                    }
                 }
-                Button(onClick = onOpenFileRequest) {
-                    Text(strings.changeFileButton)
+                HorizontalDivider(color = palette.border)
+            }
+        }
+
+        @OptIn(ExperimentalLayoutApi::class)
+        @Composable
+        fun RenderBottomControls(overlay: Boolean) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(if (overlay) palette.surface.copy(alpha = 0.88f) else palette.surface)
+                    .then(if (overlay) Modifier.navigationBarsPadding().displayCutoutPadding() else Modifier)
+            ) {
+                if (isPrepared) {
+                    Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
+                        Slider(
+                            value = sliderPosition.coerceIn(0f, duration),
+                            onValueChange = { pos -> isDragging = true; sliderPosition = pos },
+                            onValueChangeFinished = {
+                                isDragging = false
+                                currentPosition = sliderPosition
+                                controller.seekTo(sliderPosition.toLong())
+                            },
+                            valueRange = 0f..duration,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(formatTime(currentPosition.toInt()), color = palette.secondaryText, fontSize = 14.sp)
+                            Text(formatTime(duration.toInt()), color = palette.secondaryText, fontSize = 14.sp)
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedButton(
+                        enabled = isPrepared,
+                        onClick = { controller.previous() },
+                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                    ) {
+                        Icon(
+                            imageVector = AppIcons.SkipPrevious,
+                            contentDescription = strings.backButton,
+                            tint = palette.primaryText,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Button(
+                        enabled = isPrepared,
+                        onClick = { controller.toggle() },
+                        modifier = Modifier.sizeIn(minHeight = 48.dp)
+                    ) {
+                        if (isPrepared) {
+                            Icon(
+                                imageVector = if (isPlaying) AppIcons.Pause else AppIcons.Play,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                        }
+                        Text(
+                            text = if (!isPrepared) strings.preparingMedia else if (isPlaying) strings.pauseMedia else strings.playMedia,
+                            fontSize = 16.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    OutlinedButton(
+                        enabled = isPrepared && queueIndex < queue.size - 1,
+                        onClick = { controller.next() },
+                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                    ) {
+                        Icon(
+                            imageVector = AppIcons.SkipNext,
+                            contentDescription = strings.nextTrackAction,
+                            tint = palette.primaryText,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    PlayerMenuButton("${strings.mediaSpeed} ${formatSpeed(speed)}", palette) { close ->
+                        for (v in listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 1.75f, 2f)) {
+                            DropdownMenuItem(
+                                text = { Text(formatSpeed(v)) },
+                                leadingIcon = if (v == speed) {
+                                    { Icon(AppIcons.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                                } else null,
+                                onClick = { controller.setSpeed(v); close() }
+                            )
+                        }
+                    }
+                    if (audioTracks.size > 1) {
+                        PlayerMenuButton(strings.mediaAudioTrack, palette) { close ->
+                            for (t in audioTracks) {
+                                DropdownMenuItem(
+                                    text = { Text(t.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                    leadingIcon = if (t.id == selectedAudio) {
+                                        { Icon(AppIcons.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                                    } else null,
+                                    onClick = { controller.selectAudioTrack(t.id); close() }
+                                )
+                            }
+                        }
+                    }
+                    PlayerMenuButton(strings.mediaSubtitles, palette) { close ->
+                        DropdownMenuItem(
+                            text = { Text(strings.mediaSubtitlesOff) },
+                            leadingIcon = if (selectedText == -1) {
+                                { Icon(AppIcons.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                            } else null,
+                            onClick = { controller.selectTextTrack(-1); close() }
+                        )
+                        for (t in textTracks) {
+                            DropdownMenuItem(
+                                text = { Text(t.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                leadingIcon = if (t.id == selectedText) {
+                                    { Icon(AppIcons.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                                } else null,
+                                onClick = { controller.selectTextTrack(t.id); close() }
+                            )
+                        }
+                        DropdownMenuItem(
+                            text = { Text(strings.mediaLoadSubtitles) },
+                            onClick = { close(); subtitlePicker.launch(arrayOf("*/*")) }
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = { showQueue = true },
+                        modifier = Modifier.sizeIn(minHeight = 48.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Text("${strings.mediaQueue} ${queueIndex + 1}/${queue.size.coerceAtLeast(1)}", color = palette.primaryText, fontSize = 13.sp, maxLines = 1)
+                    }
                 }
             }
-            HorizontalDivider(color = palette.border)
+        }
 
-            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                if (playbackError != null) {
+        if (playbackError != null) {
+            Column(
+                modifier = modifier
+                    .fillMaxSize()
+                    .background(palette.background)
+                    .then(insetsModifier)
+            ) {
+                if (controlsVisible) RenderTopBar(overlay = false)
+                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                     val localizedErr = localizeEngineMessage(playbackError ?: "", currentLang)
                     Box(
                         modifier = Modifier
@@ -421,7 +625,10 @@ fun MediaRenderScreen(
                             .padding(24.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Column(
+                            modifier = Modifier.verticalScroll(rememberScrollState()),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
                             Text(
                                 text = strings.formatErrorBadge,
                                 color = palette.errorBadge,
@@ -441,280 +648,479 @@ fun MediaRenderScreen(
                             }
                         }
                     }
-                } else {
-                    Column(modifier = Modifier.fillMaxSize()) {
-                        if (s.hasVideo) {
-                            val density = LocalDensity.current
-                            BoxWithConstraints(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(0.dp))
-                                    .background(Color.Black)
-                                    .pointerInput(s) {
-                                        awaitEachGesture {
-                                            val down = awaitFirstDown(requireUnconsumed = false)
-                                            val downPos = down.position
-                                            var moved = false
-                                            val slop = viewConfiguration.touchSlop
-                                            var accPan = Offset.Zero
-                                            do {
-                                                val ev = awaitPointerEvent(PointerEventPass.Main)
-                                                val zoomChange = ev.calculateZoom()
-                                                val panChange = ev.calculatePan()
-                                                accPan += panChange
-                                                if (zoomChange != 1f || accPan.getDistance() > slop) {
-                                                    moved = true
-                                                    val oldScale = videoScale
-                                                    val newScale = (oldScale * zoomChange).coerceIn(1f, 5f)
-                                                    videoScale = newScale
-                                                    if (newScale <= 1.01f) {
-                                                        videoOffset = Offset.Zero
-                                                    } else {
-                                                        val maxOffX = (size.width * (newScale - 1f)) / 2f
-                                                        val maxOffY = (size.height * (newScale - 1f)) / 2f
-                                                        val rawOff = videoOffset * (newScale / oldScale) + panChange
-                                                        videoOffset = Offset(
-                                                            rawOff.x.coerceIn(-maxOffX, maxOffX),
-                                                            rawOff.y.coerceIn(-maxOffY, maxOffY)
-                                                        )
-                                                    }
-                                                    ev.changes.forEach { if (it.positionChanged()) it.consume() }
-                                                }
-                                            } while (ev.changes.any { it.pressed })
+                }
+            }
+        } else if (hasVideo) {
+            Box(
+                modifier = modifier
+                    .fillMaxSize()
+                    .background(Color.Black)
+            ) {
+                val density = LocalDensity.current
+                BoxWithConstraints(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clipToBounds()
+                        .background(Color.Black)
+                        .onGloballyPositioned { videoRootOffset.value = it.positionInRoot() }
+                        .pointerInput(s, duration) {
+                            val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                            val maxVol = audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC)?.coerceAtLeast(1) ?: 15
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = false)
+                                val downPos = down.position
+                                var moved = false
+                                var multiTouch = false
+                                var frameLongPress = false
+                                val frameHandle = if (!latestIsPlaying) frameText.handleAt(downPos, 38.dp.toPx()) else 0
+                                if (frameHandle != 0) {
+                                    frameText.beginHandleDrag(frameHandle)
+                                    frameSelectionMenu.hide()
+                                }
+                                val frameLongPressJob = if (frameHandle == 0 && !latestIsPlaying && frameText.chars.isNotEmpty()) {
+                                    val timeout = viewConfiguration.longPressTimeoutMillis
+                                    val hitDistance = maxOf(size.width, size.height) * 0.2f
+                                    uiScope.launch {
+                                        delay(timeout)
+                                        if (!moved && !multiTouch && frameText.beginAt(downPos, hitDistance)) {
+                                            frameLongPress = true
+                                            singleTapJob?.cancel()
+                                            frameSelectionMenu.hide()
+                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        }
+                                    }
+                                } else {
+                                    null
+                                }
+                                var verticalMode = 0 // 0=none, 1=brightness(left), 2=volume(right)
+                                val slop = viewConfiguration.touchSlop
+                                var accPan = Offset.Zero
+                                val activity = context as? Activity
+                                val startBrightness = (activity?.window?.attributes?.screenBrightness ?: -1f)
+                                    .let { if (it < 0f) 0.5f else it }
+                                var curBrightness = startBrightness
+                                val startVol = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC)?.toFloat() ?: (maxVol / 2f)
+                                var curVol = startVol
 
-                                            if (!moved) {
-                                                val now = System.currentTimeMillis()
-                                                if (now - lastVideoTapMs in 40L..320L &&
-                                                    (downPos - lastVideoTapPos).getDistance() < 48.dp.toPx()
-                                                ) {
-                                                    if (videoScale > 1.15f) {
-                                                        videoScale = 1f
-                                                        videoOffset = Offset.Zero
-                                                    } else {
-                                                        videoScale = 2.5f
-                                                    }
-                                                    lastVideoTapMs = 0L
+                                do {
+                                    val ev = awaitPointerEvent(PointerEventPass.Main)
+                                    val pointerCount = ev.changes.count { it.pressed }
+                                    if (pointerCount > 1) multiTouch = true
+                                    if ((frameLongPress || frameHandle != 0) && pointerCount <= 1) {
+                                        val pointer = ev.changes.firstOrNull { it.pressed } ?: ev.changes.first()
+                                        if (frameText.extendTo(pointer.position)) {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        }
+                                        ev.changes.forEach { it.consume() }
+                                        continue
+                                    }
+                                    val zoomChange = ev.calculateZoom()
+                                    val panChange = ev.calculatePan()
+                                    accPan += panChange
+                                    val totalDist = accPan.getDistance()
+                                    if (pointerCount > 1 || zoomChange != 1f || videoScale > 1.05f) {
+                                        if (zoomChange != 1f || totalDist > slop) {
+                                            moved = true
+                                            val oldScale = videoScale
+                                            val newScale = (oldScale * zoomChange).coerceIn(1f, 5f)
+                                            videoScale = newScale
+                                            if (newScale <= 1.01f) {
+                                                videoOffset = Offset.Zero
+                                            } else {
+                                                val maxOffX = (size.width * (newScale - 1f)) / 2f
+                                                val maxOffY = (size.height * (newScale - 1f)) / 2f
+                                                val rawOff = videoOffset * (newScale / oldScale) + panChange
+                                                videoOffset = Offset(
+                                                    rawOff.x.coerceIn(-maxOffX, maxOffX),
+                                                    rawOff.y.coerceIn(-maxOffY, maxOffY)
+                                                )
+                                            }
+                                            ev.changes.forEach { if (it.positionChanged()) it.consume() }
+                                        }
+                                    } else if (totalDist > slop) {
+                                        moved = true
+                                        if (verticalMode == 0 && abs(accPan.y) > abs(accPan.x) * 1.4f) {
+                                            verticalMode = if (downPos.x < size.width / 2f) 1 else 2
+                                        }
+                                        if (verticalMode == 1 && activity != null) {
+                                            curBrightness = (curBrightness - panChange.y / (size.height.coerceAtLeast(200) * 0.65f)).coerceIn(0.05f, 1f)
+                                            activity.window.attributes = activity.window.attributes.apply {
+                                                screenBrightness = curBrightness
+                                            }
+                                            gestureIndicatorText = "${strings.brightnessLabel} ${(curBrightness * 100).roundToInt()}%"
+                                            ev.changes.forEach { if (it.positionChanged()) it.consume() }
+                                        } else if (verticalMode == 2 && audioManager != null) {
+                                            curVol = (curVol - (panChange.y / (size.height.coerceAtLeast(200) * 0.65f)) * maxVol).coerceIn(0f, maxVol.toFloat())
+                                            val targetVol = curVol.roundToInt().coerceIn(0, maxVol)
+                                            try { audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0) } catch (_: Exception) {}
+                                            val pct = ((targetVol * 100f) / maxVol).roundToInt()
+                                            gestureIndicatorText = "${strings.volumeLabel} $pct%"
+                                            ev.changes.forEach { if (it.positionChanged()) it.consume() }
+                                        }
+                                    }
+                                } while (ev.changes.any { it.pressed })
+
+                                frameLongPressJob?.cancel()
+                                if (frameLongPress || frameHandle != 0) {
+                                    showFrameSelectionMenu()
+                                    return@awaitEachGesture
+                                }
+                                if (!moved && frameText.hasSelection) {
+                                    frameText.clearSelection()
+                                    frameSelectionMenu.hide()
+                                    return@awaitEachGesture
+                                }
+
+                                if (!moved) {
+                                    val now = System.currentTimeMillis()
+                                    if (now - lastVideoTapMs in 40L..280L &&
+                                        (downPos - lastVideoTapPos).getDistance() < 56.dp.toPx()
+                                    ) {
+                                        singleTapJob?.cancel()
+                                        singleTapJob = null
+                                        val third = size.width / 3f
+                                        when {
+                                            downPos.x < third && isPrepared -> {
+                                                val target = (currentPosition.toLong() - 10_000L).coerceAtLeast(0L)
+                                                controller.seekTo(target)
+                                                currentPosition = target.toFloat()
+                                                sliderPosition = currentPosition
+                                                gestureIndicatorText = "-10s"
+                                            }
+                                            downPos.x > third * 2f && isPrepared -> {
+                                                val target = (currentPosition.toLong() + 10_000L).coerceAtMost(duration.toLong())
+                                                controller.seekTo(target)
+                                                currentPosition = target.toFloat()
+                                                sliderPosition = currentPosition
+                                                gestureIndicatorText = "+10s"
+                                            }
+                                            else -> {
+                                                if (videoScale > 1.15f) {
+                                                    videoScale = 1f
+                                                    videoOffset = Offset.Zero
                                                 } else {
-                                                    lastVideoTapMs = now
-                                                    lastVideoTapPos = downPos
+                                                    controller.toggle()
                                                 }
                                             }
                                         }
-                                    },
-                                contentAlignment = Alignment.Center
-                            ) {
-                                val boxW = constraints.maxWidth.toFloat().coerceAtLeast(1f)
-                                val boxH = constraints.maxHeight.toFloat().coerceAtLeast(1f)
-                                val containerRatio = boxW / boxH
-                                val (fittedW, fittedH) = if (videoAspectRatio >= containerRatio) {
-                                    boxW to (boxW / videoAspectRatio).coerceAtMost(boxH)
-                                } else {
-                                    (boxH * videoAspectRatio).coerceAtMost(boxW) to boxH
-                                }
-                                val fittedWidthDp = with(density) { fittedW.toDp() }
-                                val fittedHeightDp = with(density) { fittedH.toDp() }
-
-                                AndroidView(
-                                    factory = { ctx ->
-                                        SurfaceView(ctx).apply {
-                                            holder.addCallback(object : SurfaceHolder.Callback {
-                                                override fun surfaceCreated(h: SurfaceHolder) {
-                                                    try {
-                                                        s.mediaPlayer.setSurface(h.surface)
-                                                        if (isPrepared && !s.mediaPlayer.isPlaying) {
-                                                            s.mediaPlayer.seekTo(s.mediaPlayer.currentPosition.coerceAtLeast(1))
-                                                        }
-                                                    } catch (_: Exception) {}
-                                                }
-                                                override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, h2: Int) {}
-                                                override fun surfaceDestroyed(h: SurfaceHolder) {
-                                                    try { s.detachSurface(h.surface) } catch (_: Exception) {}
-                                                }
-                                            })
+                                        lastVideoTapMs = 0L
+                                    } else {
+                                        lastVideoTapMs = now
+                                        lastVideoTapPos = downPos
+                                        singleTapJob?.cancel()
+                                        singleTapJob = uiScope.launch {
+                                            delay(220L)
+                                            showVideoHud = !showVideoHud
                                         }
-                                    },
-                                    update = {},
-                                    modifier = Modifier
-                                        .size(fittedWidthDp, fittedHeightDp)
-                                        .graphicsLayer {
-                                            scaleX = videoScale
-                                            scaleY = videoScale
-                                            translationX = videoOffset.x
-                                            translationY = videoOffset.y
-                                        }
-                                )
-                                subtitle?.let { text ->
-                                    val zw = fittedW * videoScale
-                                    val zh = fittedH * videoScale
-                                    val left = ((boxW - zw) / 2f + videoOffset.x).coerceIn(0f, boxW)
-                                    val top = ((boxH - zh) / 2f + videoOffset.y).coerceIn(0f, boxH)
-                                    val right = ((boxW + zw) / 2f + videoOffset.x).coerceIn(left, boxW)
-                                    val bottom = ((boxH + zh) / 2f + videoOffset.y).coerceIn(top, boxH)
-                                    val frameH = bottom - top
-                                    Box(
-                                        modifier = Modifier
-                                            .align(Alignment.TopStart)
-                                            .offset { IntOffset(left.roundToInt(), top.roundToInt()) }
-                                            .size(with(density) { (right - left).toDp() }, with(density) { frameH.toDp() }),
-                                        contentAlignment = Alignment.BottomCenter
-                                    ) {
-                                        SubtitleOverlay(
-                                            text,
-                                            Modifier.padding(
-                                                bottom = with(density) { (frameH * 0.05f).toDp() }.coerceAtLeast(6.dp),
-                                                start = 12.dp,
-                                                end = 12.dp
-                                            ),
-                                            fontSize = with(density) { (frameH * 0.055f).toSp() }.value.coerceIn(12f, 22f).sp
-                                        )
                                     }
                                 }
                             }
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    val boxW = constraints.maxWidth.toFloat().coerceAtLeast(1f)
+                    val boxH = constraints.maxHeight.toFloat().coerceAtLeast(1f)
+                    var lastViewportOrientation by remember { mutableStateOf(boxW > boxH) }
+                    LaunchedEffect(isInPip, boxW > boxH) {
+                        val curLandscape = boxW > boxH
+                        if (isInPip || curLandscape != lastViewportOrientation) {
+                            lastViewportOrientation = curLandscape
+                            videoScale = 1f
+                            videoOffset = Offset.Zero
+                        }
+                    }
+
+                    val containerRatio = boxW / boxH
+                    val (fittedW, fittedH) = when (aspectMode) {
+                        VideoAspectMode.FIT -> if (videoAspectRatio >= containerRatio) {
+                            boxW to (boxW / videoAspectRatio).coerceAtMost(boxH)
                         } else {
-                            Column(
-                                modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 16.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.Center
+                            (boxH * videoAspectRatio).coerceAtMost(boxW) to boxH
+                        }
+                        VideoAspectMode.CROP -> if (videoAspectRatio >= containerRatio) {
+                            (boxH * videoAspectRatio) to boxH
+                        } else {
+                            boxW to (boxW / videoAspectRatio)
+                        }
+                        VideoAspectMode.FILL -> boxW to boxH
+                    }
+
+                    val transformMatrix = remember(boxW, boxH, fittedW, fittedH, videoScale, videoOffset) {
+                        val sx = (fittedW * videoScale) / boxW
+                        val sy = (fittedH * videoScale) / boxH
+                        Matrix().apply {
+                            setScale(sx, sy, boxW / 2f, boxH / 2f)
+                            postTranslate(videoOffset.x, videoOffset.y)
+                        }
+                    }
+
+                    AndroidView(
+                        factory = { ctx ->
+                            TextureView(ctx).apply {
+                                videoTextureView = this
+                                isOpaque = false
+                                setTransform(transformMatrix)
+                                surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                                    override fun onSurfaceTextureAvailable(surfaceTexture: SurfaceTexture, width: Int, height: Int) {
+                                        val surf = Surface(surfaceTexture)
+                                        tag = surf
+                                        setTransform(transformMatrix)
+                                        try {
+                                            s.mediaPlayer.setSurface(surf)
+                                            if (isPrepared && !s.mediaPlayer.isPlaying) {
+                                                s.mediaPlayer.seekTo(s.mediaPlayer.currentPosition.coerceAtLeast(1))
+                                            }
+                                        } catch (_: Exception) {}
+                                    }
+
+                                    override fun onSurfaceTextureSizeChanged(surfaceTexture: SurfaceTexture, width: Int, height: Int) {
+                                        setTransform(transformMatrix)
+                                    }
+
+                                    override fun onSurfaceTextureDestroyed(surfaceTexture: SurfaceTexture): Boolean {
+                                        val surf = tag as? Surface
+                                        tag = null
+                                        if (surf != null) {
+                                            try { s.detachSurface(surf) } catch (_: Exception) {}
+                                            try { surf.release() } catch (_: Exception) {}
+                                        }
+                                        return true
+                                    }
+
+                                    override fun onSurfaceTextureUpdated(surfaceTexture: SurfaceTexture) {}
+                                }
+                            }
+                        },
+                        update = { tv ->
+                            tv.setTransform(transformMatrix)
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+
+                    val displayedFrameRect = Rect(
+                        (boxW - fittedW * videoScale) / 2f + videoOffset.x,
+                        (boxH - fittedH * videoScale) / 2f + videoOffset.y,
+                        (boxW - fittedW * videoScale) / 2f + videoOffset.x + fittedW * videoScale,
+                        (boxH - fittedH * videoScale) / 2f + videoOffset.y + fittedH * videoScale
+                    )
+                    SideEffect { frameText.updatePlacement(displayedFrameRect) }
+                    FrameTextSelectionOverlay(
+                        state = frameText,
+                        accent = palette.accent,
+                        modifier = Modifier.fillMaxSize()
+                    )
+
+                    if (!isPlaying && !isInPip && (frameText.isRecognizing || (frameText.chars.isNotEmpty() && !frameText.hasSelection))) {
+                        Surface(
+                            color = Color(0xCC000000),
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .navigationBarsPadding()
+                                .padding(bottom = if (showVideoHud) 150.dp else 24.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                val art = s.albumArt
-                                if (art != null && !art.isRecycled) {
-                                    Image(
-                                        bitmap = art.asImageBitmap(),
-                                        contentDescription = "Album Art",
-                                        modifier = Modifier.size(240.dp).padding(16.dp)
-                                    )
-                                } else {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(200.dp)
-                                            .background(palette.surface, RoundedCornerShape(16.dp))
-                                            .border(1.dp, palette.border, RoundedCornerShape(16.dp)),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(strings.audioLabel, color = palette.accent, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                                    }
+                                if (frameText.isRecognizing) {
+                                    Icon(AppIcons.TextSnippet, contentDescription = null, tint = Color.White, modifier = Modifier.size(14.dp))
+                                    Spacer(Modifier.width(8.dp))
                                 }
-                                Spacer(Modifier.height(24.dp))
-                                Text(resolvedTitle, color = palette.primaryText, fontSize = 22.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
-                                Spacer(Modifier.height(4.dp))
-                                Text(resolvedArtist, color = palette.secondaryText, fontSize = 16.sp)
-                                Spacer(Modifier.height(10.dp))
-                                Surface(
-                                    shape = RoundedCornerShape(12.dp),
-                                    color = palette.surfaceElevated,
-                                    border = BorderStroke(1.dp, palette.border)
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        Text(activeAudioDevice.deviceTypeIcon, fontSize = 13.sp)
-                                        Text(
-                                            text = "${activeAudioDevice.getLocalizedDeviceName(strings)} • $effectiveAudioQualityText",
-                                            color = palette.accent,
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.SemiBold
-                                        )
-                                    }
-                                }
-                                subtitle?.let {
-                                    Spacer(Modifier.height(16.dp))
-                                    Text(it, color = palette.primaryText, fontSize = 18.sp, textAlign = TextAlign.Center)
-                                }
-                            }
-                        }
-
-                        if (isPrepared) {
-                            Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-                                Slider(
-                                    value = sliderPosition.coerceIn(0f, duration),
-                                    onValueChange = { pos -> isDragging = true; sliderPosition = pos },
-                                    onValueChangeFinished = {
-                                        isDragging = false
-                                        currentPosition = sliderPosition
-                                        controller.seekTo(sliderPosition.toLong())
-                                    },
-                                    valueRange = 0f..duration,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Text(formatTime(currentPosition.toInt()), color = palette.secondaryText, fontSize = 14.sp)
-                                    Text(formatTime(duration.toInt()), color = palette.secondaryText, fontSize = 14.sp)
-                                }
-                            }
-                        }
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
-                            horizontalArrangement = Arrangement.Center,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            OutlinedButton(enabled = isPrepared, onClick = { controller.previous() }) {
-                                Text("⏮", color = palette.primaryText, fontSize = 18.sp)
-                            }
-                            Spacer(Modifier.width(12.dp))
-                            Button(enabled = isPrepared, onClick = { controller.toggle() }) {
                                 Text(
-                                    text = if (!isPrepared) strings.preparingMedia else if (isPlaying) strings.pauseMedia else strings.playMedia,
-                                    fontSize = 16.sp
+                                    text = if (frameText.isRecognizing) strings.recognizingTextLabel else strings.frameTextAvailableHint,
+                                    color = Color.White,
+                                    fontSize = 12.sp
                                 )
-                            }
-                            Spacer(Modifier.width(12.dp))
-                            OutlinedButton(enabled = isPrepared && queueIndex < queue.size - 1, onClick = { controller.next() }) {
-                                Text("⏭", color = palette.primaryText, fontSize = 18.sp)
-                            }
-                        }
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 16.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            PlayerMenuButton("${strings.mediaSpeed} ${formatSpeed(speed)}", palette) { close ->
-                                for (v in listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 1.75f, 2f)) {
-                                    DropdownMenuItem(
-                                        text = { Text((if (v == speed) "✓ " else "") + formatSpeed(v)) },
-                                        onClick = { controller.setSpeed(v); close() }
-                                    )
-                                }
-                            }
-                            if (audioTracks.size > 1) {
-                                PlayerMenuButton(strings.mediaAudioTrack, palette) { close ->
-                                    for (t in audioTracks) {
-                                        DropdownMenuItem(
-                                            text = { Text((if (t.id == selectedAudio) "✓ " else "") + t.label) },
-                                            onClick = { controller.selectAudioTrack(t.id); close() }
-                                        )
-                                    }
-                                }
-                            }
-                            PlayerMenuButton(strings.mediaSubtitles, palette) { close ->
-                                DropdownMenuItem(
-                                    text = { Text((if (selectedText == -1) "✓ " else "") + strings.mediaSubtitlesOff) },
-                                    onClick = { controller.selectTextTrack(-1); close() }
-                                )
-                                for (t in textTracks) {
-                                    DropdownMenuItem(
-                                        text = { Text((if (t.id == selectedText) "✓ " else "") + t.label) },
-                                        onClick = { controller.selectTextTrack(t.id); close() }
-                                    )
-                                }
-                                DropdownMenuItem(
-                                    text = { Text(strings.mediaLoadSubtitles) },
-                                    onClick = { close(); subtitlePicker.launch(arrayOf("*/*")) }
-                                )
-                            }
-                            OutlinedButton(onClick = { showQueue = true }, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
-                                Text("${strings.mediaQueue} ${queueIndex + 1}/${queue.size.coerceAtLeast(1)}", color = palette.primaryText, fontSize = 13.sp, maxLines = 1)
                             }
                         }
                     }
+
+                    val zw = fittedW * videoScale
+                    val zh = fittedH * videoScale
+                    val rawFrameLeft = (boxW - zw) / 2f + videoOffset.x
+                    val rawFrameTop = (boxH - zh) / 2f + videoOffset.y
+
+                    val graphicCues = subtitleCues.filter { it.isGraphical && it.bitmapPng != null }
+                    if (graphicCues.isNotEmpty() || subtitle != null) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .offset { IntOffset(rawFrameLeft.roundToInt(), rawFrameTop.roundToInt()) }
+                                .size(with(density) { zw.toDp() }, with(density) { zh.toDp() })
+                        ) {
+                            for (cue in graphicCues) {
+                                val pngBytes = cue.bitmapPng ?: continue
+                                val bmp by produceState<ImageBitmap?>(initialValue = null, key1 = cue) {
+                                    value = withContext(Dispatchers.Default) {
+                                        try { BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size)?.asImageBitmap() } catch (_: Exception) { null }
+                                    }
+                                }
+                                val loadedBmp = bmp ?: continue
+                                val cw = cue.canvasWidth.coerceAtLeast(1).toFloat()
+                                val ch = cue.canvasHeight.coerceAtLeast(1).toFloat()
+                                val rx = (cue.rectX / cw) * zw
+                                val ry = (cue.rectY / ch) * zh
+                                val rw = (cue.rectW.coerceAtLeast(1) / cw) * zw
+                                val rh = (cue.rectH.coerceAtLeast(1) / ch) * zh
+                                Image(
+                                    bitmap = loadedBmp,
+                                    contentDescription = null,
+                                    contentScale = ContentScale.FillBounds,
+                                    modifier = Modifier
+                                        .offset { IntOffset(rx.roundToInt(), ry.roundToInt()) }
+                                        .size(with(density) { rw.toDp() }, with(density) { rh.toDp() })
+                                )
+                            }
+                            subtitle?.let { text ->
+                                SubtitleOverlay(
+                                    text,
+                                    Modifier
+                                        .align(Alignment.BottomCenter)
+                                        .padding(
+                                            bottom = with(density) { (zh * 0.05f).toDp() }.coerceAtLeast(6.dp),
+                                            start = 12.dp,
+                                            end = 12.dp
+                                        ),
+                                    fontSize = with(density) { (zh * 0.055f).toSp() }.value.coerceIn(12f, 22f).sp
+                                )
+                            }
+                        }
+                    }
+
+                    if (showVideoHud && !isInPip) {
+                        Surface(
+                            color = Color(0x99000000),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .statusBarsPadding()
+                                .displayCutoutPadding()
+                                .padding(top = 72.dp, end = 12.dp)
+                                .clickable {
+                                    aspectMode = when (aspectMode) {
+                                        VideoAspectMode.FIT -> VideoAspectMode.CROP
+                                        VideoAspectMode.CROP -> VideoAspectMode.FILL
+                                        VideoAspectMode.FILL -> VideoAspectMode.FIT
+                                    }
+                                }
+                        ) {
+                            Text(
+                                text = when (aspectMode) {
+                                    VideoAspectMode.FIT -> strings.aspectFit
+                                    VideoAspectMode.CROP -> strings.aspectCrop
+                                    VideoAspectMode.FILL -> strings.aspectFill
+                                },
+                                color = Color.White,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+
+                    gestureIndicatorText?.let { indicator ->
+                        Surface(
+                            color = Color(0xB3000000),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.align(Alignment.Center)
+                        ) {
+                            Text(
+                                text = indicator,
+                                color = Color.White,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                            )
+                        }
+                    }
                 }
+
+                if (controlsVisible) {
+                    Box(modifier = Modifier.align(Alignment.TopCenter)) {
+                        RenderTopBar(overlay = true)
+                    }
+                    Box(modifier = Modifier.align(Alignment.BottomCenter)) {
+                        RenderBottomControls(overlay = true)
+                    }
+                }
+            }
+        } else {
+            Column(
+                modifier = modifier
+                    .fillMaxSize()
+                    .background(palette.background)
+                    .then(insetsModifier)
+            ) {
+                if (controlsVisible) RenderTopBar(overlay = false)
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    val art = s.albumArt
+                    if (art != null && !art.isRecycled) {
+                        Image(
+                            bitmap = art.asImageBitmap(),
+                            contentDescription = strings.albumArtDescription,
+                            modifier = Modifier.sizeIn(maxWidth = 220.dp, maxHeight = 220.dp).padding(12.dp)
+                        )
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .size(180.dp)
+                                .background(palette.surface, RoundedCornerShape(16.dp))
+                                .border(1.dp, palette.border, RoundedCornerShape(16.dp)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(strings.audioLabel, color = palette.accent, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    Spacer(Modifier.height(18.dp))
+                    Text(resolvedTitle, color = palette.primaryText, fontSize = 22.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
+                    Spacer(Modifier.height(4.dp))
+                    Text(resolvedArtist, color = palette.secondaryText, fontSize = 16.sp, textAlign = TextAlign.Center)
+                    Spacer(Modifier.height(10.dp))
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = palette.surfaceElevated,
+                        border = BorderStroke(1.dp, palette.border)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            val deviceIcon = when (activeAudioDevice.category) {
+                                me.hlebkukleuski.fullfilestudio.ui.settings.AudioDeviceCategory.BLUETOOTH,
+                                me.hlebkukleuski.fullfilestudio.ui.settings.AudioDeviceCategory.WIRED -> AppIcons.Headphones
+                                me.hlebkukleuski.fullfilestudio.ui.settings.AudioDeviceCategory.USB_DAC -> AppIcons.UsbAudio
+                                else -> AppIcons.VolumeUp
+                            }
+                            Icon(
+                                imageVector = deviceIcon,
+                                contentDescription = activeAudioDevice.getLocalizedDeviceName(strings),
+                                tint = palette.accent,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "${activeAudioDevice.getLocalizedDeviceName(strings)} • $effectiveAudioQualityText",
+                                color = palette.accent,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                    subtitle?.let {
+                        Spacer(Modifier.height(16.dp))
+                        Text(it, color = palette.primaryText, fontSize = 18.sp, textAlign = TextAlign.Center)
+                    }
+                }
+                if (controlsVisible) RenderBottomControls(overlay = false)
             }
         }
 
@@ -728,20 +1134,54 @@ fun MediaRenderScreen(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable(enabled = i != queueIndex && item.uri != null) { controller.playAt(i) }
+                                    .clickable(enabled = i != queueIndex && (item.uri != null || item.archivePfd != null)) { controller.playAt(i) }
                                     .padding(vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
+                                if (i == queueIndex) {
+                                    Icon(
+                                        imageVector = AppIcons.Play,
+                                        contentDescription = null,
+                                        tint = palette.accent,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                }
                                 Text(
-                                    text = (if (i == queueIndex) "▶ " else "${i + 1}. ") + item.title,
+                                    text = if (i == queueIndex) item.title else "${i + 1}. ${item.title}",
                                     color = if (i == queueIndex) palette.accent else palette.primaryText,
                                     fontWeight = if (i == queueIndex) FontWeight.Bold else FontWeight.Normal,
                                     maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f)
                                 )
-                                if (i > 0) TextButton(onClick = { controller.moveInQueue(i, i - 1) }) { Text("↑") }
-                                if (i < queue.size - 1) TextButton(onClick = { controller.moveInQueue(i, i + 1) }) { Text("↓") }
-                                if (i != queueIndex) TextButton(onClick = { controller.removeFromQueue(i) }) { Text("✕") }
+                                if (i > 0) {
+                                    TextButton(
+                                        onClick = { controller.moveInQueue(i, i - 1) },
+                                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                                        contentPadding = PaddingValues(0.dp)
+                                    ) {
+                                        Icon(AppIcons.ArrowUpward, contentDescription = strings.moveUpAction, modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                                if (i < queue.size - 1) {
+                                    TextButton(
+                                        onClick = { controller.moveInQueue(i, i + 1) },
+                                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                                        contentPadding = PaddingValues(0.dp)
+                                    ) {
+                                        Icon(AppIcons.ArrowDownward, contentDescription = strings.moveDownAction, modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                                if (i != queueIndex) {
+                                    TextButton(
+                                        onClick = { controller.removeFromQueue(i) },
+                                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                                        contentPadding = PaddingValues(0.dp)
+                                    ) {
+                                        Icon(AppIcons.Close, contentDescription = strings.closeBtn, modifier = Modifier.size(18.dp))
+                                    }
+                                }
                             }
                         }
                     }
@@ -755,14 +1195,4 @@ fun MediaRenderScreen(
             )
         }
     }
-}
-
-private fun formatSpeed(v: Float): String =
-    if (v == floor(v)) "${v.toInt()}×" else "${String.format(Locale.US, "%.2f", v).trimEnd('0').trimEnd('.')}×"
-
-private fun formatTime(ms: Int): String {
-    val sec = (ms / 1000).coerceAtLeast(0)
-    val m = sec / 60
-    val s = sec % 60
-    return String.format(Locale.US, "%02d:%02d", m, s)
 }

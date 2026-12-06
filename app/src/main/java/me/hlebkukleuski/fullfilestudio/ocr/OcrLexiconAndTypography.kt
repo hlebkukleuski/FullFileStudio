@@ -28,6 +28,7 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.Typeface
+import androidx.core.graphics.get
 import java.text.BreakIterator
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -188,26 +189,6 @@ internal object OcrLexiconAndTypography {
 
 }
 
-internal fun isRecognizedTextInconsistentWithLexicon(
-    lines: List<OcrRecognizedLine>,
-    pageLexicon: Set<String>
-): Boolean {
-    if (pageLexicon.size < 4) return false
-    val lexiconLower = HashSet<String>(pageLexicon.size * 2)
-    for (word in pageLexicon) lexiconLower.add(word.lowercase(Locale.ROOT))
-
-    var comparable = 0
-    var matched = 0
-    for (line in lines) {
-        for (token in line.text.split(LEXICON_TOKEN_SPLIT_REGEX)) {
-            if (token.length < 3) continue
-            comparable++
-            if (token.lowercase(Locale.ROOT) in lexiconLower) matched++
-        }
-    }
-    return comparable >= 4 && matched * 10 < comparable * 3
-}
-
 internal fun <T> sortIntoVisualRows(
     items: List<T>,
     rectOf: (T) -> Rect,
@@ -248,7 +229,7 @@ internal fun sampleDominantBackgroundColor(bitmap: Bitmap): Int {
     var rSum = 0; var gSum = 0; var bSum = 0; var cnt = 0
     var i = 0
     while (i + 1 < sampleCoords.size) {
-        val px = bitmap.getPixel(sampleCoords[i].coerceIn(0, w - 1), sampleCoords[i + 1].coerceIn(0, h - 1))
+        val px = bitmap[sampleCoords[i].coerceIn(0, w - 1), sampleCoords[i + 1].coerceIn(0, h - 1)]
         if (Color.alpha(px) > 200) {
             rSum += Color.red(px)
             gSum += Color.green(px)
@@ -280,12 +261,12 @@ internal fun hasUnmaskedForegroundInk(bitmap: Bitmap, maskedBoxes: List<Rect>): 
                 }
             }
             if (!isMasked) {
-                val px = bitmap.getPixel(x, y)
+                val px = bitmap[x, y]
                 if (Color.alpha(px) > 128) {
                     val diff = abs(Color.red(px) - bgR) + abs(Color.green(px) - bgG) + abs(Color.blue(px) - bgB)
                     if (diff > 96) {
                         inkHits++
-                        if (inkHits >= 55) return true
+                        if (inkHits >= 18) return true
                     }
                 }
             }
@@ -296,16 +277,57 @@ internal fun hasUnmaskedForegroundInk(bitmap: Bitmap, maskedBoxes: List<Rect>): 
     return false
 }
 
+private fun sampleLocalBoxBorderColor(bitmap: Bitmap, box: Rect, fallbackColor: Int): Int {
+    val w = bitmap.width
+    val h = bitmap.height
+    if (w < 4 || h < 4) return fallbackColor
+    val l = (box.left - 3).coerceIn(0, w - 1)
+    val t = (box.top - 3).coerceIn(0, h - 1)
+    val r = (box.right + 3).coerceIn(0, w - 1)
+    val b = (box.bottom + 3).coerceIn(0, h - 1)
+    var rSum = 0L
+    var gSum = 0L
+    var bSum = 0L
+    var count = 0
+    val stepX = maxOf(1, (r - l) / 8)
+    var x = l
+    while (x <= r) {
+        if (box.top - 2 >= 0) {
+            val px = bitmap[x, t]
+            rSum += Color.red(px); gSum += Color.green(px); bSum += Color.blue(px); count++
+        }
+        if (box.bottom + 2 < h) {
+            val px = bitmap[x, b]
+            rSum += Color.red(px); gSum += Color.green(px); bSum += Color.blue(px); count++
+        }
+        x += stepX
+    }
+    val stepY = maxOf(1, (b - t) / 4)
+    var y = t
+    while (y <= b) {
+        if (box.left - 2 >= 0) {
+            val px = bitmap[l, y]
+            rSum += Color.red(px); gSum += Color.green(px); bSum += Color.blue(px); count++
+        }
+        if (box.right + 2 < w) {
+            val px = bitmap[r, y]
+            rSum += Color.red(px); gSum += Color.green(px); bSum += Color.blue(px); count++
+        }
+        y += stepY
+    }
+    return if (count > 0) Color.rgb((rSum / count).toInt(), (gSum / count).toInt(), (bSum / count).toInt()) else fallbackColor
+}
+
 internal fun createMaskedBitmapCopy(bitmap: Bitmap, maskedBoxes: List<Rect>): Bitmap? {
     return try {
         val copy = bitmap.copy(Bitmap.Config.ARGB_8888, true) ?: return null
-        val bg = sampleDominantBackgroundColor(bitmap)
+        val fallbackBg = sampleDominantBackgroundColor(bitmap)
         val canvas = Canvas(copy)
         val erasePaint = Paint().apply {
-            color = bg
             style = Paint.Style.FILL
         }
         for (b in maskedBoxes) {
+            erasePaint.color = sampleLocalBoxBorderColor(bitmap, b, fallbackBg)
             canvas.drawRect(
                 (b.left - 2f).coerceAtLeast(0f),
                 (b.top - 2f).coerceAtLeast(0f),
@@ -444,16 +466,26 @@ internal fun normalizeHomoglyphsToTargetScript(word: String, pageLexicon: Set<St
     if (!lexiconHasCyrillic && !lexiconHasLatin) return word
     val sb = StringBuilder(word.length)
     if (lexiconHasCyrillic && !lexiconHasLatin) {
-        for (ch in word) {
+        val wordHasOtherDigits = word.any { it in '1'..'9' }
+        val wordHasLetters = word.any { it.isLetter() }
+        for (idx in word.indices) {
+            val ch = word[idx]
             val mapped = when (ch) {
                 'A' -> 'А'; 'a' -> 'а'
                 'B' -> 'В'; 'E' -> 'Е'; 'e' -> 'е'
                 'K' -> 'К'; 'k' -> 'к'
                 'M' -> 'М'; 'H' -> 'Н'
-                'O', '0' -> 'О'; 'o' -> 'о'
+                'O' -> 'О'; 'o' -> 'о'
+                '0' -> if (wordHasLetters && !wordHasOtherDigits) {
+                    val prevIsLetter = idx > 0 && word[idx - 1].isLetter()
+                    val nextIsLetter = idx + 1 < word.length && word[idx + 1].isLetter()
+                    if (prevIsLetter || nextIsLetter) 'О' else '0'
+                } else {
+                    '0'
+                }
                 'P' -> 'Р'; 'p' -> 'р'
                 'C' -> 'С'; 'c' -> 'с'
-                'T' -> 'Т'; 'Y' -> 'У'; 'y' -> 'y'
+                'T' -> 'Т'; 'Y' -> 'У'; 'y' -> 'у'
                 'X' -> 'Х'; 'x' -> 'х'
                 else -> ch
             }

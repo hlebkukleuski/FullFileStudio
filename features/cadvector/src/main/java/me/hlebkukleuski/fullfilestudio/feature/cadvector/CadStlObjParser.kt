@@ -87,7 +87,7 @@ internal fun Stl3dMeshSession.parseBinaryStlPread(exactFileSize: Long) {
         val countToRead = minOf(batchTris.toLong(), totalTris - triIdx).toInt()
         directBuf.clear()
         directBuf.limit(countToRead * 50)
-        val got = try { Os.pread(pfd.fileDescriptor, directBuf, 84L + triIdx * 50L) } catch (_: Throwable) { -1 }
+        val got = try { readableSource.readAt(84L + triIdx * 50L, directBuf) } catch (_: Throwable) { -1 }
         if (got < 50) break
         directBuf.flip()
         val actualTris = got / 50

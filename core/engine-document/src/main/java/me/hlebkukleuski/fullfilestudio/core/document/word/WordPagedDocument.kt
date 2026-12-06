@@ -21,6 +21,8 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import java.util.Locale
+import kotlin.math.abs
 
 internal class WordPagedDocument private constructor(private val pages: List<LPage>) {
     private val pagePaint = Paint().apply { color = Color.WHITE; style = Paint.Style.FILL }
@@ -44,6 +46,71 @@ internal class WordPagedDocument private constructor(private val pages: List<LPa
 
     fun pageText(index: Int): String = pages.getOrNull(index)?.text?.toString() ?: ""
 
+    fun pageTextWithBoxes(index: Int): String {
+        val page = pages.getOrNull(index) ?: return ""
+        val pw = page.width
+        val ph = page.height
+        if (pw <= 1f || ph <= 1f) return page.text.toString()
+        val textRuns = page.items.filterIsInstance<LItem.Text>()
+            .filter { it.text.isNotEmpty() }
+        if (textRuns.isEmpty()) return page.text.toString()
+
+        val sorted = textRuns.sortedWith(compareBy<LItem.Text> { (it.y / 4f).toInt() }.thenBy { it.x })
+        val sb = StringBuilder()
+        var lineText = StringBuilder()
+        var lineMinX = 0f
+        var lineMaxX = 0f
+        var lineMinY = 0f
+        var lineMaxY = 0f
+        var lineBaseline = Float.NaN
+        var lineFontPt = 11f
+
+        fun flushLine() {
+            val clean = lineText.toString().trim()
+            if (clean.isNotEmpty()) {
+                val nl = (lineMinX / pw).coerceIn(0f, 0.99f)
+                val nt = (lineMinY / ph).coerceIn(0f, 0.99f)
+                val nr = (lineMaxX / pw).coerceIn(nl + 0.002f, 1f)
+                val nb = (lineMaxY / ph).coerceIn(nt + 0.004f, 1f)
+                sb.append(String.format(Locale.US, "[PDF_BOX:%.4f,%.4f,%.4f,%.4f]%s\n", nl, nt, nr, nb, clean))
+            }
+            lineText = StringBuilder()
+            lineBaseline = Float.NaN
+        }
+
+        for (run in sorted) {
+            val pt = run.style.sizePt.coerceIn(5f, 96f)
+            val topY = run.y - pt * 0.85f
+            val botY = run.y + pt * 0.25f
+            val leftX = run.x
+            val rightX = run.x + run.width.coerceAtLeast(1f)
+            val sameLine = !lineBaseline.isNaN() && abs(run.y - lineBaseline) <= maxOf(2.5f, lineFontPt * 0.35f)
+            if (!sameLine) {
+                flushLine()
+                lineBaseline = run.y
+                lineFontPt = pt
+                lineMinX = leftX
+                lineMaxX = rightX
+                lineMinY = topY
+                lineMaxY = botY
+                lineText.append(run.text)
+            } else {
+                val gap = leftX - lineMaxX
+                if (gap > maxOf(lineFontPt * 0.2f, 1.5f) && lineText.isNotEmpty() && !lineText.last().isWhitespace() && !run.text.first().isWhitespace()) {
+                    lineText.append(' ')
+                }
+                lineMinX = minOf(lineMinX, leftX)
+                lineMaxX = maxOf(lineMaxX, rightX)
+                lineMinY = minOf(lineMinY, topY)
+                lineMaxY = maxOf(lineMaxY, botY)
+                lineFontPt = maxOf(lineFontPt, pt)
+                lineText.append(run.text)
+            }
+        }
+        flushLine()
+        return sb.toString().trimEnd().ifEmpty { page.text.toString() }
+    }
+
     fun fullText(): String {
         val sb = StringBuilder()
         for (p in pages) {
@@ -64,11 +131,19 @@ internal class WordPagedDocument private constructor(private val pages: List<LPa
         return -1
     }
 
-    fun render(index: Int, tileX: Int, tileY: Int, zoomPermille: Int, bitmap: Bitmap) {
+    fun render(
+        index: Int,
+        tileX: Int,
+        tileY: Int,
+        zoomPermille: Int,
+        bitmap: Bitmap,
+        refWidth: Float = bitmap.width.toFloat(),
+        refHeight: Float = bitmap.height.toFloat()
+    ) {
         bitmap.eraseColor(Color.TRANSPARENT)
         val page = pages.getOrNull(index) ?: return
-        val zoom = (zoomPermille / 1000f).coerceAtLeast(0.5f)
-        val total = minOf(bitmap.width / page.width, bitmap.height / page.height) * zoom
+        val zoom = (zoomPermille / 1000f).coerceIn(0.5f, 8.0f)
+        val total = minOf(refWidth.coerceAtLeast(1f) / page.width, refHeight.coerceAtLeast(1f) / page.height) * zoom
         if (total <= 0f || total.isNaN()) return
         val dx = (bitmap.width - page.width * total) / 2f - tileX
         val dy = (bitmap.height - page.height * total) / 2f - tileY
@@ -105,6 +180,17 @@ internal class WordPagedDocument private constructor(private val pages: List<LPa
         fun openDocx(zipBytes: ByteArray, maxImageDim: Int = 1600): WordPagedDocument? {
             val entries = DocxReader.unzipEntries(zipBytes)
             return openDocxEntries(entries, maxImageDim)
+        }
+
+        fun openDocxSource(
+            source: me.hlebkukleuski.fullfilestudio.core.security.ZeroCacheReadableSource,
+            maxImageDim: Int = 1600
+        ): WordPagedDocument? {
+            val provider = DocxReader.openLazyZipEntryProvider(source) ?: return null
+            val doc = DocxReader(provider, maxImageDim).read() ?: return null
+            val pages = WordLayout(doc).layout()
+            if (pages.isEmpty()) return null
+            return WordPagedDocument(pages)
         }
 
         fun openDocxEntries(entries: Map<String, ByteArray>, maxImageDim: Int = 1600): WordPagedDocument? {

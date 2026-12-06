@@ -31,7 +31,6 @@ import java.util.Locale
 import kotlin.math.max
 import kotlin.math.min
 import me.hlebkukleuski.fullfilestudio.core.engine.DocumentSession
-import me.hlebkukleuski.fullfilestudio.core.engine.PackedTileKey
 import me.hlebkukleuski.fullfilestudio.core.engine.modules.HexSession
 import me.hlebkukleuski.fullfilestudio.core.engine.modules.UniversalHexInspector
 import me.hlebkukleuski.fullfilestudio.core.security.SecurityArena
@@ -429,9 +428,6 @@ private class UniversalHexSessionImpl(
         canvas.drawLine(0f, headerHeight, bitmap.width.toFloat(), headerHeight, dividerPaint)
     }
 
-    override fun renderTile(key: PackedTileKey, bitmap: Bitmap) {
-        renderTile(key.zoom, key.x, key.y, 1000, bitmap)
-    }
 
     override fun findSequenceWithNeonFast(sequence: ByteArray, startOffset: Long): Long {
         if (isClosed || sequence.isEmpty() || fileSize <= 0L) return -1L

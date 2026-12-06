@@ -39,7 +39,6 @@ import java.util.Locale
 import java.util.zip.ZipInputStream
 import me.hlebkukleuski.fullfilestudio.core.engine.DetectedFormat
 import me.hlebkukleuski.fullfilestudio.core.engine.DocumentSession
-import me.hlebkukleuski.fullfilestudio.core.engine.PackedTileKey
 import me.hlebkukleuski.fullfilestudio.core.security.ZeroCacheReadableSource
 
 class LegacyDocSession(
@@ -62,31 +61,44 @@ class LegacyDocSession(
     init {
         try {
             val source = ZeroCacheReadableSource(pfd.fileDescriptor)
-            val size = minOf(source.size, 32 * 1024 * 1024L).toInt()
-            if (size <= 0) {
+            val totalSize = source.size
+            if (totalSize <= 0L) {
                 lastErrorMsg = "DOC file is empty."
             } else {
-                val buf = ByteBuffer.allocateDirect(size)
-                val r = source.readAt(0L, buf)
-                val bytes = ByteArray(r.coerceAtLeast(0))
-                if (r > 0) {
-                    buf.flip()
-                    buf.get(bytes)
-                }
+                val probe = ByteBuffer.allocateDirect(minOf(totalSize, 16L).toInt())
+                val pr = source.readAt(0L, probe)
+                val sig = ByteArray(pr.coerceAtLeast(0)).also { if (pr > 0) { probe.flip(); probe.get(it) } }
 
-                if (bytes.size >= 5 && String(bytes, 0, 5, StandardCharsets.US_ASCII) == "{\\rtf") {
-                    fullText = RtfDocumentSession.parseRtfBytes(bytes, embeddedImages)
-                } else if (bytes.size >= 4 && bytes[0] == 0x50.toByte() && bytes[1] == 0x4B.toByte()) {
+                if (sig.size >= 4 && sig[0] == 0x50.toByte() && sig[1] == 0x4B.toByte()) {
                     paged = try {
-                        me.hlebkukleuski.fullfilestudio.core.document.word.WordPagedDocument.openDocx(bytes)
+                        me.hlebkukleuski.fullfilestudio.core.document.word.WordPagedDocument.openDocxSource(source)
+                    } catch (sec: SecurityException) {
+                        lastErrorMsg = sec.message
+                        null
                     } catch (_: OutOfMemoryError) {
                         null
                     } catch (_: Throwable) {
                         null
                     }
+                    if (paged == null && lastErrorMsg == null && totalSize <= 32 * 1024 * 1024L) {
+                        val buf = ByteBuffer.allocateDirect(totalSize.toInt())
+                        val r = source.readAt(0L, buf)
+                        if (r > 0) {
+                            buf.flip()
+                            val bytes = ByteArray(r).also { buf.get(it) }
+                            paged = try {
+                                me.hlebkukleuski.fullfilestudio.core.document.word.WordPagedDocument.openDocx(bytes)
+                            } catch (sec: SecurityException) {
+                                lastErrorMsg = sec.message
+                                null
+                            } catch (_: Throwable) {
+                                null
+                            }
+                        }
+                    }
                     if (paged != null) {
                         fullText = paged?.fullText() ?: ""
-                    } else {
+                    } else if (lastErrorMsg == null) {
                         val dup = ParcelFileDescriptor.dup(pfd.fileDescriptor)
                         val ebookSession = EbookTextSession(dup, DetectedFormat.DOCX, "docx")
                         try {
@@ -102,61 +114,74 @@ class LegacyDocSession(
                         }
                     }
                 } else {
-                    val cfb = Ole2CfbContainer(bytes)
-                    if (!cfb.isValid) {
-                        val fallbackText = tryExtractNonOleDocText(bytes)
-                        if (fallbackText.isNotBlank()) {
-                            fullText = fallbackText
-                        } else {
-                            lastErrorMsg = "File is not a valid MS-DOC container (OLE2 CFB)."
-                        }
-                    } else if (OfficeCrypto.isOfficeIrmProtected(cfb)) {
-                        lastErrorMsg = OfficeCrypto.OFFICE_IRM_DRM_ERROR
+                    val size = minOf(totalSize, 32 * 1024 * 1024L).toInt()
+                    val buf = ByteBuffer.allocateDirect(size)
+                    val r = source.readAt(0L, buf)
+                    val bytes = ByteArray(r.coerceAtLeast(0))
+                    if (r > 0) {
+                        buf.flip()
+                        buf.get(bytes)
+                    }
+
+                    if (bytes.size >= 5 && String(bytes, 0, 5, StandardCharsets.US_ASCII) == "{\\rtf") {
+                        fullText = RtfDocumentSession.parseRtfBytes(bytes, embeddedImages)
                     } else {
-                        if (cfb.readStream("EncryptedPackage") != null || cfb.readStream("EncryptionInfo") != null) {
-                            val decryptedZip = if (!password.isNullOrEmpty()) OfficeCrypto.decryptOoxml(cfb, password) else null
-                            if (decryptedZip != null) {
-                                paged = try {
-                                    me.hlebkukleuski.fullfilestudio.core.document.word.WordPagedDocument.openDocx(decryptedZip)
-                                } catch (_: OutOfMemoryError) {
-                                    null
-                                } catch (_: Throwable) {
-                                    null
-                                }
-                                if (paged != null) {
-                                    fullText = paged?.fullText() ?: ""
-                                } else {
-                                    fullText = extractZipDocxTextFallback(decryptedZip)
-                                }
+                        val cfb = Ole2CfbContainer(bytes)
+                        if (!cfb.isValid) {
+                            val fallbackText = tryExtractNonOleDocText(bytes)
+                            if (fallbackText.isNotBlank()) {
+                                fullText = fallbackText
                             } else {
-                                lastErrorMsg = if (password.isNullOrEmpty()) {
-                                    "PASSWORD_REQUIRED: Document is encrypted or password protected."
+                                lastErrorMsg = "File is not a valid MS-DOC container (OLE2 CFB)."
+                            }
+                        } else if (OfficeCrypto.isOfficeIrmProtected(cfb)) {
+                            lastErrorMsg = OfficeCrypto.OFFICE_IRM_DRM_ERROR
+                        } else {
+                            if (cfb.readStream("EncryptedPackage") != null || cfb.readStream("EncryptionInfo") != null) {
+                                val decryptedZip = if (!password.isNullOrEmpty()) OfficeCrypto.decryptOoxml(cfb, password) else null
+                                if (decryptedZip != null) {
+                                    paged = try {
+                                        me.hlebkukleuski.fullfilestudio.core.document.word.WordPagedDocument.openDocx(decryptedZip)
+                                    } catch (_: OutOfMemoryError) {
+                                        null
+                                    } catch (_: Throwable) {
+                                        null
+                                    }
+                                    if (paged != null) {
+                                        fullText = paged?.fullText() ?: ""
+                                    } else {
+                                        fullText = extractZipDocxTextFallback(decryptedZip)
+                                    }
                                 } else {
-                                    "PASSWORD_REQUIRED: Incorrect password for encrypted document."
+                                    lastErrorMsg = if (password.isNullOrEmpty()) {
+                                        "PASSWORD_REQUIRED: Document is encrypted or password protected."
+                                    } else {
+                                        "PASSWORD_REQUIRED: Incorrect password for encrypted document."
+                                    }
                                 }
-                            }
-                        } else if (openPaged(cfb)) {
-                            fullText = paged?.fullText() ?: ""
-                        } else if (lastErrorMsg == null) {
-                            cfb.readStream("Data")?.let { dataStream ->
-                                embeddedImages.addAll(EmbeddedImageScanner.scanBinaryForImages(dataStream, 16))
-                                if (embeddedImages.isEmpty()) {
-                                    EmbeddedImageScanner.decodeMetafileOrSvgBitmap(dataStream)?.let { embeddedImages.add(it) }
+                            } else if (openPaged(cfb)) {
+                                fullText = paged?.fullText() ?: ""
+                            } else if (lastErrorMsg == null) {
+                                cfb.readStream("Data")?.let { dataStream ->
+                                    embeddedImages.addAll(EmbeddedImageScanner.scanBinaryForImages(dataStream, 16))
+                                    if (embeddedImages.isEmpty()) {
+                                        EmbeddedImageScanner.decodeMetafileOrSvgBitmap(dataStream)?.let { embeddedImages.add(it) }
+                                    }
                                 }
-                            }
-                            val wordStream = cfb.readStream("WordDocument")
-                            if (wordStream == null || wordStream.size < 68) {
-                                lastErrorMsg = "Missing WordDocument stream in DOC container."
-                            } else {
-                                if (embeddedImages.isEmpty()) {
-                                    embeddedImages.addAll(EmbeddedImageScanner.scanBinaryForImages(wordStream, 16))
+                                val wordStream = cfb.readStream("WordDocument")
+                                if (wordStream == null || wordStream.size < 68) {
+                                    lastErrorMsg = "Missing WordDocument stream in DOC container."
+                                } else {
+                                    if (embeddedImages.isEmpty()) {
+                                        embeddedImages.addAll(EmbeddedImageScanner.scanBinaryForImages(wordStream, 16))
+                                    }
+                                    var parsedBody = parseWordDocumentStream(cfb, wordStream)
+                                    if (embeddedImages.isNotEmpty() && !parsedBody.contains("[IMAGE:")) {
+                                        val imgTags = (0 until embeddedImages.size).joinToString("\n") { "[IMAGE:$it]" }
+                                        parsedBody = if (parsedBody.isNotEmpty()) "$parsedBody\n$imgTags" else imgTags
+                                    }
+                                    fullText = parsedBody
                                 }
-                                var parsedBody = parseWordDocumentStream(cfb, wordStream)
-                                if (embeddedImages.isNotEmpty() && !parsedBody.contains("[IMAGE:")) {
-                                    val imgTags = (0 until embeddedImages.size).joinToString("\n") { "[IMAGE:$it]" }
-                                    parsedBody = if (parsedBody.isNotEmpty()) "$parsedBody\n$imgTags" else imgTags
-                                }
-                                fullText = parsedBody
                             }
                         }
                     }
@@ -502,17 +527,52 @@ class LegacyDocSession(
     @Synchronized
     override fun getPageText(pageIndex: Int): String {
         if (pageIndex == -1) return fullText
-        paged?.let { p -> return p.pageText((pageIndex and PAGE_INDEX_MASK).coerceIn(0, (p.pageCount - 1).coerceAtLeast(0))) }
+        paged?.let { p ->
+            val idx = (pageIndex and PAGE_INDEX_MASK).coerceIn(0, (p.pageCount - 1).coerceAtLeast(0))
+            return p.pageTextWithBoxes(idx)
+        }
         val cleanIdx = (pageIndex and PAGE_INDEX_MASK).coerceIn(0, (pages.size - 1).coerceAtLeast(0))
         return pages.getOrElse(cleanIdx) { "" }
     }
 
     @Synchronized
     override fun renderTile(pageIndex: Int, tileX: Int, tileY: Int, zoomPermille: Int, bitmap: Bitmap) {
+        renderDocRegionInternal(pageIndex, tileX, tileY, bitmap.width, bitmap.height, zoomPermille, bitmap)
+    }
+
+    override fun renderRegionTile(
+        pageIndex: Int,
+        tileCenterX: Int,
+        tileCenterY: Int,
+        referenceWidth: Int,
+        referenceHeight: Int,
+        zoomPermille: Int,
+        tileBitmap: Bitmap
+    ) {
+        renderDocRegionInternal(pageIndex, tileCenterX, tileCenterY, referenceWidth, referenceHeight, zoomPermille, tileBitmap)
+    }
+
+    private fun renderDocRegionInternal(
+        pageIndex: Int,
+        tileX: Int,
+        tileY: Int,
+        refWidth: Int,
+        refHeight: Int,
+        zoomPermille: Int,
+        bitmap: Bitmap
+    ) {
         if (isClosed) return
         paged?.let { p ->
             try {
-                p.render((pageIndex and PAGE_INDEX_MASK).coerceIn(0, (p.pageCount - 1).coerceAtLeast(0)), tileX, tileY, zoomPermille, bitmap)
+                p.render(
+                    (pageIndex and PAGE_INDEX_MASK).coerceIn(0, (p.pageCount - 1).coerceAtLeast(0)),
+                    tileX,
+                    tileY,
+                    zoomPermille,
+                    bitmap,
+                    refWidth.toFloat(),
+                    refHeight.toFloat()
+                )
             } catch (e: OutOfMemoryError) {
                 p.release()
             }
@@ -530,13 +590,16 @@ class LegacyDocSession(
         } else {
             cleanIdx
         }
-        val zoom = (zoomPermille / 1000f).coerceIn(0.5f, 5f)
+        val zoom = (zoomPermille / 1000f).coerceIn(0.5f, 8.0f)
         val canvas = Canvas(bitmap)
+        if (bitmap.width != refWidth || bitmap.height != refHeight) {
+            canvas.translate((bitmap.width - refWidth) * 0.5f, (bitmap.height - refHeight) * 0.5f)
+        }
 
         EbookTextSession.renderRichDocumentPageToCanvas(
             canvas = canvas,
-            bitmapWidth = bitmap.width,
-            bitmapHeight = bitmap.height,
+            bitmapWidth = refWidth,
+            bitmapHeight = refHeight,
             pageIndex = effectivePageIndex,
             tileX = tileX,
             tileY = tileY,
@@ -548,9 +611,6 @@ class LegacyDocSession(
         )
     }
 
-    override fun renderTile(key: PackedTileKey, bitmap: Bitmap) {
-        renderTile(key.zoom, key.x, key.y, 1000, bitmap)
-    }
 
     @Synchronized
     override fun search(query: String, startPage: Int): Long {

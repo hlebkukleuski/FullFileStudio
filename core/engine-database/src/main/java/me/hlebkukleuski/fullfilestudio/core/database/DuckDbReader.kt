@@ -54,7 +54,7 @@ object DuckDbReader {
     private const val TERM_FIELD = 0xFFFF
     private const val INVALID_PTR = -1L
     private const val FSST_VERSION = 20190218L
-    private const val MAX_PREVIEW_ROWS_PER_TABLE = 10_000
+    private const val WINDOW_SLICE_ROWS = 2048
     private const val MAX_METADATA_CHAIN_BYTES = 16 * 1024 * 1024
 
     private const val CAT_TABLE = 1
@@ -154,6 +154,7 @@ object DuckDbReader {
         val metaBlockSize: Int = ((blockSize / METADATA_BLOCK_COUNT) and -8).coerceAtLeast(64)
         private val cache = LinkedHashMap<Long, ByteArray>(8, 0.75f, true)
 
+        @Synchronized
         fun getBlockPayload(blockId: Long): ByteArray? {
             if (blockId < 0L) return null
             cache[blockId]?.let { return it }
@@ -1313,6 +1314,91 @@ object DuckDbReader {
         return blockId to offset
     }
 
+    private class IndexedRowGroup(
+        val startRow: Long,
+        val tupleCount: Int,
+        val columnPointers: List<MetaPtr>,
+        @Volatile var cachedColSpecs: Array<ColumnDataSpec?>? = null
+    )
+
+    private class WindowedDuckRowList(
+        private val blocks: BlockCache,
+        private val vectorSize: Int,
+        private val physCols: List<DuckColumnDef>,
+        private val rowGroups: List<IndexedRowGroup>,
+        totalRows: Long
+    ) : AbstractList<List<String>>() {
+        override val size: Int = totalRows.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+
+        private val windowCache = object : LinkedHashMap<Long, List<List<String>>>(8, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, List<List<String>>>?): Boolean = size > 8
+        }
+
+        private fun findRowGroupIndex(globalRow: Long): Int {
+            var lo = 0
+            var hi = rowGroups.size - 1
+            var best = -1
+            while (lo <= hi) {
+                val mid = (lo + hi) ushr 1
+                if (rowGroups[mid].startRow <= globalRow) {
+                    best = mid
+                    lo = mid + 1
+                } else {
+                    hi = mid - 1
+                }
+            }
+            return best
+        }
+
+        override fun get(index: Int): List<String> {
+            if (index !in 0 until size) throw IndexOutOfBoundsException("DuckDB row $index out of 0 until $size")
+            val rgi = findRowGroupIndex(index.toLong())
+            if (rgi < 0) return List(physCols.size) { "NULL" }
+            val rg = rowGroups[rgi]
+            val localIdx = (index.toLong() - rg.startRow).toInt()
+            if (localIdx !in 0 until rg.tupleCount) return List(physCols.size) { "NULL" }
+
+            val winIdx = localIdx / WINDOW_SLICE_ROWS
+            val winStart = winIdx * WINDOW_SLICE_ROWS
+            val cacheKey = (rgi.toLong() shl 32) or (winIdx.toLong() and 0xFFFFFFFFL)
+
+            val window = synchronized(windowCache) { windowCache[cacheKey] } ?: decodeWindow(rg, winStart).also {
+                synchronized(windowCache) { windowCache[cacheKey] = it }
+            }
+            return window.getOrElse(localIdx - winStart) { List(physCols.size) { "NULL" } }
+        }
+
+        private fun ensureColSpecs(rg: IndexedRowGroup): Array<ColumnDataSpec?> {
+            rg.cachedColSpecs?.let { return it }
+            return synchronized(rg) {
+                rg.cachedColSpecs ?: Array(physCols.size) { colIdx ->
+                    val ptr = rg.columnPointers.getOrNull(colIdx)
+                    if (ptr == null || !ptr.isValid) null
+                    else try {
+                        val d = BinaryDeserializer(MetaChainStream(blocks, ptr.blockPointer, ptr.offset))
+                        readPersistentColumnData(d, physCols[colIdx].type)
+                    } catch (_: Throwable) {
+                        null
+                    }
+                }.also { rg.cachedColSpecs = it }
+            }
+        }
+
+        private fun decodeWindow(rg: IndexedRowGroup, winStart: Int): List<List<String>> {
+            val winLen = min(WINDOW_SLICE_ROWS, rg.tupleCount - winStart)
+            if (winLen <= 0) return emptyList()
+            val specs = ensureColSpecs(rg)
+            val cols = Array(physCols.size) { colIdx ->
+                val spec = specs[colIdx]
+                if (spec == null) emptyList()
+                else decodeColumnSlice(blocks, vectorSize, spec, physCols[colIdx].type, winStart, winLen)
+            }
+            return List(winLen) { r ->
+                List(physCols.size) { c -> cols[c].getOrElse(r) { "NULL" } }
+            }
+        }
+    }
+
     private fun decodeTableRows(
         blocks: BlockCache,
         vectorSize: Int,
@@ -1344,31 +1430,16 @@ object DuckDbReader {
             val rowGroupCount = td.readI64Raw()
             if (rowGroupCount <= 0L || rowGroupCount > 1_000_000L) return emptyList()
 
-            val rowsOut = ArrayList<List<String>>(min(spec.totalRows, MAX_PREVIEW_ROWS_PER_TABLE.toLong()).toInt())
-            var remainingBudget = MAX_PREVIEW_ROWS_PER_TABLE
-
+            val indexedGroups = ArrayList<IndexedRowGroup>(min(rowGroupCount, 4096L).toInt())
+            var cumulativeRows = 0L
             for (rgi in 0 until rowGroupCount.toInt()) {
-                if (remainingBudget <= 0) break
                 val rg = readRowGroupSpec(td) ?: break
                 if (rg.tupleCount <= 0 || rg.columnPointers.size < physCols.size) continue
-                val takeRows = min(rg.tupleCount, remainingBudget)
-
-                val decodedColumns = Array(physCols.size) { colIdx ->
-                    val colPtr = rg.columnPointers[colIdx]
-                    val colType = physCols[colIdx].type
-                    decodeColumnValues(blocks, vectorSize, colPtr, colType, takeRows)
-                }
-
-                for (r in 0 until takeRows) {
-                    val row = ArrayList<String>(physCols.size)
-                    for (c in physCols.indices) {
-                        row.add(decodedColumns[c].getOrElse(r) { "NULL" })
-                    }
-                    rowsOut.add(row)
-                }
-                remainingBudget -= takeRows
+                indexedGroups.add(IndexedRowGroup(cumulativeRows, rg.tupleCount, rg.columnPointers))
+                cumulativeRows += rg.tupleCount.toLong()
             }
-            rowsOut
+            if (indexedGroups.isEmpty()) return emptyList()
+            WindowedDuckRowList(blocks, vectorSize, physCols, indexedGroups, cumulativeRows)
         } catch (_: Throwable) {
             null
         }
@@ -1570,42 +1641,90 @@ object DuckDbReader {
         }
     }
 
-    private fun decodeColumnValues(
+    private fun decodeColumnSlice(
         blocks: BlockCache,
         vectorSize: Int,
-        colPtr: MetaPtr,
+        colData: ColumnDataSpec,
         type: DuckType,
-        maxRows: Int
+        startRow: Int,
+        sliceLen: Int
     ): List<String> {
-        if (!colPtr.isValid || maxRows <= 0) return emptyList()
+        if (sliceLen <= 0) return emptyList()
         return try {
-            val d = BinaryDeserializer(MetaChainStream(blocks, colPtr.blockPointer, colPtr.offset))
-            val colData = readPersistentColumnData(d, type)
-            val validMask = decodeValidityMask(blocks, colData.validityPointers, maxRows)
-
-            val out = ArrayList<String>(maxRows)
-            var rowCursor = 0
+            val validMask = decodeValiditySlice(blocks, colData.validityPointers, startRow, sliceLen)
+            val out = ArrayList<String>(sliceLen)
+            val endRow = startRow + sliceLen
+            var segStart = 0
             for (dp in colData.dataPointers) {
-                if (out.size >= maxRows) break
-                val take = min(dp.tupleCount, maxRows - out.size)
-                if (take <= 0) continue
-
-                val segmentValues = decodeSegmentValues(blocks, vectorSize, dp, type, take)
-                for (i in 0 until take) {
-                    val globalIdx = rowCursor + i
-                    val isValid = validMask?.getOrElse(globalIdx) { true } ?: true
-                    if (!isValid || (dp.stats.hasNull && !dp.stats.hasNoNull)) {
-                        out.add("NULL")
-                    } else {
-                        out.add(segmentValues.getOrElse(i) { "NULL" })
+                val segEnd = segStart + dp.tupleCount
+                if (segStart >= endRow) break
+                if (segEnd <= startRow) {
+                    segStart = segEnd
+                    continue
+                }
+                val skipInSeg = (startRow - segStart).coerceAtLeast(0)
+                val neededEndInSeg = min(dp.tupleCount, endRow - segStart)
+                if (neededEndInSeg > skipInSeg) {
+                    val segmentValues = decodeSegmentValues(blocks, vectorSize, dp, type, neededEndInSeg)
+                    for (inSeg in skipInSeg until neededEndInSeg) {
+                        val sliceOffset = (segStart + inSeg) - startRow
+                        val isValid = validMask?.getOrElse(sliceOffset) { true } ?: true
+                        if (!isValid || (dp.stats.hasNull && !dp.stats.hasNoNull)) {
+                            out.add("NULL")
+                        } else {
+                            out.add(segmentValues.getOrElse(inSeg) { "NULL" })
+                        }
                     }
                 }
-                rowCursor += dp.tupleCount
+                segStart = segEnd
             }
             out
         } catch (_: Throwable) {
             emptyList()
         }
+    }
+
+    private fun decodeValiditySlice(
+        blocks: BlockCache,
+        ptrs: List<DataPtrSpec>,
+        startRow: Int,
+        sliceLen: Int
+    ): BooleanArray? {
+        if (ptrs.isEmpty() || sliceLen <= 0) return null
+        val mask = BooleanArray(sliceLen) { true }
+        val endRow = startRow + sliceLen
+        var segStart = 0
+        for (dp in ptrs) {
+            val segEnd = segStart + dp.tupleCount
+            if (segStart >= endRow) break
+            if (segEnd <= startRow) {
+                segStart = segEnd
+                continue
+            }
+            val skipInSeg = (startRow - segStart).coerceAtLeast(0)
+            val neededEndInSeg = min(dp.tupleCount, endRow - segStart)
+            when (dp.compressionType) {
+                COMP_EMPTY, COMP_CONSTANT -> {
+                    val valid = !(dp.stats.hasNull && !dp.stats.hasNoNull)
+                    for (inSeg in skipInSeg until neededEndInSeg) {
+                        mask[(segStart + inSeg) - startRow] = valid
+                    }
+                }
+                COMP_UNCOMPRESSED -> {
+                    val payload = blocks.getBlockPayload(dp.blockId)
+                    if (payload != null) {
+                        for (inSeg in skipInSeg until neededEndInSeg) {
+                            val byteIdx = dp.blockOffset + (inSeg ushr 3)
+                            if (byteIdx in payload.indices) {
+                                mask[(segStart + inSeg) - startRow] = ((payload[byteIdx].toInt() ushr (inSeg and 7)) and 1) != 0
+                            }
+                        }
+                    }
+                }
+            }
+            segStart = segEnd
+        }
+        return mask
     }
 
     private fun readPersistentColumnData(d: BinaryDeserializer, type: DuckType): ColumnDataSpec {
@@ -1686,43 +1805,6 @@ object DuckDbReader {
             }
         }
         return DataPtrSpec(rowStart, tupleCount, blockId, blockOffset, compType, stats, overflowBlocks)
-    }
-
-    private fun decodeValidityMask(
-        blocks: BlockCache,
-        ptrs: List<DataPtrSpec>,
-        maxRows: Int
-    ): BooleanArray? {
-        if (ptrs.isEmpty()) return null
-        val mask = BooleanArray(maxRows) { true }
-        var cursor = 0
-        for (dp in ptrs) {
-            if (cursor >= maxRows) break
-            val take = min(dp.tupleCount, maxRows - cursor)
-            when (dp.compressionType) {
-                COMP_EMPTY -> {
-                    val valid = !(dp.stats.hasNull && !dp.stats.hasNoNull)
-                    for (i in 0 until take) mask[cursor + i] = valid
-                }
-                COMP_CONSTANT -> {
-                    val valid = !(dp.stats.hasNull && !dp.stats.hasNoNull)
-                    for (i in 0 until take) mask[cursor + i] = valid
-                }
-                COMP_UNCOMPRESSED -> {
-                    val payload = blocks.getBlockPayload(dp.blockId)
-                    if (payload != null) {
-                        for (i in 0 until take) {
-                            val byteIdx = dp.blockOffset + (i ushr 3)
-                            if (byteIdx in payload.indices) {
-                                mask[cursor + i] = ((payload[byteIdx].toInt() ushr (i and 7)) and 1) != 0
-                            }
-                        }
-                    }
-                }
-            }
-            cursor += dp.tupleCount
-        }
-        return mask
     }
 
     private fun decodeSegmentValues(

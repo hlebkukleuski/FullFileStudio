@@ -203,7 +203,7 @@ class Iso9660ArchiveSession(private val pfd: ParcelFileDescriptor) : ArchiveSess
                 if (r <= 0) break
                 total += r
                 if (total > 16L * 1024L * 1024L && (total / got.coerceAtLeast(1)) > 150L) {
-                    throw SecurityException("Превышен безопасный лимит распаковки GZIP (защита от Zip-бомб).")
+                    throw SecurityException("GZIP decompression limit exceeded (Zip-Bomb protection).")
                 }
                 bos.write(chunk, 0, r)
             }
@@ -297,7 +297,7 @@ class Iso9660ArchiveSession(private val pfd: ParcelFileDescriptor) : ArchiveSess
                         entryUnpacked += r
                         totalUnpacked += r
                         if (entryUnpacked > 16L * 1024L * 1024L && (entryUnpacked / entryCompHint.coerceAtLeast(1L)) > 150L) {
-                            throw SecurityException("Превышен безопасный лимит распаковки архива (защита от Zip-бомб).")
+                            throw SecurityException("Archive decompression limit exceeded (Zip-Bomb protection).")
                         }
                         if (totalUnpacked > 128L * 1024L * 1024L) break
                         bos.write(chunk, 0, r)

@@ -17,7 +17,6 @@
 
 package me.hlebkukleuski.fullfilestudio.ui.viewer
 
-import android.graphics.Bitmap
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
@@ -29,65 +28,68 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import me.hlebkukleuski.fullfilestudio.core.engine.PackedTileKey
 import me.hlebkukleuski.fullfilestudio.core.engine.grid.SpreadsheetCoordinateUtils
 import me.hlebkukleuski.fullfilestudio.ui.theme.LocalAppPalette
+import me.hlebkukleuski.fullfilestudio.ui.theme.LocalAppStrings
 
 @Composable
 internal fun BitmapTileCanvasViewport(
     flags: ViewerSessionFlags,
-    gestureCallbacks: BitmapGestureCallbacks,
-    activeBitmap: Bitmap?,
-    previousPageBitmap: Bitmap?,
-    renderVersion: Int,
-    currentPage: Int,
-    renderedPage: Int,
-    renderedZoomPermille: Int,
-    renderedTileX: Int,
-    renderedTileY: Int,
-    scale: Float,
-    offset: Offset,
+    gestureContext: BitmapGestureContext,
+    controller: ViewerCanvasController,
+    tileCache: ViewerTileGridCache,
     pageTransitionProgress: Float,
-    pageTransitionDirection: Int,
-    activeSlideTransitionType: String,
-    cachedDocWidth: Float,
-    cachedDocHeight: Float,
-    cachedColWidthsPx: FloatArray?,
-    cachedRowHeightsPx: FloatArray?,
-    activeSheetIndex: Int,
-    activeSearchHighlightMinRenderVersion: Int,
-    activeSearchHighlightSheet: Int,
-    activeSearchHighlightRow: Int,
-    activeSearchHighlightCol: Int,
-    activeSearchHighlightPage: Int,
-    activeSearchHighlightText: String,
-    activeSearchHighlightOccurrence: Int,
     searchHighlightAlpha: Float,
-    ocrLines: List<RecognizedLineUi>,
-    ocrChars: List<RecognizedCharUi>,
-    selStartChar: Int,
-    selEndChar: Int,
-    sheetSelStartRow: Int,
-    sheetSelStartCol: Int,
-    sheetSelEndRow: Int,
-    sheetSelEndCol: Int,
     modifier: Modifier = Modifier
 ) {
     val palette = LocalAppPalette.current
+    val transform = controller.transform
+    val frame = controller.frame
+    val search = controller.search
+    val selection = controller.selection
+    val slide = controller.slide
+
+    val activeBitmap = frame.activeBitmap
+    val previousPageBitmap = frame.previousPageBitmap
+    val renderVersion = frame.renderVersion
+    val currentPage = transform.currentPage
+    val renderedPage = frame.renderedPage
+    val renderedZoomPermille = frame.renderedZoomPermille
+    val renderedTileX = frame.renderedTileX
+    val renderedTileY = frame.renderedTileY
+    val scale = transform.scale
+    val offset = transform.offset
+    val pageTransitionDirection = transform.pageTransitionDirection
+    val activeSlideTransitionType = slide.transitionType
+    val cachedDocWidth = frame.cachedDocWidth
+    val cachedDocHeight = frame.cachedDocHeight
+    val cachedColWidthsPx = frame.cachedColWidthsPx
+    val cachedRowHeightsPx = frame.cachedRowHeightsPx
+    val activeSheetIndex = transform.activeSheetIndex
+    val strings = LocalAppStrings.current
 
     Canvas(
         modifier = modifier
             .fillMaxSize()
-            .viewerBitmapGestureInput(gestureCallbacks)
+            .semantics {
+                contentDescription =
+                    "${strings.pageLabel} ${transform.currentPage + 1}, ${(transform.scale * 100f).roundToInt()}%"
+            }
+            .viewerBitmapGestureInput(gestureContext)
     ) {
         activeBitmap?.let { bmp ->
             if (!bmp.isRecycled) {
                 try {
                     renderVersion.hashCode()
+                    tileCache.tileCacheVersion.hashCode()
                     val screenWInt = size.width.toInt()
                     val screenHInt = size.height.toInt()
                     val transKind = if (flags.isPresentation) activeSlideTransitionType else "vertical_slide"
@@ -166,6 +168,53 @@ internal fun BitmapTileCanvasViewport(
                         alpha = enterAlpha
                     )
 
+                    val activeTileZoom = tileCache.activeTileZoomPermille
+                    if (isLivePageMatch && pageTransitionProgress >= 0.999f &&
+                        scale >= 1.45f && activeTileZoom > 0 &&
+                        cachedDocWidth > 0f && cachedDocHeight > 0f
+                    ) {
+                        val window = ViewerTileGridCache.computeVisibleWindow(
+                            tileZoomPermille = activeTileZoom,
+                            liveScale = scale,
+                            offset = offset,
+                            overviewBufW = bmp.width,
+                            overviewBufH = bmp.height,
+                            docWidth = cachedDocWidth,
+                            docHeight = cachedDocHeight
+                        )
+                        if (window != null) {
+                            val pageCenterScreenX = dstX + dstW * 0.5f
+                            val pageCenterScreenY = dstY + dstH * 0.5f
+                            val pxPerTileUnitX = dstW.toFloat() / (bmp.width.toFloat().coerceAtLeast(1f) * window.effectiveScaleS)
+                            val pxPerTileUnitY = dstH.toFloat() / (bmp.height.toFloat().coerceAtLeast(1f) * window.effectiveScaleS)
+                            for (gy in window.gyMin..window.gyMax) {
+                                val topEdgePx = (pageCenterScreenY + (gy * ViewerTileGridCache.TILE_SIZE_PX - ViewerTileGridCache.HALF_TILE_PX) * pxPerTileUnitY).roundToInt()
+                                val botEdgePx = (pageCenterScreenY + ((gy + 1) * ViewerTileGridCache.TILE_SIZE_PX - ViewerTileGridCache.HALF_TILE_PX) * pxPerTileUnitY).roundToInt()
+                                val tileScreenH = botEdgePx - topEdgePx
+                                if (tileScreenH <= 0) continue
+                                for (gx in window.gxMin..window.gxMax) {
+                                    val key = PackedTileKey.create(
+                                        pageIndex = currentPage,
+                                        tileX = gx * ViewerTileGridCache.TILE_SIZE_PX,
+                                        tileY = gy * ViewerTileGridCache.TILE_SIZE_PX,
+                                        zoomPermille = window.tileZoomPermille
+                                    )
+                                    val tileBmp = tileCache.get(key) ?: continue
+                                    val leftEdgePx = (pageCenterScreenX + (gx * ViewerTileGridCache.TILE_SIZE_PX - ViewerTileGridCache.HALF_TILE_PX) * pxPerTileUnitX).roundToInt()
+                                    val rightEdgePx = (pageCenterScreenX + ((gx + 1) * ViewerTileGridCache.TILE_SIZE_PX - ViewerTileGridCache.HALF_TILE_PX) * pxPerTileUnitX).roundToInt()
+                                    val tileScreenW = rightEdgePx - leftEdgePx
+                                    if (tileScreenW > 0) {
+                                        drawImage(
+                                            image = tileBmp.asImageBitmap(),
+                                            dstOffset = IntOffset(leftEdgePx, topEdgePx),
+                                            dstSize = IntSize(tileScreenW, tileScreenH)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     val offsetX = dstOffset.x.toFloat()
                     val offsetY = dstOffset.y.toFloat()
                     val effScaleX = dstSize.width.toFloat() / bmp.width.toFloat().coerceAtLeast(1f)
@@ -183,24 +232,24 @@ internal fun BitmapTileCanvasViewport(
                             tileX = (-offset.x).roundToInt(),
                             tileY = (-offset.y).roundToInt(),
                             isHexLayout = flags.isHexSession,
-                            hexLineCount = ocrLines.size.coerceAtLeast(1)
+                            hexLineCount = selection.ocrLines.size.coerceAtLeast(1)
                         )
                     } else {
                         null
                     }
 
                     if (flags.isSpreadsheet &&
-                        renderVersion >= activeSearchHighlightMinRenderVersion &&
+                        renderVersion >= search.highlightMinRenderVersion &&
                         searchHighlightAlpha > 0.005f &&
-                        activeSearchHighlightSheet == activeSheetIndex &&
-                        activeSearchHighlightRow >= 0 &&
-                        activeSearchHighlightCol >= 0
+                        search.highlightSheet == activeSheetIndex &&
+                        search.highlightRow >= 0 &&
+                        search.highlightCol >= 0
                     ) {
                         val zoom = scale.coerceIn(0.5f, 4.0f)
                         val colCount = SpreadsheetCoordinateUtils.resolveColumnCount(
                             docWidth = cachedDocWidth,
                             customColWidthsPx = cachedColWidthsPx,
-                            minRequiredCols = activeSearchHighlightCol + 1
+                            minRequiredCols = search.highlightCol + 1
                         )
                         val colOffsets = SpreadsheetCoordinateUtils.computeScaledColumnOffsets(
                             colCount = colCount,
@@ -209,8 +258,8 @@ internal fun BitmapTileCanvasViewport(
                             zoom = zoom
                         )
                         val rawCellRect = SpreadsheetCoordinateUtils.computeCellRectOnBitmap(
-                            startRow = activeSearchHighlightRow,
-                            startCol = activeSearchHighlightCol,
+                            startRow = search.highlightRow,
+                            startCol = search.highlightCol,
                             colOffsets = colOffsets,
                             zoom = zoom,
                             effScrollX = (-offset.x).coerceAtLeast(0f),
@@ -235,26 +284,26 @@ internal fun BitmapTileCanvasViewport(
                             )
                         }
                     } else if (!flags.isSpreadsheet &&
-                        renderVersion >= activeSearchHighlightMinRenderVersion &&
-                        activeSearchHighlightPage == currentPage &&
+                        renderVersion >= search.highlightMinRenderVersion &&
+                        search.highlightPage == currentPage &&
                         searchHighlightAlpha > 0.005f &&
-                        activeSearchHighlightText.isNotEmpty() &&
-                        ocrChars.isNotEmpty()
+                        search.highlightText.isNotEmpty() &&
+                        selection.ocrChars.isNotEmpty()
                     ) {
                         val matchedCharRange = findOcrSearchHighlightRange(
-                            ocrChars = ocrChars,
-                            query = activeSearchHighlightText,
-                            occurrenceIndex = activeSearchHighlightOccurrence
+                            ocrChars = selection.ocrChars,
+                            query = search.highlightText,
+                            occurrenceIndex = search.highlightOccurrence
                         )
                         if (matchedCharRange != null && !matchedCharRange.isEmpty() && livePageBoundsBuf != null) {
-                            val matchedChars = ocrChars.subList(
-                                matchedCharRange.first.coerceIn(0, ocrChars.lastIndex),
-                                (matchedCharRange.last + 1).coerceIn(1, ocrChars.size)
+                            val matchedChars = selection.ocrChars.subList(
+                                matchedCharRange.first.coerceIn(0, selection.ocrChars.lastIndex),
+                                (matchedCharRange.last + 1).coerceIn(1, selection.ocrChars.size)
                             )
                             matchedChars.groupBy { it.lineIndex }.values.forEach { charsInLine ->
                                 val nonBlankInLine = charsInLine.filter { it.text.isNotBlank() }.ifEmpty { charsInLine }
                                 val lineScreenRects = nonBlankInLine.map {
-                                    projectNormRectToScreen(it.normRect, livePageBoundsBuf, screenScaleX, screenScaleY)
+                                    projectNormRectToScreen(it.normRect, livePageBoundsBuf, effScaleX, effScaleY, offsetX, offsetY)
                                 }
                                 val sLeft = lineScreenRects.minOf { it.left }
                                 val sRight = lineScreenRects.maxOf { it.right }
@@ -270,11 +319,11 @@ internal fun BitmapTileCanvasViewport(
                         }
                     }
 
-                    if (flags.isSpreadsheet && sheetSelStartRow >= 0 && sheetSelStartCol >= 0) {
-                        val r0 = minOf(sheetSelStartRow, sheetSelEndRow).coerceAtLeast(0)
-                        val c0 = minOf(sheetSelStartCol, sheetSelEndCol).coerceAtLeast(0)
-                        val r1 = maxOf(sheetSelStartRow, sheetSelEndRow).coerceAtLeast(r0)
-                        val c1 = maxOf(sheetSelStartCol, sheetSelEndCol).coerceAtLeast(c0)
+                    if (flags.isSpreadsheet && selection.sheetSelStartRow >= 0 && selection.sheetSelStartCol >= 0) {
+                        val r0 = minOf(selection.sheetSelStartRow, selection.sheetSelEndRow).coerceAtLeast(0)
+                        val c0 = minOf(selection.sheetSelStartCol, selection.sheetSelEndCol).coerceAtLeast(0)
+                        val r1 = maxOf(selection.sheetSelStartRow, selection.sheetSelEndRow).coerceAtLeast(r0)
+                        val c1 = maxOf(selection.sheetSelStartCol, selection.sheetSelEndCol).coerceAtLeast(c0)
 
                         val zoom = scale.coerceIn(0.5f, 4.0f)
                         val colCount = SpreadsheetCoordinateUtils.resolveColumnCount(
@@ -307,11 +356,11 @@ internal fun BitmapTileCanvasViewport(
                             val sTop = offsetY + cTopBmp * effScaleY
                             val sRight = offsetX + cRightBmp * effScaleX
                             val sBot = offsetY + cBotBmp * effScaleY
-                            val handleColor = Color(0xFF00E676)
+                            val handleColor = palette.accent
                             val handleRadius = 9.dp.toPx()
 
                             drawRect(
-                                color = Color(0x5500E676),
+                                color = palette.accent.copy(alpha = 0.34f),
                                 topLeft = Offset(sLeft, sTop),
                                 size = Size(sRight - sLeft, sBot - sTop)
                             )
@@ -326,9 +375,9 @@ internal fun BitmapTileCanvasViewport(
                         }
                     }
 
-                    if (flags.isGraphicSession && selStartChar < 0 && ocrLines.isNotEmpty() && livePageBoundsBuf != null) {
-                        for (lineUi in ocrLines) {
-                            val sr = projectNormRectToScreen(lineUi.normRect, livePageBoundsBuf, screenScaleX, screenScaleY)
+                    if (flags.isGraphicSession && selection.selStartChar < 0 && selection.ocrLines.isNotEmpty() && livePageBoundsBuf != null) {
+                        for (lineUi in selection.ocrLines) {
+                            val sr = projectNormRectToScreen(lineUi.normRect, livePageBoundsBuf, effScaleX, effScaleY, offsetX, offsetY)
                             drawRoundRect(
                                 color = palette.accent.copy(alpha = 0.22f),
                                 topLeft = Offset(sr.left, sr.top),
@@ -339,31 +388,33 @@ internal fun BitmapTileCanvasViewport(
                         }
                     }
 
-                    if (!flags.isSpreadsheet && selStartChar >= 0 && selEndChar >= 0 && ocrChars.isNotEmpty() && livePageBoundsBuf != null) {
-                        val minC = minOf(selStartChar, selEndChar).coerceIn(0, ocrChars.size - 1)
-                        val maxC = maxOf(selStartChar, selEndChar).coerceIn(0, ocrChars.size - 1)
-                        val selectedChars = ocrChars.subList(minC, maxC + 1)
+                    if (!flags.isSpreadsheet && selection.selStartChar >= 0 && selection.selEndChar >= 0 &&
+                        selection.ocrChars.isNotEmpty() && livePageBoundsBuf != null
+                    ) {
+                        val minC = minOf(selection.selStartChar, selection.selEndChar).coerceIn(0, selection.ocrChars.size - 1)
+                        val maxC = maxOf(selection.selStartChar, selection.selEndChar).coerceIn(0, selection.ocrChars.size - 1)
+                        val selectedChars = selection.ocrChars.subList(minC, maxC + 1)
 
                         selectedChars.groupBy { it.lineIndex }.values.forEach { charsInLine ->
                             val lineScreenRects = charsInLine.map {
-                                projectNormRectToScreen(it.normRect, livePageBoundsBuf, screenScaleX, screenScaleY)
+                                projectNormRectToScreen(it.normRect, livePageBoundsBuf, effScaleX, effScaleY, offsetX, offsetY)
                             }
                             val sLeft = lineScreenRects.minOf { it.left }
                             val sRight = lineScreenRects.maxOf { it.right }
                             val sTop = lineScreenRects.minOf { it.top }
                             val sBot = lineScreenRects.maxOf { it.bottom }
                             drawRoundRect(
-                                color = Color(0x6600E676),
+                                color = palette.accent.copy(alpha = 0.40f),
                                 topLeft = Offset(sLeft, sTop),
                                 size = Size((sRight - sLeft).coerceAtLeast(4f), (sBot - sTop).coerceAtLeast(4f)),
                                 cornerRadius = CornerRadius(4.dp.toPx())
                             )
                         }
 
-                        val startScreenRect = projectNormRectToScreen(ocrChars[minC].normRect, livePageBoundsBuf, screenScaleX, screenScaleY)
-                        val endScreenRect = projectNormRectToScreen(ocrChars[maxC].normRect, livePageBoundsBuf, screenScaleX, screenScaleY)
+                        val startScreenRect = projectNormRectToScreen(selection.ocrChars[minC].normRect, livePageBoundsBuf, effScaleX, effScaleY, offsetX, offsetY)
+                        val endScreenRect = projectNormRectToScreen(selection.ocrChars[maxC].normRect, livePageBoundsBuf, effScaleX, effScaleY, offsetX, offsetY)
                         val handleRadius = 9.dp.toPx()
-                        val handleColor = Color(0xFF00E676)
+                        val handleColor = palette.accent
 
                         val startX = startScreenRect.left
                         val startY = startScreenRect.bottom

@@ -74,7 +74,7 @@ object LegacyAndIsoEngine {
 }
 
 /**
- * Built-in Clean-Room 3D/CAD Session in `:core:engine-api` supporting `glTF 2.0`, `GLB`, `Blender .blend`,
+ * 3D/CAD and document engine delegating module in `:core:engine-document` supporting `glTF 2.0`, `GLB`, `Blender .blend`,
  * `USDZ / USDA / USDC`, `FBX` (Binary & ASCII), `STL` (Binary & ASCII), `OBJ`, `PLY` (Binary & ASCII),
  * `OFF`, `3DS`, `3MF`, `COLLADA .dae`, `STEP / STP`, `IGES / IGS`, `DXF` (Binary & ASCII), and `DWG`
  * with Zero-OOM `ZeroCacheReadableSource` streaming for Standalone APK builds.

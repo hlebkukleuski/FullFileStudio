@@ -26,8 +26,11 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -43,6 +46,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -53,7 +57,7 @@ import me.hlebkukleuski.fullfilestudio.ui.theme.LocalAppPalette
 import me.hlebkukleuski.fullfilestudio.ui.theme.LocalAppStrings
 
 @Composable
-fun EnterpriseErrorDialog(
+fun DocumentErrorDialog(
     badgeText: String,
     badgeColor: Color,
     titleText: String,
@@ -65,6 +69,8 @@ fun EnterpriseErrorDialog(
     onDismissRequest: () -> Unit
 ) {
     val palette = LocalAppPalette.current
+    val buttonContentColor = if (badgeColor.luminance() > 0.45f) Color.Black else Color.White
+    val badgeTextColor = if (palette.isDark) badgeColor else Color(0xFF1A1C24)
     AlertDialog(
         onDismissRequest = onDismissRequest,
         confirmButton = {
@@ -73,7 +79,7 @@ fun EnterpriseErrorDialog(
                 shape = RoundedCornerShape(12.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = badgeColor,
-                    contentColor = Color.Black
+                    contentColor = buttonContentColor
                 )
             ) {
                 Text(primaryButtonText, fontWeight = FontWeight.Bold)
@@ -93,7 +99,7 @@ fun EnterpriseErrorDialog(
                         .background(badgeColor.copy(alpha = 0.2f), RoundedCornerShape(8.dp))
                         .padding(horizontal = 10.dp, vertical = 4.dp)
                 ) {
-                    Text(badgeText, color = badgeColor, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    Text(badgeText, color = badgeTextColor, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                 }
                 Spacer(Modifier.height(8.dp))
                 Text(titleText, color = palette.primaryText, fontWeight = FontWeight.Bold, fontSize = 20.sp)
@@ -103,9 +109,11 @@ fun EnterpriseErrorDialog(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(max = 320.dp)
                     .background(palette.surfaceElevated, RoundedCornerShape(12.dp))
                     .border(1.dp, palette.border, RoundedCornerShape(12.dp))
                     .padding(14.dp)
+                    .verticalScroll(rememberScrollState())
             ) {
                 Text(
                     text = descriptionText,
@@ -145,7 +153,7 @@ fun PasswordUnlockDialog(
                 shape = RoundedCornerShape(12.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = badgeColor,
-                    contentColor = Color.Black
+                    contentColor = if (badgeColor.luminance() > 0.45f) Color.Black else Color.White
                 )
             ) {
                 Text(unlockButtonText, fontWeight = FontWeight.Bold)
@@ -164,20 +172,26 @@ fun PasswordUnlockDialog(
             }
         },
         title = {
+            val badgeTextColor = if (palette.isDark) badgeColor else Color(0xFF1A1C24)
             Column {
                 Box(
                     modifier = Modifier
                         .background(badgeColor.copy(alpha = 0.2f), RoundedCornerShape(8.dp))
                         .padding(horizontal = 10.dp, vertical = 4.dp)
                 ) {
-                    Text(badgeText, color = badgeColor, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    Text(badgeText, color = badgeTextColor, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                 }
                 Spacer(Modifier.height(8.dp))
                 Text(titleText, color = palette.primaryText, fontWeight = FontWeight.Bold, fontSize = 20.sp)
             }
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 360.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -237,7 +251,11 @@ internal fun StandaloneUpdateDialog(
             )
         },
         text = {
-            Column {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 360.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
                 if (release.releaseNotes.isNotBlank()) {
                     Text(
                         text = release.releaseNotes,

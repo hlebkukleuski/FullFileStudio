@@ -21,6 +21,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import java.util.Locale
 import kotlinx.coroutines.CoroutineScope
@@ -71,19 +73,10 @@ fun rememberViewerSessionFlags(
             sessionName.contains("Font", ignoreCase = true)
     }
 
-    val isHtmlSession = remember(session, proxyExt, sessionName) {
-        val firstPageHead = try {
-            session.getPageText(0).take(500).lowercase(Locale.ROOT)
-        } catch (_: Throwable) {
-            ""
-        }
+    val isExplicitHtmlOrMhtml = remember(proxyExt, sessionName) {
         proxyExt in setOf("html", "htm", "xhtml", "mhtml", "mht") ||
             sessionName.contains("Mhtml", ignoreCase = true) ||
-            sessionName.contains("Html", ignoreCase = true) ||
-            firstPageHead.contains("<html") ||
-            firstPageHead.contains("<!doctype html") ||
-            firstPageHead.contains("content-type: multipart/related") ||
-            firstPageHead.contains("content-type: text/html")
+            sessionName.contains("Html", ignoreCase = true)
     }
 
     val isGraphicSession = remember(session, proxyExt, sessionName) {
@@ -116,13 +109,50 @@ fun rememberViewerSessionFlags(
             sessionName.contains("Columnar", ignoreCase = true)
     }
 
-    val isPagedWordDocument = remember(session, proxyExt, sessionName) {
-        (proxyExt in setOf("doc", "dot", "docx", "docm", "dotx", "dotm") || sessionName.contains("DocSession", ignoreCase = true)) &&
-            try {
-                session.getDocumentWidth() > 0f && session.getDocumentHeight() > 0f
-            } catch (_: Throwable) {
-                false
+    val shouldSniffHtmlHead = !isExplicitHtmlOrMhtml &&
+        !is3D && !isHexSession && !isPdfOrFontSession &&
+        !isGraphicSession && !isPresentation && !isSpreadsheet &&
+        (proxyExt.isEmpty() || proxyExt in setOf("txt", "xml"))
+
+    val firstPageHead by produceState("", session, shouldSniffHtmlHead) {
+        value = if (shouldSniffHtmlHead) {
+            withContext(Dispatchers.IO) {
+                try {
+                    session.getPageText(0).take(500).lowercase(Locale.ROOT)
+                } catch (_: Throwable) {
+                    ""
+                }
             }
+        } else {
+            ""
+        }
+    }
+
+    val isHtmlSession = remember(isExplicitHtmlOrMhtml, firstPageHead) {
+        isExplicitHtmlOrMhtml ||
+            firstPageHead.contains("<html") ||
+            firstPageHead.contains("<!doctype html") ||
+            firstPageHead.contains("content-type: multipart/related") ||
+            firstPageHead.contains("content-type: text/html")
+    }
+
+    val isWordCandidate = remember(proxyExt, sessionName) {
+        proxyExt in setOf("doc", "dot", "docx", "docm", "dotx", "dotm") ||
+            sessionName.contains("DocSession", ignoreCase = true)
+    }
+
+    val isPagedWordDocument by produceState(false, session, isWordCandidate) {
+        value = if (isWordCandidate) {
+            withContext(Dispatchers.IO) {
+                try {
+                    session.getDocumentWidth() > 0f && session.getDocumentHeight() > 0f
+                } catch (_: Throwable) {
+                    false
+                }
+            }
+        } else {
+            false
+        }
     }
 
     val isTextReflowCandidate = remember(
@@ -221,7 +251,8 @@ internal fun copyViewerSelectionToClipboard(
     selStartChar: Int,
     selEndChar: Int,
     cleanCurrentPageNativeText: String,
-    onClearSelections: () -> Unit
+    onClearSelections: () -> Unit,
+    onCopiedFeedback: ((String) -> Unit)? = null
 ) {
     if (session.isCopyRestricted) {
         onClearSelections()
@@ -233,6 +264,7 @@ internal fun copyViewerSelectionToClipboard(
         val copied = fullPageTextForReflow.substring(minI, maxI)
         if (copied.isNotEmpty()) {
             clipManager?.setPrimaryClip(ClipData.newPlainText("Selected Text", copied))
+            onCopiedFeedback?.invoke(copied)
         }
     } else if (!useReflowLayout && isSpreadsheet && sheetSelStartRow >= 0 && sheetSelStartCol >= 0) {
         val r0 = minOf(sheetSelStartRow, sheetSelEndRow).coerceAtLeast(0)
@@ -248,52 +280,60 @@ internal fun copyViewerSelectionToClipboard(
             if (copied.isNotEmpty()) {
                 withContext(Dispatchers.Main) {
                     clipManager?.setPrimaryClip(ClipData.newPlainText("Selected Range", copied))
+                    onCopiedFeedback?.invoke(copied)
                 }
             }
         }
     } else if (!useReflowLayout && ocrChars.isNotEmpty() && selStartChar >= 0 && selEndChar >= 0) {
-        val minI = minOf(selStartChar, selEndChar).coerceIn(0, ocrChars.size - 1)
-        val maxI = maxOf(selStartChar, selEndChar).coerceIn(0, ocrChars.size - 1)
-        val copied = buildString {
-            var lastLine = -1
-            var prevRight = -1f
-            var prevWasSpace = false
-            for (i in minI..maxI) {
-                val ch = ocrChars[i]
-                val isSpaceToken = ch.text.isBlank()
-                if (lastLine != -1 && ch.lineIndex != lastLine) {
-                    append('\n')
-                    prevRight = -1f
-                    prevWasSpace = true
-                } else if (lastLine == ch.lineIndex &&
-                    prevRight >= 0f &&
-                    !prevWasSpace &&
-                    !isSpaceToken
-                ) {
-                    val avgH = ch.rect.height().coerceAtLeast(8f)
-                    if (ch.rect.left - prevRight > avgH * 0.30f) {
-                        append(' ')
-                        prevWasSpace = true
-                    }
-                }
-                if (isSpaceToken) {
-                    if (!prevWasSpace && isNotEmpty()) {
-                        append(' ')
-                        prevWasSpace = true
-                    }
-                } else {
-                    append(ch.text)
-                    prevWasSpace = false
-                }
-                lastLine = ch.lineIndex
-                prevRight = ch.rect.right
-            }
-        }.trim()
+        val copied = buildOcrSelectionText(ocrChars, selStartChar, selEndChar)
         if (copied.isNotEmpty()) {
             clipManager?.setPrimaryClip(ClipData.newPlainText("Selected Text", copied))
+            onCopiedFeedback?.invoke(copied)
         }
     } else if (!useReflowLayout && cleanCurrentPageNativeText.isNotBlank()) {
         clipManager?.setPrimaryClip(ClipData.newPlainText("Page Text", cleanCurrentPageNativeText))
+        onCopiedFeedback?.invoke(cleanCurrentPageNativeText)
     }
     onClearSelections()
+}
+
+internal fun buildOcrSelectionText(ocrChars: List<RecognizedCharUi>, selStartChar: Int, selEndChar: Int): String {
+    if (ocrChars.isEmpty() || selStartChar < 0 || selEndChar < 0) return ""
+    val minI = minOf(selStartChar, selEndChar).coerceIn(0, ocrChars.size - 1)
+    val maxI = maxOf(selStartChar, selEndChar).coerceIn(0, ocrChars.size - 1)
+    return buildString {
+        var lastLine = -1
+        var prevRight = -1f
+        var prevWasSpace = false
+        for (i in minI..maxI) {
+            val ch = ocrChars[i]
+            val isSpaceToken = ch.text.isBlank()
+            if (lastLine != -1 && ch.lineIndex != lastLine) {
+                append('\n')
+                prevRight = -1f
+                prevWasSpace = true
+            } else if (lastLine == ch.lineIndex &&
+                prevRight >= 0f &&
+                !prevWasSpace &&
+                !isSpaceToken
+            ) {
+                val avgH = ch.rect.height().coerceAtLeast(8f)
+                if (ch.rect.left - prevRight > avgH * 0.30f) {
+                    append(' ')
+                    prevWasSpace = true
+                }
+            }
+            if (isSpaceToken) {
+                if (!prevWasSpace && isNotEmpty()) {
+                    append(' ')
+                    prevWasSpace = true
+                }
+            } else {
+                append(ch.text)
+                prevWasSpace = false
+            }
+            lastLine = ch.lineIndex
+            prevRight = ch.rect.right
+        }
+    }.trim()
 }

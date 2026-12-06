@@ -17,71 +17,108 @@
 -->
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Open Source Licenses — FullFileStudio</title>
-    <link rel="icon" type="image/png" href="favicon.png">
-    <link rel="apple-touch-icon" href="favicon.png">
-    <meta property="og:title" content="Open Source Licenses — FullFileStudio">
-    <meta property="og:description" content="Third-party open-source attributions and licenses for FullFileStudio">
-    <meta property="og:image" content="https://fullfile.studio/og-image.png">
-    <meta property="og:type" content="website">
-    <style>
-        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; background: #101014; color: #f5f7fa; max-width: 860px; margin: 0 auto; padding: 40px 20px; line-height: 1.6; }
-        h1, h2 { color: #00E676; }
-        a { color: #00E676; text-decoration: none; }
-        a:hover { color: #00C853; text-decoration: underline; }
-        .nav-btn {
-            display: inline-flex;
-            align-items: center;
-            gap: 8px;
-            padding: 10px 20px;
-            background: #1e1e2e;
-            color: #00E676;
-            border: 1px solid #00E676;
-            border-radius: 12px;
-            font-weight: 600;
-            font-size: 0.95rem;
-            text-decoration: none;
-            transition: all 0.2s ease;
-            margin-bottom: 28px;
-        }
-        .nav-btn:hover {
-            background: #00E676;
-            color: #101014;
-            transform: translateY(-2px);
-            box-shadow: 0 4px 12px rgba(0, 230, 118, 0.25);
-            text-decoration: none;
-        }
-        .nav-icon { width: 18px; height: 18px; }
-        pre.license-text {
-            background: #181820;
-            border: 1px solid #313244;
-            border-radius: 10px;
-            padding: 16px;
-            white-space: pre-wrap;
-            word-wrap: break-word;
-            font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-            font-size: 0.82rem;
-            color: #cdd6f4;
-        }
-    </style>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>Open Source Licenses — FullFileStudio</title>
+  <meta name="description" content="Third-party open-source attributions and license texts bundled in FullFileStudio.">
+  <link rel="canonical" href="https://fullfile.studio/licenses.html">
+  <link rel="icon" type="image/png" href="favicon.png">
+  <link rel="apple-touch-icon" href="favicon.png">
+  <meta property="og:title" content="Open Source Licenses — FullFileStudio">
+  <meta property="og:description" content="Third-party open-source attributions and licenses for FullFileStudio">
+  <meta property="og:image" content="https://fullfile.studio/og-image.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:type" content="website">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:image" content="https://fullfile.studio/og-image.png">
+  <link rel="stylesheet" href="styles.css">
+  <script src="site.js" defer></script>
 </head>
 <body>
-    <a href="index.html" class="nav-btn">
-        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-            <line x1="19" y1="12" x2="5" y2="12"></line>
-            <polyline points="12 19 5 12 12 5"></polyline>
-        </svg>
-        <span>Home</span>
-    </a>
+  <a href="#main-content" class="skip-link">Skip to main content</a>
 
-    <h1>Open Source Licenses for FullFileStudio</h1>
-    <p><strong>Effective Date:</strong> November 22, 2026</p>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="site-logo" href="index.html">
+        <img src="favicon.png" width="28" height="28" alt="">
+        <span>FullFileStudio</span>
+      </a>
 
-    <p>FullFileStudio is licensed under the <a href="https://www.gnu.org/licenses/gpl-3.0.html">GNU General Public License v3.0 or later</a>. Complete corresponding source code is published at <a href="https://github.com/hlebkukleuski/FullFileStudio">github.com/hlebkukleuski/FullFileStudio</a>. Individual per-font OFL/GFL/DejaVu license files and the complete Microsoft ONNX Runtime 1.31.1 <code>ThirdPartyNotices.txt</code> are also bundled offline inside the application APK.</p>
+      <nav class="site-nav" aria-label="Primary">
+        <button
+          type="button"
+          class="menu-button"
+          popovertarget="site-menu"
+          popovertargetaction="toggle"
+          aria-controls="site-menu"
+          aria-expanded="false"
+        >
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="4" y1="7" x2="20" y2="7"></line>
+            <line x1="4" y1="12" x2="20" y2="12"></line>
+            <line x1="4" y1="17" x2="20" y2="17"></line>
+          </svg>
+          <span>Menu</span>
+        </button>
 
-    <pre class="license-text">========================================================================
+        <ul id="site-menu" class="site-menu" popover="auto">
+          <li><a href="index.html">Overview</a></li>
+          <li><a href="index.html#formats">Formats</a></li>
+          <li><a href="index.html#security">Security</a></li>
+          <li><a href="index.html#support">Support</a></li>
+          <li><a href="index.html#ratings">Ratings</a></li>
+          <li><a href="index.html#sponsors">Sponsors</a></li>
+          <li><a href="changelog.html">Changelog</a></li>
+          <li><a href="privacy.html">Privacy</a></li>
+          <li><a href="terms.html">Terms</a></li>
+          <li><a href="licenses.html" aria-current="page">Licenses</a></li>
+          <li><a href="https://github.com/hlebkukleuski/FullFileStudio" target="_blank" rel="noopener noreferrer">GitHub</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main-content" class="page-main" tabindex="-1">
+    <div class="container prose">
+      <h1>Open Source Licenses for FullFileStudio</h1>
+      <p class="page-meta"><strong>Effective Date:</strong> November 22, 2026</p>
+
+      <p>FullFileStudio is licensed under the <a href="https://www.gnu.org/licenses/gpl-3.0.html">GNU General Public License v3.0 or later</a>. Complete corresponding source code is published at <a href="https://github.com/hlebkukleuski/FullFileStudio">github.com/hlebkukleuski/FullFileStudio</a>. Individual per-font OFL/GFL/DejaVu license files and the complete Microsoft ONNX Runtime 1.31.1 <code>ThirdPartyNotices.txt</code> are also bundled offline inside the application APK.</p>
+
+      <div class="license-toolbar">
+        <div class="search-field">
+          <label for="license-search">Search inside third-party notices</label>
+          <div class="license-controls">
+            <input
+              id="license-search"
+              class="search-input"
+              type="search"
+              placeholder="Search library, license, or author"
+              autocomplete="off"
+              spellcheck="false"
+            >
+            <button type="button" id="license-prev" class="btn btn-secondary btn-small" disabled>Previous</button>
+            <button type="button" id="license-next" class="btn btn-secondary btn-small" disabled>Next</button>
+            <button type="button" id="license-clear" class="btn btn-secondary btn-small">Clear</button>
+          </div>
+        </div>
+
+        <div class="jump-chips" aria-label="Quick component jumps">
+          <button type="button" class="jump-chip" data-license-jump="PaddleOCR">PaddleOCR</button>
+          <button type="button" class="jump-chip" data-license-jump="ONNX Runtime">ONNX Runtime</button>
+          <button type="button" class="jump-chip" data-license-jump="Apache Commons">Apache Commons</button>
+          <button type="button" class="jump-chip" data-license-jump="Blender">Blender</button>
+          <button type="button" class="jump-chip" data-license-jump="OpenUSD">OpenUSD</button>
+          <button type="button" class="jump-chip" data-license-jump="DjVuLibre">DjVuLibre</button>
+          <button type="button" class="jump-chip" data-license-jump="DejaVu">Fonts</button>
+        </div>
+
+        <p id="license-status" class="search-status" aria-live="polite">Showing full third-party license text</p>
+      </div>
+
+      <pre id="license-pre" class="license-text">========================================================================
 FULLFILESTUDIO — LICENSE &amp; THIRD-PARTY OPEN SOURCE NOTICES
 ========================================================================
 
@@ -201,6 +238,15 @@ Components: androidx.*, com.google.guava:listenablefuture:1.0,
 Copyright (c) 2015-2026 Gradle, Inc. All rights reserved.
 License: Apache License, Version 2.0 (licenses/Apache-2.0.txt)
 Components: gradlew, gradlew.bat, gradle-wrapper.jar
+
+------------------------------------------------------------------------
+1.8 Material Design Icons (vector path data)
+------------------------------------------------------------------------
+Copyright (c) Google LLC.
+License: Apache License, Version 2.0 (licenses/Apache-2.0.txt)
+Component: SVG path data of Material Design / Material Symbols icons
+  (https://github.com/google/material-design-icons) embedded as Compose
+  ImageVector definitions in ui/icons/AppIcons.kt.
 
 ========================================================================
 2. PORTED &amp; ADAPTED OPEN-SOURCE ENGINES
@@ -2746,12 +2792,24 @@ TOMORROW OPEN SOURCE TECHNOLOGY LICENSE 1.0
       defend, and hold each Contributor harmless for any liability
       incurred by, or claims asserted against, such Contributor by reason
       of your accepting any such warranty or additional liability.</pre>
+    </div>
+  </main>
 
-    <p style="margin-top: 40px; border-top: 1px solid #313244; padding-top: 20px; font-size: 0.9rem; color: #6c7086; text-align: center;">
-        <a href="index.html">Home</a> |
-        <a href="privacy.html">Privacy Policy</a> |
-        <a href="terms.html">Terms &amp; License Notice</a> |
-        <a href="changelog.html">Release Changelog</a>
-    </p>
+  <footer class="site-footer">
+    <div class="container footer-grid">
+      <div class="footer-brand">
+        <strong>FullFileStudio</strong>
+        <p>Developed by Hleb Kukleuski &bull; Licensed under GNU GPL v3.0 or later &bull; <a href="mailto:hlebkukleuskiprojectssupport@gmail.com">hlebkukleuskiprojectssupport@gmail.com</a></p>
+      </div>
+
+      <nav class="footer-nav" aria-label="Footer">
+        <a href="index.html">Overview</a>
+        <a href="https://github.com/hlebkukleuski/FullFileStudio" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="changelog.html">Changelog</a>
+        <a href="privacy.html">Privacy</a>
+        <a href="terms.html">Terms</a>
+      </nav>
+    </div>
+  </footer>
 </body>
 </html>

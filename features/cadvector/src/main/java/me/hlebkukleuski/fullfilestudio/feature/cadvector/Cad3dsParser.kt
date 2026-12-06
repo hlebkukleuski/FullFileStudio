@@ -515,7 +515,7 @@ internal fun Stl3dMeshSession.parse3dsScene(fileSize: Long) {
 }
 
 /**
- * Full Clean-Room Khronos glTF 2.0 (`.gltf` JSON & `.glb` Binary) 3D Scene & Mesh Parser.
+ * Khronos glTF 2.0 (`.gltf` JSON & `.glb` Binary) 3D Scene & Mesh Parser.
  * Supports arbitrary file sizes (including `.glb` files > 100 MB) by reading binary buffer views
  * directly from the file descriptor via `Os.pread` when `customBytes == null`.
  */

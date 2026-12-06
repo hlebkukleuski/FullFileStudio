@@ -23,7 +23,7 @@ import me.hlebkukleuski.fullfilestudio.core.document.CfRule
 import me.hlebkukleuski.fullfilestudio.core.document.CfStyle
 import me.hlebkukleuski.fullfilestudio.core.document.CfValueObject
 import me.hlebkukleuski.fullfilestudio.core.document.DmlNode
-import me.hlebkukleuski.fullfilestudio.core.document.EbookTextSession
+import me.hlebkukleuski.fullfilestudio.core.security.XmlSecurity
 import me.hlebkukleuski.fullfilestudio.core.document.ExcelFormula
 import me.hlebkukleuski.fullfilestudio.core.document.ExcelNumberFormat
 import me.hlebkukleuski.fullfilestudio.core.document.FormulaError
@@ -154,8 +154,7 @@ class OdsSpreadsheetSession private constructor(
         val out = HashMap<String, ArrayList<DmlNode>>()
         if (!String(content, StandardCharsets.ISO_8859_1).contains("conditional-format")) return out
         try {
-            val parser = EbookTextSession.createSafeXmlParser()
-            parser.setInput(InputStreamReader(ByteArrayInputStream(content), StandardCharsets.UTF_8))
+            val parser = XmlSecurity.openSecurePullParser(content, "UTF-8", namespaceAware = true)
             var ev = parser.eventType
             var table: String? = null
             var depth = 0
@@ -491,8 +490,7 @@ class OdsSpreadsheetSession private constructor(
             val dataFormats = HashMap<String, String>()
             for (xmlSource in listOfNotNull(stylesBytes, contentBytes)) {
                 try {
-                    val sp = EbookTextSession.createSafeXmlParser()
-                    sp.setInput(InputStreamReader(ByteArrayInputStream(xmlSource), StandardCharsets.UTF_8))
+                    val sp = XmlSecurity.openSecurePullParser(xmlSource, "UTF-8", namespaceAware = true)
                     var ev = sp.eventType
                     var active: OdsStyleRaw? = null
                     var activeDataStyleName: String? = null
@@ -669,8 +667,7 @@ class OdsSpreadsheetSession private constructor(
             var showGrid = true
             settingsBytes?.let { bytes ->
                 try {
-                    val sp = EbookTextSession.createSafeXmlParser()
-                    sp.setInput(InputStreamReader(ByteArrayInputStream(bytes), StandardCharsets.UTF_8))
+                    val sp = XmlSecurity.openSecurePullParser(bytes, "UTF-8", namespaceAware = true)
                     var ev = sp.eventType
                     var inShowGrid = false
                     loop@ while (ev != XmlPullParser.END_DOCUMENT) {
@@ -689,8 +686,7 @@ class OdsSpreadsheetSession private constructor(
             val defaultRowPx = Math.round(baseFontSize * 1.28f * 4f) / 4f * PX_PER_PT
             val defaultColPx = 2.258f * 28.3465f * PX_PER_PT
 
-            val parser = EbookTextSession.createSafeXmlParser()
-            parser.setInput(InputStreamReader(ByteArrayInputStream(contentBytes), StandardCharsets.UTF_8))
+            val parser = XmlSecurity.openSecurePullParser(contentBytes, "UTF-8", namespaceAware = true)
             var ev = parser.eventType
 
             var currentTableName = "Sheet 1"

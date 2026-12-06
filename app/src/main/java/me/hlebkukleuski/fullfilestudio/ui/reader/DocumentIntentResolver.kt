@@ -17,23 +17,57 @@
 
 package me.hlebkukleuski.fullfilestudio.ui.reader
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
+import android.system.Os
+import android.system.OsConstants
 import android.webkit.MimeTypeMap
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.Paths
+import java.nio.file.attribute.BasicFileAttributes
 import java.util.Locale
 import me.hlebkukleuski.fullfilestudio.core.engine.DetectedFormat
 import me.hlebkukleuski.fullfilestudio.core.security.StreamingCacheUtils
 
 /**
  * Resolves incoming Android [Intent] and SAF [Uri] targets into seekable read-only file descriptors,
- * enforcing sandbox URI traversal guards against internal app storage and private FileProvider authorities.
+ * enforcing TOCTOU-free descriptor validation (`/proc/self/fd` + `fstat`) against internal app storage,
+ * device-protected storage, special device nodes, and private FileProvider authorities.
  */
 class DocumentIntentResolver(private val appContext: Context) {
+
+    @SuppressLint("SdCardPath")
+    private fun isForbiddenInternalPath(path: String): Boolean {
+        val normalized = try { File(path).canonicalPath } catch (_: Throwable) { path }
+        val credentialDataDir = try {
+            File(appContext.applicationInfo.dataDir).canonicalPath
+        } catch (_: Throwable) {
+            appContext.applicationInfo.dataDir
+        }
+        val deviceProtectedDataDir = try {
+            appContext.createDeviceProtectedStorageContext().dataDir?.canonicalPath ?: ""
+        } catch (_: Throwable) {
+            ""
+        }
+        if (normalized == credentialDataDir || normalized.startsWith("$credentialDataDir/")) return true
+        if (deviceProtectedDataDir.isNotEmpty() &&
+            (normalized == deviceProtectedDataDir || normalized.startsWith("$deviceProtectedDataDir/"))
+        ) {
+            return true
+        }
+        return normalized.startsWith("/data/data/") ||
+            normalized.startsWith("/data/user/") ||
+            normalized.startsWith("/data/user_de/") ||
+            normalized == "/proc" ||
+            normalized.startsWith("/proc/")
+    }
 
     fun validateUriSecurity(uri: Uri) {
         if (uri.scheme.equals("content", ignoreCase = true) &&
@@ -43,23 +77,89 @@ class DocumentIntentResolver(private val appContext: Context) {
         }
 
         if (uri.scheme.equals("file", ignoreCase = true) && !uri.path.isNullOrEmpty()) {
-            val directFile = File(uri.path!!)
-            val canonical = try { directFile.canonicalPath } catch (_: Throwable) { directFile.absolutePath }
-            val appDataDir = try {
-                File(appContext.applicationInfo.dataDir).canonicalPath
-            } catch (_: Throwable) {
-                appContext.applicationInfo.dataDir
-            }
-            if (canonical == appDataDir ||
-                canonical.startsWith("$appDataDir/") ||
-                canonical.startsWith("/data/data/") ||
-                canonical.startsWith("/data/user/") ||
-                canonical.startsWith("/data/user_de/") ||
-                canonical == "/proc" ||
-                canonical.startsWith("/proc/")
-            ) {
+            if (isForbiddenInternalPath(uri.path!!)) {
                 throw SecurityException("Access to internal application storage via file:// URI is not permitted.")
             }
+        }
+    }
+
+    fun validateOpenedDescriptorSecurity(pfd: ParcelFileDescriptor, rejectPipes: Boolean = false) {
+        try {
+            val st = Os.fstat(pfd.fileDescriptor)
+            if (OsConstants.S_ISCHR(st.st_mode) ||
+                OsConstants.S_ISBLK(st.st_mode) ||
+                OsConstants.S_ISSOCK(st.st_mode) ||
+                OsConstants.S_ISDIR(st.st_mode) ||
+                (rejectPipes && OsConstants.S_ISFIFO(st.st_mode))
+            ) {
+                throw SecurityException("Special device, FIFO pipe, directory, or socket descriptors are not permitted.")
+            }
+        } catch (sec: SecurityException) {
+            throw sec
+        } catch (_: Throwable) {
+        }
+
+        val resolvedFdTarget = try {
+            val rawFd = pfd.fd
+            if (rawFd >= 0) Os.readlink("/proc/self/fd/$rawFd") else null
+        } catch (_: Throwable) {
+            null
+        }
+        if (!resolvedFdTarget.isNullOrEmpty() && resolvedFdTarget.startsWith("/")) {
+            val cleanTarget = resolvedFdTarget.removeSuffix(" (deleted)")
+            if (isForbiddenInternalPath(cleanTarget)) {
+                throw SecurityException("Opened descriptor points to protected internal application storage.")
+            }
+        }
+    }
+
+    /**
+     * Opens a `file://` path using `O_RDONLY | O_NONBLOCK | O_CLOEXEC` so an attacker-supplied
+     * named pipe (`mkfifo`) cannot hang the calling thread inside a blocking `open()` syscall,
+     * validates `fstat` (`S_ISREG`) and `/proc/self/fd` symlink target on the opened descriptor,
+     * clears `O_NONBLOCK` via `fcntl(F_SETFL)` on that same open file description, and duplicates
+     * it into a [ParcelFileDescriptor] without reopening by path.
+     */
+    private fun openRegularFileNonBlocking(path: String): ParcelFileDescriptor {
+        val attrs = try {
+            Files.readAttributes(Paths.get(path), BasicFileAttributes::class.java)
+        } catch (_: Throwable) {
+            null
+        }
+        if (attrs != null && !attrs.isRegularFile) {
+            throw SecurityException("Only regular files may be opened via file:// URIs.")
+        }
+
+        val rawFd = Os.open(
+            path,
+            OsConstants.O_RDONLY or OsConstants.O_NONBLOCK or OsConstants.O_CLOEXEC,
+            0
+        )
+        val pfd = try {
+            val st = Os.fstat(rawFd)
+            if ((st.st_mode and OsConstants.S_IFMT) != 0 && !OsConstants.S_ISREG(st.st_mode)) {
+                throw SecurityException("Only regular files may be opened via file:// URIs.")
+            }
+            try {
+                val flags = Os.fcntlInt(rawFd, OsConstants.F_GETFL, 0)
+                if ((flags and OsConstants.O_NONBLOCK) != 0) {
+                    Os.fcntlInt(rawFd, OsConstants.F_SETFL, flags and OsConstants.O_NONBLOCK.inv())
+                }
+            } catch (errno: android.system.ErrnoException) {
+                throw errno
+            } catch (_: UnsupportedOperationException) {
+                /* Host JVM unit-test shadow where fcntlInt is not emulated */
+            }
+            ParcelFileDescriptor.dup(rawFd)
+        } finally {
+            try { Os.close(rawFd) } catch (_: Throwable) {}
+        }
+        try {
+            validateOpenedDescriptorSecurity(pfd, rejectPipes = true)
+            return pfd
+        } catch (t: Throwable) {
+            try { pfd.close() } catch (_: Throwable) {}
+            throw t
         }
     }
 
@@ -78,20 +178,24 @@ class DocumentIntentResolver(private val appContext: Context) {
         var pfd: ParcelFileDescriptor? = null
         var effectiveUri: Uri = uri
         var lastError: Exception? = null
+        var openedFromFileScheme = false
         val resolver = appContext.contentResolver
 
         if (uri.scheme.equals("file", ignoreCase = true) && !uri.path.isNullOrEmpty()) {
             val directFile = File(uri.path!!)
             if (directFile.exists() && directFile.canRead()) {
                 try {
-                    pfd = ParcelFileDescriptor.open(directFile, ParcelFileDescriptor.MODE_READ_ONLY)
+                    pfd = openRegularFileNonBlocking(directFile.path)
+                    openedFromFileScheme = true
+                } catch (sec: SecurityException) {
+                    throw sec
                 } catch (e: Exception) {
                     lastError = e
                 }
             }
         }
 
-        if (pfd == null) {
+        if (pfd == null && !uri.scheme.equals("file", ignoreCase = true)) {
             try {
                 pfd = resolver.openFileDescriptor(uri, "r")
                 effectiveUri = uri
@@ -101,7 +205,7 @@ class DocumentIntentResolver(private val appContext: Context) {
             }
         }
 
-        if (pfd == null) {
+        if (pfd == null && !uri.scheme.equals("file", ignoreCase = true)) {
             try {
                 pfd = resolver.openAssetFileDescriptor(effectiveUri, "r")?.parcelFileDescriptor
                 if (pfd != null) lastError = null
@@ -111,6 +215,12 @@ class DocumentIntentResolver(private val appContext: Context) {
         }
 
         if (pfd != null) {
+            try {
+                validateOpenedDescriptorSecurity(pfd, rejectPipes = openedFromFileScheme)
+            } catch (sec: SecurityException) {
+                try { pfd.close() } catch (_: Exception) {}
+                throw sec
+            }
             try {
                 return StreamingCacheUtils.ensureSeekableParcelFileDescriptor(
                     contentResolver = resolver,
@@ -129,6 +239,134 @@ class DocumentIntentResolver(private val appContext: Context) {
             throw lastError
         }
 
+        return null
+    }
+
+    fun extractDisplayName(uri: Uri): String {
+        if (uri.scheme == "virtual") {
+            return Uri.decode(uri.toString().removePrefix("virtual://")).substringAfterLast('/')
+        }
+        val resolver = appContext.contentResolver
+        try {
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val name = cursor.getString(0)?.trim().orEmpty()
+                    if (name.isNotEmpty()) return name
+                }
+            }
+        } catch (_: Exception) {}
+        return (uri.lastPathSegment ?: uri.path ?: "").substringAfterLast('/').trim()
+    }
+
+    fun findPersistedTreeCompanionPfd(baseFileName: String, missingResourceName: String): ParcelFileDescriptor? {
+        val perms = try {
+            appContext.contentResolver.persistedUriPermissions.filter { it.isReadPermission }
+        } catch (_: Throwable) {
+            emptyList()
+        }
+        for (perm in perms) {
+            val found = resolveTreeCompanionPfd(perm.uri, baseFileName, missingResourceName)
+            if (found != null) return found
+        }
+        return null
+    }
+
+    fun resolveTreeCompanionPfd(
+        treeUri: Uri,
+        baseFileName: String,
+        missingResourceName: String
+    ): ParcelFileDescriptor? {
+        if (!DocumentsContract.isTreeUri(treeUri)) return null
+        val targetNames = buildCompanionCandidateNames(baseFileName, missingResourceName)
+        if (targetNames.isEmpty()) return null
+        val rootDocId = try {
+            DocumentsContract.getTreeDocumentId(treeUri)
+        } catch (_: Throwable) {
+            return null
+        } ?: return null
+
+        val matchDocId = findDocumentIdInTree(
+            treeUri = treeUri,
+            parentDocId = rootDocId,
+            relativeSegments = missingResourceName.replace('\\', '/').trimStart('/').split('/').filter { it.isNotEmpty() && it != "." && it != ".." },
+            candidateExactNames = targetNames,
+            maxDepth = 3
+        ) ?: return null
+
+        val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, matchDocId)
+        return try {
+            openSeekableDescriptor(
+                uri = docUri,
+                virtualDupProvider = { null },
+                bufferingErrorPrefix = "",
+                onBufferingProgress = {}
+            )
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun buildCompanionCandidateNames(baseFileName: String, missingResourceName: String): List<String> {
+        val cleanMissing = missingResourceName.trim().replace('\\', '/')
+        return if (cleanMissing == "-wal" || cleanMissing == "-shm") {
+            if (baseFileName.isBlank()) emptyList() else listOf("$baseFileName$cleanMissing")
+        } else {
+            val baseOnly = cleanMissing.substringAfterLast('/')
+            if (baseOnly.isBlank()) emptyList() else listOf(baseOnly)
+        }
+    }
+
+    private fun findDocumentIdInTree(
+        treeUri: Uri,
+        parentDocId: String,
+        relativeSegments: List<String>,
+        candidateExactNames: List<String>,
+        maxDepth: Int
+    ): String? {
+        if (maxDepth < 0) return null
+        val resolver = appContext.contentResolver
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE
+        )
+        val subDirs = ArrayList<Pair<String, String>>()
+        try {
+            resolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                if (idIdx < 0 || nameIdx < 0) return null
+                while (cursor.moveToNext()) {
+                    val docId = cursor.getString(idIdx) ?: continue
+                    val dispName = cursor.getString(nameIdx) ?: continue
+                    val mime = if (mimeIdx >= 0) cursor.getString(mimeIdx) else null
+                    val isDir = mime == DocumentsContract.Document.MIME_TYPE_DIR
+                    if (!isDir && candidateExactNames.any { it.equals(dispName, ignoreCase = true) }) {
+                        return docId
+                    }
+                    if (isDir) {
+                        subDirs.add(docId to dispName)
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+            return null
+        }
+
+        if (maxDepth == 0 || subDirs.isEmpty()) return null
+        val expectedDir = if (relativeSegments.size > 1) relativeSegments.first() else null
+        val orderedDirs = if (expectedDir != null) {
+            subDirs.sortedByDescending { it.second.equals(expectedDir, ignoreCase = true) }
+        } else {
+            subDirs
+        }
+        val nextSegments = if (relativeSegments.size > 1) relativeSegments.drop(1) else relativeSegments
+        for ((subId, _) in orderedDirs.take(16)) {
+            val found = findDocumentIdInTree(treeUri, subId, nextSegments, candidateExactNames, maxDepth - 1)
+            if (found != null) return found
+        }
         return null
     }
 
@@ -257,94 +495,97 @@ class DocumentIntentResolver(private val appContext: Context) {
         }
     }
 
-    fun resolveEffectiveExtension(format: DetectedFormat, rawExt: String): String {
-        val cleanExt = rawExt.lowercase(Locale.ROOT).trim()
-        return when (format) {
-            DetectedFormat.PDF -> "pdf"
-            DetectedFormat.DJVU -> "djvu"
-            DetectedFormat.FONT -> if (cleanExt in setOf("ttf", "otf", "ttc", "woff", "woff2", "dfont")) cleanExt else "ttf"
-            DetectedFormat.DOCX -> "docx"
-            DetectedFormat.DOC -> "doc"
-            DetectedFormat.XLSX -> if (cleanExt == "xlsb") "xlsb" else "xlsx"
-            DetectedFormat.XLS -> "xls"
-            DetectedFormat.PPTX -> "pptx"
-            DetectedFormat.PPT -> "ppt"
-            DetectedFormat.ODT -> "odt"
-            DetectedFormat.ODS -> "ods"
-            DetectedFormat.ODP -> "odp"
-            DetectedFormat.RTF -> "rtf"
-            DetectedFormat.EPUB -> "epub"
-            DetectedFormat.FB2 -> "fb2"
-            DetectedFormat.SVG -> "svg"
-            DetectedFormat.SVGZ -> "svgz"
-            DetectedFormat.GLTF -> "gltf"
-            DetectedFormat.GLB -> "glb"
-            DetectedFormat.BLEND -> "blend"
-            DetectedFormat.USDZ -> if (cleanExt in setOf("usd", "usda", "usdc")) cleanExt else "usdz"
-            DetectedFormat.STL -> if (cleanExt in setOf(
-                    "ply", "off", "3ds", "gltf", "glb", "blend", "usdz", "usd", "usda", "usdc",
-                    "fbx", "3mf", "dae", "zae", "step", "stp", "iges", "igs"
-                )
-            ) cleanExt else "stl"
-            DetectedFormat.OBJ -> "obj"
-            DetectedFormat.DXF -> "dxf"
-            DetectedFormat.DWG -> "dwg"
-            DetectedFormat.SQLITE -> "sqlite"
-            DetectedFormat.ACCDB -> "accdb"
-            DetectedFormat.MDB -> "mdb"
-            DetectedFormat.DBF -> "dbf"
-            DetectedFormat.PARQUET -> if (cleanExt in setOf("duckdb", "realm", "bson", "jsonl", "ndjson")) cleanExt else "parquet"
-            DetectedFormat.MHTML -> if (cleanExt == "mht") "mht" else "mhtml"
-            DetectedFormat.ONE -> "one"
-            DetectedFormat.AZW3 -> "azw3"
-            DetectedFormat.MOBI -> "mobi"
-            DetectedFormat.KFX -> "kfx"
-            DetectedFormat.MAX -> "max"
-            DetectedFormat.RVT -> "rvt"
-            DetectedFormat.INDD -> "indd"
-            DetectedFormat.PNG -> "png"
-            DetectedFormat.JPEG -> if (cleanExt in setOf("jpg", "jpeg", "jpe", "jfif")) cleanExt else "jpg"
-            DetectedFormat.WEBP -> "webp"
-            DetectedFormat.GIF -> "gif"
-            DetectedFormat.BMP -> if (cleanExt in setOf("ico", "cur", "wbmp")) cleanExt else "bmp"
-            DetectedFormat.TIFF -> if (cleanExt in setOf("tif", "tiff", "dng", "cr2", "nef", "arw")) cleanExt else "tiff"
-            DetectedFormat.HEIC -> if (cleanExt in setOf("heic", "heif", "hif")) cleanExt else "heic"
-            DetectedFormat.AVIF -> if (cleanExt in setOf("avif", "avifs")) cleanExt else "avif"
-            DetectedFormat.ISO -> "iso"
-            DetectedFormat.ZIP -> when (cleanExt) {
-                "docm", "dotx", "dotm" -> "docx"
-                "xlsm", "xltx", "xltm" -> "xlsx"
-                "xlsb" -> "xlsb"
-                "pptm", "ppsx", "ppsm", "potx", "potm" -> "pptx"
-                "ott" -> "odt"
-                "ots" -> "ods"
-                "otp" -> "odp"
-                "fbz" -> "fb2"
-                "usdz" -> "usdz"
-                "3mf" -> "3mf"
-                "zae" -> "zae"
-                "apk", "jar", "docx", "xlsx", "pptx", "odt", "ods", "odp", "epub", "fb2" -> cleanExt
-                else -> "zip"
-            }
-            DetectedFormat.SEVEN_ZIP -> "7z"
-            DetectedFormat.RAR_V4, DetectedFormat.RAR_V5 -> "rar"
-            DetectedFormat.TAR -> if (cleanExt == "tgz") "tgz" else "tar"
-            DetectedFormat.GZ -> when (cleanExt) {
-                "tgz" -> "tgz"
-                "svgz" -> "svgz"
-                "blend" -> "blend"
-                else -> "gz"
-            }
-            DetectedFormat.BZ2 -> "bz2"
-            DetectedFormat.XZ -> "xz"
-            DetectedFormat.APK -> if (cleanExt == "jar") "jar" else "apk"
-            DetectedFormat.PLAINTEXT -> cleanExt.ifEmpty { "txt" }
-            else -> cleanExt
-        }
-    }
+    fun resolveEffectiveExtension(format: DetectedFormat, rawExt: String): String =
+        resolveEffectiveExtensionForFormat(format, rawExt)
 
     companion object {
         val ARCHIVE_SIZE_SUFFIX_REGEX = Regex(""" \(\d+ B\)$| \(unknown size\)$""", RegexOption.IGNORE_CASE)
+
+        fun resolveEffectiveExtensionForFormat(format: DetectedFormat, rawExt: String): String {
+            val cleanExt = rawExt.lowercase(Locale.ROOT).trim()
+            return when (format) {
+                DetectedFormat.PDF -> "pdf"
+                DetectedFormat.DJVU -> "djvu"
+                DetectedFormat.FONT -> if (cleanExt in setOf("ttf", "otf", "ttc", "woff", "woff2", "dfont")) cleanExt else "ttf"
+                DetectedFormat.DOCX -> "docx"
+                DetectedFormat.DOC -> "doc"
+                DetectedFormat.XLSX -> if (cleanExt == "xlsb") "xlsb" else "xlsx"
+                DetectedFormat.XLS -> "xls"
+                DetectedFormat.PPTX -> "pptx"
+                DetectedFormat.PPT -> "ppt"
+                DetectedFormat.ODT -> "odt"
+                DetectedFormat.ODS -> "ods"
+                DetectedFormat.ODP -> "odp"
+                DetectedFormat.RTF -> "rtf"
+                DetectedFormat.EPUB -> "epub"
+                DetectedFormat.FB2 -> "fb2"
+                DetectedFormat.SVG -> "svg"
+                DetectedFormat.SVGZ -> "svgz"
+                DetectedFormat.GLTF -> "gltf"
+                DetectedFormat.GLB -> "glb"
+                DetectedFormat.BLEND -> "blend"
+                DetectedFormat.USDZ -> if (cleanExt in setOf("usd", "usda", "usdc")) cleanExt else "usdz"
+                DetectedFormat.STL -> if (cleanExt in setOf(
+                        "ply", "off", "3ds", "gltf", "glb", "blend", "usdz", "usd", "usda", "usdc",
+                        "fbx", "3mf", "dae", "zae", "step", "stp", "iges", "igs"
+                    )
+                ) cleanExt else "stl"
+                DetectedFormat.OBJ -> "obj"
+                DetectedFormat.DXF -> "dxf"
+                DetectedFormat.DWG -> "dwg"
+                DetectedFormat.SQLITE -> "sqlite"
+                DetectedFormat.ACCDB -> "accdb"
+                DetectedFormat.MDB -> "mdb"
+                DetectedFormat.DBF -> "dbf"
+                DetectedFormat.PARQUET -> if (cleanExt in setOf("duckdb", "realm", "bson", "jsonl", "ndjson")) cleanExt else "parquet"
+                DetectedFormat.MHTML -> if (cleanExt == "mht") "mht" else "mhtml"
+                DetectedFormat.ONE -> "one"
+                DetectedFormat.AZW3 -> "azw3"
+                DetectedFormat.MOBI -> "mobi"
+                DetectedFormat.KFX -> "kfx"
+                DetectedFormat.MAX -> "max"
+                DetectedFormat.RVT -> "rvt"
+                DetectedFormat.INDD -> "indd"
+                DetectedFormat.PNG -> "png"
+                DetectedFormat.JPEG -> if (cleanExt in setOf("jpg", "jpeg", "jpe", "jfif")) cleanExt else "jpg"
+                DetectedFormat.WEBP -> "webp"
+                DetectedFormat.GIF -> "gif"
+                DetectedFormat.BMP -> if (cleanExt in setOf("ico", "cur", "wbmp")) cleanExt else "bmp"
+                DetectedFormat.TIFF -> if (cleanExt in setOf("tif", "tiff", "dng", "cr2", "nef", "arw")) cleanExt else "tiff"
+                DetectedFormat.HEIC -> if (cleanExt in setOf("heic", "heif", "hif")) cleanExt else "heic"
+                DetectedFormat.AVIF -> if (cleanExt in setOf("avif", "avifs")) cleanExt else "avif"
+                DetectedFormat.ISO -> "iso"
+                DetectedFormat.ZIP -> when (cleanExt) {
+                    "docm", "dotx", "dotm" -> "docx"
+                    "xlsm", "xltx", "xltm" -> "xlsx"
+                    "xlsb" -> "xlsb"
+                    "pptm", "ppsx", "ppsm", "potx", "potm" -> "pptx"
+                    "ott" -> "odt"
+                    "ots" -> "ods"
+                    "otp" -> "odp"
+                    "fbz" -> "fb2"
+                    "usdz" -> "usdz"
+                    "3mf" -> "3mf"
+                    "zae" -> "zae"
+                    "apk", "jar", "docx", "xlsx", "pptx", "odt", "ods", "odp", "epub", "fb2" -> cleanExt
+                    else -> "zip"
+                }
+                DetectedFormat.SEVEN_ZIP -> "7z"
+                DetectedFormat.RAR_V4, DetectedFormat.RAR_V5 -> "rar"
+                DetectedFormat.TAR -> if (cleanExt == "tgz") "tgz" else "tar"
+                DetectedFormat.GZ -> when (cleanExt) {
+                    "tgz" -> "tgz"
+                    "svgz" -> "svgz"
+                    "blend" -> "blend"
+                    else -> "gz"
+                }
+                DetectedFormat.BZ2 -> "bz2"
+                DetectedFormat.XZ -> "xz"
+                DetectedFormat.APK -> if (cleanExt == "jar") "jar" else "apk"
+                DetectedFormat.PLAINTEXT -> cleanExt.ifEmpty { "txt" }
+                else -> cleanExt
+            }
+        }
 
         fun extractIncomingIntentUri(intent: Intent?): Uri? {
             if (intent == null) return null

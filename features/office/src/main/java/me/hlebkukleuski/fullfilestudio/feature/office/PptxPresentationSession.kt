@@ -1,8 +1,18 @@
 /*
  * Copyright (C) 2026 Hleb Kukleuski <hlebkukleuskiprojectssupport@gmail.com>
  *
- * Dual-licensed under GPL-3.0-or-later and Commercial License.
- * See LICENSING.md and LICENSE in the repository root for details.
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <https://gnu.org>.
  */
 
 package me.hlebkukleuski.fullfilestudio.feature.office
@@ -13,13 +23,18 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
 import android.os.ParcelFileDescriptor
+import android.system.Os
+import android.system.OsConstants
+import java.io.FileOutputStream
+import java.nio.ByteBuffer
 import java.util.Locale
 import me.hlebkukleuski.fullfilestudio.core.document.DmlNode
 import me.hlebkukleuski.fullfilestudio.core.document.DmlPackage
 import me.hlebkukleuski.fullfilestudio.core.document.DmlPresentation
 import me.hlebkukleuski.fullfilestudio.core.document.DmlSlideRenderer
+import me.hlebkukleuski.fullfilestudio.core.document.OfficeCrypto
 import me.hlebkukleuski.fullfilestudio.core.engine.DocumentSession
-import me.hlebkukleuski.fullfilestudio.core.engine.PackedTileKey
+import me.hlebkukleuski.fullfilestudio.core.engine.ScratchFiles
 
 class PptxPresentationSession(
     private val pfd: ParcelFileDescriptor,
@@ -31,6 +46,7 @@ class PptxPresentationSession(
 
     private class SlideMeta(val transition: String, val durationMs: Int, val animatedIds: List<String>)
 
+    private var dmlPackage: DmlPackage? = null
     private var presentation: DmlPresentation? = null
     private var renderer: DmlSlideRenderer? = null
     private val metas = ArrayList<SlideMeta>()
@@ -47,10 +63,10 @@ class PptxPresentationSession(
             val lower = name.lowercase(Locale.ROOT)
             !lower.startsWith("ppt/embeddings/") && SKIPPED_MEDIA.none { lower.endsWith(it) }
         }
-        val parts = try {
+        val pkg: DmlPackage = try {
             if (isEncryptedOle2Container(pfd.fileDescriptor)) {
-                val raw = OfficeZipContainerLoader.readRawBytes(pfd, 192 * 1024 * 1024L)
-                val decZip = me.hlebkukleuski.fullfilestudio.core.document.OfficeCrypto.decryptOoxmlBytes(raw, password)
+                val raw = OfficeZipContainerLoader.readRawBytes(pfd, 128L * 1024L * 1024L)
+                val decZip = OfficeCrypto.decryptOoxmlBytes(raw, password)
                 if (decZip == null) {
                     lastErrorMsg = if (password.isNullOrEmpty()) {
                         "PASSWORD_REQUIRED: PowerPoint presentation (.pptx) is encrypted or password protected."
@@ -59,30 +75,78 @@ class PptxPresentationSession(
                     }
                     return
                 }
-                OfficeZipContainerLoader.readZipEntriesFromBytes(decZip, 192 * 1024 * 1024L, filter)
+                openDecryptedPackageInScratchFd(decZip, filter)
             } else {
-                OfficeZipContainerLoader.readZipEntries(pfd = pfd, maxTotalBytes = 192 * 1024 * 1024L, entryFilter = filter)
+                val lazyLoader = OfficeZipContainerLoader.openLazyZipPartLoader(
+                    pfd = pfd,
+                    maxSingleEntryBytes = 48L * 1024L * 1024L,
+                    entryFilter = filter
+                )
+                if (lazyLoader != null) {
+                    DmlPackage(lazyLoader)
+                } else {
+                    DmlPackage(OfficeZipContainerLoader.readZipEntries(pfd = pfd, maxTotalBytes = 64L * 1024L * 1024L, entryFilter = filter))
+                }
             }
         } catch (sec: SecurityException) {
             lastErrorMsg = sec.message
             return
         } catch (e: Exception) {
-            lastErrorMsg = "Повреждённый контейнер PPTX: ${e.localizedMessage}"
+            lastErrorMsg = "Corrupted PPTX container: ${e.localizedMessage ?: e.message}"
             return
         }
+
         val pres = try {
-            DmlPresentation(DmlPackage(parts))
+            DmlPresentation(pkg)
         } catch (e: Exception) {
-            lastErrorMsg = "Повреждённый контейнер PPTX: ${e.localizedMessage}"
+            pkg.close()
+            lastErrorMsg = "Corrupted PPTX presentation structure: ${e.localizedMessage ?: e.message}"
             return
         }
         if (pres.slides.isEmpty()) {
-            lastErrorMsg = "В контейнере PPTX отсутствуют слайды."
+            pkg.close()
+            lastErrorMsg = "PPTX container contains no slides."
             return
         }
+        dmlPackage = pkg
         presentation = pres
         renderer = DmlSlideRenderer(pres)
         for (slide in pres.slides) metas.add(metaFor(slide.root))
+    }
+
+    private fun openDecryptedPackageInScratchFd(decZipBytes: ByteArray, filter: (String) -> Boolean): DmlPackage {
+        val scratchPfd = try {
+            val memFd = Os.memfd_create("pptx_dec", OsConstants.MFD_CLOEXEC)
+            var written = 0
+            while (written < decZipBytes.size) {
+                val n = Os.write(memFd, ByteBuffer.wrap(decZipBytes, written, decZipBytes.size - written))
+                if (n <= 0) break
+                written += n
+            }
+            Os.lseek(memFd, 0L, OsConstants.SEEK_SET)
+            ParcelFileDescriptor.dup(memFd).also {
+                try { Os.close(memFd) } catch (_: Throwable) {}
+            }
+        } catch (_: Throwable) {
+            val tmpFile = ScratchFiles.createTempFile("pptx_dec_", ".zip")
+            FileOutputStream(tmpFile).use { it.write(decZipBytes) }
+            val opened = ParcelFileDescriptor.open(tmpFile, ParcelFileDescriptor.MODE_READ_ONLY)
+            ScratchFiles.delete(tmpFile)
+            opened
+        }
+        val lazyLoader = OfficeZipContainerLoader.openLazyZipPartLoader(
+            pfd = scratchPfd,
+            maxSingleEntryBytes = 48L * 1024L * 1024L,
+            entryFilter = filter
+        )
+        return if (lazyLoader != null) {
+            DmlPackage(lazyLoader) {
+                try { scratchPfd.close() } catch (_: Throwable) {}
+            }
+        } else {
+            try { scratchPfd.close() } catch (_: Throwable) {}
+            DmlPackage(OfficeZipContainerLoader.readZipEntriesFromBytes(decZipBytes, 64L * 1024L * 1024L, filter))
+        }
     }
 
     private fun metaFor(root: DmlNode): SlideMeta {
@@ -144,14 +208,56 @@ class PptxPresentationSession(
         if (idx !in pres.slides.indices) return ""
         val meta = metas.getOrNull(idx) ?: SlideMeta("fade", 320, emptyList())
         val metaLine = "[SLIDE_META:transition=${meta.transition};dur=${meta.durationMs};steps=${meta.animatedIds.size.coerceAtMost(15)}]"
-        val base = plainText(idx)
+        val boxedBody = pres.slideTextWithBoxes(idx).ifEmpty { pres.slideText(idx) }
+        val notes = pres.slides.getOrNull(idx)?.let { pres.notesText(it) }.orEmpty()
+        val base = if (notes.isNotBlank()) "$boxedBody\n\n[Notes]\n$notes".trim() else boxedBody
         return if (base.isEmpty()) metaLine else "$base\n$metaLine"
     }
 
     override fun renderTile(pageIndex: Int, tileX: Int, tileY: Int, zoomPermille: Int, bitmap: Bitmap) {
+        renderSlideRegionInternal(
+            pageIndex = pageIndex,
+            tileCenterX = tileX,
+            tileCenterY = tileY,
+            refWidth = bitmap.width.toFloat(),
+            refHeight = bitmap.height.toFloat(),
+            zoomPermille = zoomPermille,
+            bitmap = bitmap
+        )
+    }
+
+    override fun renderRegionTile(
+        pageIndex: Int,
+        tileCenterX: Int,
+        tileCenterY: Int,
+        referenceWidth: Int,
+        referenceHeight: Int,
+        zoomPermille: Int,
+        tileBitmap: Bitmap
+    ) {
+        renderSlideRegionInternal(
+            pageIndex = pageIndex,
+            tileCenterX = tileCenterX,
+            tileCenterY = tileCenterY,
+            refWidth = referenceWidth.toFloat(),
+            refHeight = referenceHeight.toFloat(),
+            zoomPermille = zoomPermille,
+            bitmap = tileBitmap
+        )
+    }
+
+    private fun renderSlideRegionInternal(
+        pageIndex: Int,
+        tileCenterX: Int,
+        tileCenterY: Int,
+        refWidth: Float,
+        refHeight: Float,
+        zoomPermille: Int,
+        bitmap: Bitmap
+    ) {
         if (isClosed) return
-        lastCanvasWidth = bitmap.width.toFloat()
-        lastCanvasHeight = bitmap.height.toFloat()
+        lastCanvasWidth = refWidth
+        lastCanvasHeight = refHeight
         val isLightTheme = (pageIndex and LIGHT_THEME_PAGE_FLAG) != 0
         val animStep = (pageIndex ushr ANIM_STEP_SHIFT) and 0xF
         val cleanPageIndex = (pageIndex and PAGE_INDEX_MASK).coerceAtLeast(0)
@@ -160,13 +266,16 @@ class PptxPresentationSession(
         val pres = presentation ?: return
         val r = renderer ?: return
         val index = cleanPageIndex.coerceIn(0, pres.slides.size - 1)
-        val zoom = (zoomPermille / 1000f).coerceIn(0.2f, 10.0f)
-        val (cardW, cardH) = computeSlideCardSize(bitmap.width.toFloat(), bitmap.height.toFloat())
-        val left = (bitmap.width - cardW) / 2f
-        val top = (bitmap.height - cardH) / 2f
+        val zoom = (zoomPermille / 1000f).coerceIn(0.25f, 8.0f)
+        val (cardW, cardH) = computeSlideCardSize(refWidth, refHeight)
+        val left = (refWidth - cardW) / 2f
+        val top = (refHeight - cardH) / 2f
         canvas.save()
-        canvas.translate(-tileX.toFloat(), -tileY.toFloat())
-        canvas.scale(zoom, zoom, bitmap.width / 2f, bitmap.height / 2f)
+        canvas.translate(
+            (bitmap.width - refWidth) * 0.5f - tileCenterX.toFloat(),
+            (bitmap.height - refHeight) * 0.5f - tileCenterY.toFloat()
+        )
+        canvas.scale(zoom, zoom, refWidth * 0.5f, refHeight * 0.5f)
         val ids = metas.getOrNull(index)?.animatedIds.orEmpty()
         val hidden = if (animStep in 1..ids.size) ids.subList(animStep, ids.size).toSet() else emptySet()
         try {
@@ -182,10 +291,6 @@ class PptxPresentationSession(
         canvas.restore()
     }
 
-    override fun renderTile(key: PackedTileKey, bitmap: Bitmap) {
-        renderTile(key.zoom, key.x, key.y, 1000, bitmap)
-    }
-
     override fun search(query: String, startPage: Int): Long {
         if (query.isBlank()) return -1L
         val pres = presentation ?: return -1L
@@ -199,6 +304,8 @@ class PptxPresentationSession(
         if (isClosed) return
         isClosed = true
         presentation?.clearCaches()
+        try { dmlPackage?.close() } catch (_: Throwable) {}
+        dmlPackage = null
         try { pfd.close() } catch (_: Exception) {}
     }
 

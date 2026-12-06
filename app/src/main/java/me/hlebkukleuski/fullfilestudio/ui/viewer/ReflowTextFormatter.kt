@@ -34,6 +34,7 @@ import kotlin.math.max
 import kotlin.math.roundToInt
 import kotlinx.coroutines.ensureActive
 import me.hlebkukleuski.fullfilestudio.core.engine.DocumentSession
+import me.hlebkukleuski.fullfilestudio.core.engine.UnwrappableDocumentSession
 import me.hlebkukleuski.fullfilestudio.core.engine.grid.SpreadsheetCoordinateUtils
 import me.hlebkukleuski.fullfilestudio.core.media.MediaPlaybackSession
 import me.hlebkukleuski.fullfilestudio.ocr.PaddleOcrManager
@@ -318,12 +319,16 @@ internal fun buildFallbackCharsFromPageText(
     return linesOut to charsOut
 }
 
+private val SPARSE_ROW_PREFIX_REGEX = Regex("^\\[SP_ROW:(\\d+)](.*)$")
+
 internal fun stripBoundedNativeMarkers(rawPageText: String): String {
-    if (!rawPageText.contains("[PDF_BOX:")) return rawPageText
+    if (!rawPageText.contains("[PDF_BOX:") && !rawPageText.contains("[SP_ROW:")) return rawPageText
     return rawPageText.lineSequence()
         .map { line ->
-            val m = PDF_NATIVE_BOUNDS_LINE_REGEX.matchEntire(line.trim())
-            m?.groupValues?.get(5) ?: line
+            val spMatch = SPARSE_ROW_PREFIX_REGEX.matchEntire(line)
+            val withoutSp = spMatch?.groupValues?.get(2) ?: line
+            val m = PDF_NATIVE_BOUNDS_LINE_REGEX.matchEntire(withoutSp.trim())
+            m?.groupValues?.get(5) ?: withoutSp
         }
         .joinToString("\n")
 }
@@ -579,18 +584,14 @@ private fun AnnotatedString.Builder.appendFormattedInlineSegments(
 }
 
 internal fun resolveMediaPlaybackSession(session: DocumentSession): MediaPlaybackSession? {
-    if (session is MediaPlaybackSession) return session
-    return try {
-        session.javaClass.declaredFields.firstNotNullOfOrNull { field ->
-            field.isAccessible = true
-            field.get(session) as? MediaPlaybackSession
-        }
-    } catch (_: Throwable) {
-        null
+    var cur: DocumentSession = session
+    while (cur is UnwrappableDocumentSession) {
+        cur = cur.delegateSession
     }
+    return cur as? MediaPlaybackSession
 }
 
-private fun buildSnippetAroundMatch(
+internal fun buildSnippetAroundMatch(
     source: String,
     matchStart: Int,
     matchEndExclusive: Int,
@@ -628,7 +629,12 @@ internal suspend fun collectDocumentSearchMatches(
     isHexSession: Boolean,
     isSpreadsheet: Boolean = false,
     sheetNames: List<String> = emptyList(),
-    session: DocumentSession
+    session: DocumentSession,
+    pageOcrProvider: (suspend (pageIndex: Int) -> String)? = null,
+    reflowIllustrationAnchors: List<ImageAnchorMeta> = emptyList(),
+    reflowIllustrationOcrProvider: (suspend (imageIndex: Int) -> String)? = null,
+    includeHybridRasterSearch: Boolean = false,
+    onIncrementalResults: (suspend (List<SearchMatchItem>) -> Unit)? = null
 ): List<SearchMatchItem> {
     val cleanQuery = query.trim()
     if (cleanQuery.isEmpty()) return emptyList()
@@ -675,6 +681,46 @@ internal suspend fun collectDocumentSearchMatches(
             )
             searchPos = matchEnd
         }
+        if (results.isNotEmpty()) {
+            onIncrementalResults?.invoke(results.toList())
+        }
+        if (reflowIllustrationOcrProvider != null && reflowIllustrationAnchors.isNotEmpty() && results.size < MAX_SEARCH_MATCHES) {
+            val scannedImages = HashSet<Int>()
+            for (anchor in reflowIllustrationAnchors) {
+                coroutineContext.ensureActive()
+                if (results.size >= MAX_SEARCH_MATCHES) break
+                if (!scannedImages.add(anchor.imageIndex)) continue
+                val ocrText = try { reflowIllustrationOcrProvider(anchor.imageIndex) } catch (_: Throwable) { "" }
+                if (ocrText.isBlank()) continue
+                val pageIdx = ranges.indexOfFirst { anchor.charOffsetInCleanText in it }.let { idx ->
+                    if (idx >= 0) idx else (ranges.size - 1).coerceAtLeast(0)
+                }
+                var imgPos = 0
+                var imgOcc = 0
+                var addedForImg = false
+                while (imgPos < ocrText.length && results.size < MAX_SEARCH_MATCHES) {
+                    val found = ocrText.indexOf(cleanQuery, imgPos, ignoreCase = true)
+                    if (found < 0) break
+                    val foundEnd = (found + cleanQuery.length).coerceAtMost(ocrText.length)
+                    val (prefix, matched, suffix) = buildSnippetAroundMatch(ocrText, found, foundEnd)
+                    results.add(
+                        SearchMatchItem(
+                            pageIndex = pageIdx,
+                            occurrenceIndexOnPage = imgOcc++,
+                            charStartInPage = 0,
+                            charEndExclusiveInPage = 0,
+                            contextPrefix = prefix,
+                            matchedText = matched,
+                            contextSuffix = suffix,
+                            customBadge = "OCR • #${anchor.imageIndex + 1}"
+                        )
+                    )
+                    addedForImg = true
+                    imgPos = foundEnd
+                }
+                if (addedForImg) onIncrementalResults?.invoke(results.toList())
+            }
+        }
         return results
     }
 
@@ -697,9 +743,12 @@ internal suspend fun collectDocumentSearchMatches(
                     if (pText.isEmpty()) continue
                     val lines = pText.lines()
                     var rowOnPage = 0
-                    for (line in lines) {
-                        if (line.startsWith("=== ") && line.endsWith(" ===")) continue
-                        if (line.isEmpty() && rowOnPage > 0) continue
+                    for (rawLine in lines) {
+                        if (rawLine.startsWith("=== ") && rawLine.endsWith(" ===")) continue
+                        if (rawLine.isEmpty() && rowOnPage > 0) continue
+                        val spMatch = SPARSE_ROW_PREFIX_REGEX.matchEntire(rawLine)
+                        val actualRow = spMatch?.groupValues?.get(1)?.toIntOrNull() ?: rowOnPage
+                        val line = spMatch?.groupValues?.get(2) ?: rawLine
                         val cells = line.split('\t')
                         for (cIdx in cells.indices) {
                             val cellStr = cells[cIdx]
@@ -708,7 +757,7 @@ internal suspend fun collectDocumentSearchMatches(
                                 val matchEnd = (matchPos + cleanQuery.length).coerceAtMost(cellStr.length)
                                 val (prefix, matched, suffix) = buildSnippetAroundMatch(cellStr, matchPos, matchEnd, 20)
                                 val colLetters = SpreadsheetCoordinateUtils.columnIndexToExcelLetters(cIdx)
-                                val globalRowNum = p * 200 + rowOnPage + 1
+                                val globalRowNum = p * 200 + actualRow + 1
                                 val cellRef = "$colLetters$globalRowNum"
                                 val badge = if (sheetCount > 1 && sheetTitle.isNotEmpty()) {
                                     "$sheetTitle • $cellRef"
@@ -725,7 +774,7 @@ internal suspend fun collectDocumentSearchMatches(
                                         matchedText = matched,
                                         contextSuffix = suffix,
                                         sheetIndex = sIdx,
-                                        cellRow = rowOnPage,
+                                        cellRow = actualRow,
                                         cellCol = cIdx,
                                         customBadge = badge
                                     )
@@ -733,7 +782,7 @@ internal suspend fun collectDocumentSearchMatches(
                                 if (results.size >= MAX_SEARCH_MATCHES) break
                             }
                         }
-                        rowOnPage++
+                        rowOnPage = actualRow + 1
                         if (results.size >= MAX_SEARCH_MATCHES) break
                     }
                 }
@@ -760,9 +809,11 @@ internal suspend fun collectDocumentSearchMatches(
         } else null
     } else null
 
-    fun collectMatchesFromPageText(pageIdx: Int, rawPageText: String) {
+    val nativeCountsByPage = HashMap<Int, Int>()
+
+    fun collectMatchesFromPageText(pageIdx: Int, rawPageText: String, badge: String? = null, skipFirstOccurrences: Int = 0): Int {
         val pageText = stripBoundedNativeMarkers(rawPageText)
-        if (pageText.isEmpty()) return
+        if (pageText.isEmpty()) return 0
         val directMatches = pageText.indexOf(cleanQuery, 0, ignoreCase = true) >= 0
         val effectiveNeedles = if (!directMatches && normalizedHexSpaced != null &&
             pageText.indexOf(normalizedHexSpaced, 0, ignoreCase = true) >= 0
@@ -772,6 +823,7 @@ internal suspend fun collectDocumentSearchMatches(
             listOf(cleanQuery)
         }
 
+        var added = 0
         for (needle in effectiveNeedles) {
             var pos = 0
             var occ = 0
@@ -779,22 +831,28 @@ internal suspend fun collectDocumentSearchMatches(
                 val idx = pageText.indexOf(needle, pos, ignoreCase = true)
                 if (idx < 0) break
                 val endIdx = (idx + needle.length).coerceAtMost(pageText.length)
-                val (prefix, matched, suffix) = buildSnippetAroundMatch(pageText, idx, endIdx)
-                results.add(
-                    SearchMatchItem(
-                        pageIndex = pageIdx,
-                        occurrenceIndexOnPage = occ++,
-                        charStartInPage = idx,
-                        charEndExclusiveInPage = endIdx,
-                        contextPrefix = prefix,
-                        matchedText = matched,
-                        contextSuffix = suffix
+                if (occ >= skipFirstOccurrences) {
+                    val (prefix, matched, suffix) = buildSnippetAroundMatch(pageText, idx, endIdx)
+                    results.add(
+                        SearchMatchItem(
+                            pageIndex = pageIdx,
+                            occurrenceIndexOnPage = occ,
+                            charStartInPage = idx,
+                            charEndExclusiveInPage = endIdx,
+                            contextPrefix = prefix,
+                            matchedText = matched,
+                            contextSuffix = suffix,
+                            customBadge = badge
+                        )
                     )
-                )
+                    added++
+                }
+                occ++
                 pos = endIdx
             }
-            if (results.isNotEmpty()) break
+            if (added > 0) break
         }
+        return added
     }
 
     if (totalPages <= 300 && !isHexSession) {
@@ -802,7 +860,10 @@ internal suspend fun collectDocumentSearchMatches(
             coroutineContext.ensureActive()
             if (results.size >= MAX_SEARCH_MATCHES) break
             val pText = try { session.getPageText(p) } catch (_: Throwable) { "" }
-            collectMatchesFromPageText(p, pText)
+            val added = collectMatchesFromPageText(p, pText)
+            if (added > 0) {
+                nativeCountsByPage[p] = added
+            }
         }
     } else {
         var curStartPage = 0
@@ -815,9 +876,10 @@ internal suspend fun collectDocumentSearchMatches(
                 break
             }
             val pText = try { session.getPageText(foundPage) } catch (_: Throwable) { "" }
-            val beforeCount = results.size
-            collectMatchesFromPageText(foundPage, pText)
-            if (results.size == beforeCount) {
+            val added = collectMatchesFromPageText(foundPage, pText)
+            if (added > 0) {
+                nativeCountsByPage[foundPage] = added
+            } else {
                 val preview = stripBoundedNativeMarkers(pText).lineSequence().firstOrNull { it.isNotBlank() }?.trim()?.take(80) ?: "Page ${foundPage + 1}"
                 results.add(
                     SearchMatchItem(
@@ -830,8 +892,33 @@ internal suspend fun collectDocumentSearchMatches(
                         contextSuffix = " — $preview"
                     )
                 )
+                nativeCountsByPage[foundPage] = 1
             }
             curStartPage = foundPage + 1
+        }
+    }
+
+    if (results.isNotEmpty()) {
+        onIncrementalResults?.invoke(results.toList())
+    }
+
+    if (pageOcrProvider != null && !isHexSession && results.size < MAX_SEARCH_MATCHES) {
+        for (p in 0 until totalPages) {
+            coroutineContext.ensureActive()
+            if (results.size >= MAX_SEARCH_MATCHES) break
+            val nativeCount = nativeCountsByPage[p] ?: 0
+            if (nativeCount > 0 && !includeHybridRasterSearch) continue
+            val ocrText = try { pageOcrProvider(p) } catch (ce: kotlinx.coroutines.CancellationException) { throw ce } catch (_: Throwable) { "" }
+            if (ocrText.isBlank()) continue
+            val added = collectMatchesFromPageText(
+                pageIdx = p,
+                rawPageText = ocrText,
+                badge = "OCR",
+                skipFirstOccurrences = nativeCount
+            )
+            if (added > 0) {
+                onIncrementalResults?.invoke(results.toList())
+            }
         }
     }
 

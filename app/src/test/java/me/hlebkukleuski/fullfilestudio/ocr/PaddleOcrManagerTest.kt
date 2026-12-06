@@ -22,13 +22,25 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.Typeface
+import android.util.Base64
+import android.webkit.WebView
 import androidx.test.core.app.ApplicationProvider
+import java.io.ByteArrayOutputStream
 import java.util.Locale
 import kotlin.math.abs
 import kotlinx.coroutines.runBlocking
+import me.hlebkukleuski.fullfilestudio.core.engine.DocumentSession
+import me.hlebkukleuski.fullfilestudio.ui.viewer.HtmlViewerController
+import me.hlebkukleuski.fullfilestudio.ui.viewer.ImageAnchorMeta
+import me.hlebkukleuski.fullfilestudio.ui.viewer.collectDocumentSearchMatches
+import me.hlebkukleuski.fullfilestudio.ui.viewer.extractHtmlEmbeddedDataImages
+import me.hlebkukleuski.fullfilestudio.ui.viewer.projectNormRectToScreen
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -315,16 +327,23 @@ class PaddleOcrManagerTest {
     }
 
     @Test
-    fun nativePageTextReplacesRecognitionThatContradictsIt() {
+    fun unpositionedPageHintNeverOverridesActualNeuralRecognition() {
         val drawn = listOf(
-            DrawnLine("Qwrt zxcv plmk njhb vgyt", 100f, 250f, 48f),
-            DrawnLine("Wsxe dcrf vtgb yhnu jmik", 100f, 500f, 48f)
+            DrawnLine("Hello visual scan line", 100f, 250f, 48f),
+            DrawnLine("Second rasterized row", 100f, 500f, 48f)
         )
-        val nativeLines = listOf("Первая строка настоящего текста", "Вторая строка этого документа")
+        val unrelatedHint = "Completely unrelated hint paragraph one\nUnrelated hint paragraph two"
 
-        val payload = recognize(renderPage(drawn), hint = nativeLines.joinToString("\n"))
+        val payload = recognize(renderPage(drawn), hint = unrelatedHint)
 
-        assertEquals(nativeLines, payload.lines.map { it.text })
+        assertEquals(drawn.map { it.text }, payload.lines.map { it.text })
+
+        val blankBitmap = Bitmap.createBitmap(pageWidth, pageHeight, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.WHITE)
+        }
+        val blankPayload = recognize(blankBitmap, hint = unrelatedHint)
+        assertTrue("Blank image must never fabricate OCR bounding boxes from hint text", blankPayload.lines.isEmpty())
+        assertTrue(blankPayload.chars.isEmpty())
     }
 
     @Test
@@ -350,5 +369,215 @@ class PaddleOcrManagerTest {
         assertEquals("infо@ехатрlе.com", PaddleOcrManager.normalizeIntraWordHomoglyphs("infо@ехатрlе.com"))
         assertEquals("Привет", PaddleOcrManager.normalizeIntraWordHomoglyphs("Привет"))
         assertEquals("Hello", PaddleOcrManager.normalizeIntraWordHomoglyphs("Hello"))
+    }
+
+    @Test
+    fun antiHallucinationArbitrationHomoglyphsAndNormalizedGeometryMappingBehaveConsistently() {
+        val whiteBmp = Bitmap.createBitmap(200, 160, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.WHITE) }
+        val inkBmp = Bitmap.createBitmap(200, 160, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.WHITE)
+            Canvas(this).drawText("Valid line", 14f, 52f, textPaint(26f))
+        }
+        val box = Rect(10, 20, 180, 58)
+        assertFalse(
+            "Pure white background crop must fail contrast gate",
+            PaddleOcrManager.isPlausibleRecognizedLine(
+                "Ghost text",
+                CtcDecodeResult("Ghost text", emptyList(), 10, 0.92f, 0.92f, RecHeadKind.LATIN),
+                box,
+                whiteBmp
+            )
+        )
+        assertFalse(
+            "Degenerate repeated punctuation run must be rejected",
+            PaddleOcrManager.isPlausibleRecognizedLine(
+                "-----",
+                CtcDecodeResult("-----", emptyList(), 10, 0.92f, 0.92f, RecHeadKind.LATIN),
+                box,
+                inkBmp
+            )
+        )
+        assertTrue(
+            PaddleOcrManager.isPlausibleRecognizedLine(
+                "Valid line",
+                CtcDecodeResult("Valid line", emptyList(), 10, 0.85f, 0.85f, RecHeadKind.LATIN),
+                box,
+                inkBmp
+            )
+        )
+        whiteBmp.recycle()
+        inkBmp.recycle()
+
+        val cyrRubScore = PaddleOcrManager.computeScriptArbitrationScore(
+            text = "3750,00 руб.",
+            avgMarginalConfidence = 0.82f,
+            headKind = RecHeadKind.CYRILLIC_ESLAV,
+            counterpartText = "3750,00 pyá.",
+            counterpartConfidence = 0.85f
+        )
+        val latPseudoScore = PaddleOcrManager.computeScriptArbitrationScore(
+            text = "3750,00 pyá.",
+            avgMarginalConfidence = 0.85f,
+            headKind = RecHeadKind.LATIN,
+            counterpartText = "3750,00 руб.",
+            counterpartConfidence = 0.82f
+        )
+        assertTrue("Cyrillic руб. ($cyrRubScore) must outscore Latin pyá. ($latPseudoScore)", cyrRubScore > latPseudoScore)
+
+        val latReportScore = PaddleOcrManager.computeScriptArbitrationScore(
+            text = "Monthly Report",
+            avgMarginalConfidence = 0.90f,
+            headKind = RecHeadKind.LATIN,
+            counterpartText = "Моnthlу Rероrt",
+            counterpartConfidence = 0.86f
+        )
+        val cyrPseudoScore = PaddleOcrManager.computeScriptArbitrationScore(
+            text = "Моnthlу Rероrt",
+            avgMarginalConfidence = 0.86f,
+            headKind = RecHeadKind.CYRILLIC_ESLAV,
+            counterpartText = "Monthly Report",
+            counterpartConfidence = 0.90f
+        )
+        assertTrue("Pure English phrase must outscore Cyrillic head ($latReportScore > $cyrPseudoScore)", latReportScore > cyrPseudoScore)
+
+        val cyrLexicon = setOf("оплату", "руб.", "окно")
+        assertEquals("оплату", normalizeHomoglyphsToTargetScript("oплатy", cyrLexicon))
+        assertEquals("100", normalizeHomoglyphsToTargetScript("100", cyrLexicon))
+        assertEquals("Окно", normalizeHomoglyphsToTargetScript("0кно", cyrLexicon))
+
+        val projected = projectNormRectToScreen(
+            normRect = RectF(0.25f, 0.5f, 0.75f, 1.0f),
+            livePageBoundsBuf = RectF(20f, 40f, 120f, 240f),
+            screenScaleX = 2f,
+            screenScaleY = 1.5f,
+            screenOffsetX = 10f,
+            screenOffsetY = -5f
+        )
+        assertEquals(100f, projected.left, 0.01f)
+        assertEquals(205f, projected.top, 0.01f)
+        assertEquals(200f, projected.right, 0.01f)
+        assertEquals(355f, projected.bottom, 0.01f)
+    }
+
+    @Test
+    fun unmaskedInkThresholdLocalBoxMaskingHtmlDataImagesAndRasterHybridSearchWork() {
+        val sparseBmp = Bitmap.createBitmap(200, 160, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.WHITE)
+            val paint = Paint().apply {
+                color = Color.BLACK
+                strokeWidth = 6f
+            }
+            Canvas(this).drawLine(20f, 30f, 150f, 30f, paint)
+        }
+        assertTrue("Threshold >= 18 hits must detect unmasked foreground stroke", hasUnmaskedForegroundInk(sparseBmp, emptyList()))
+        assertFalse(
+            "Masking the stroke box must clear unmasked ink detection",
+            hasUnmaskedForegroundInk(sparseBmp, listOf(Rect(14, 22, 156, 38)))
+        )
+        sparseBmp.recycle()
+
+        val twoTone = Bitmap.createBitmap(200, 160, Bitmap.Config.ARGB_8888)
+        val c = Canvas(twoTone)
+        val leftColor = Color.rgb(208, 232, 255)
+        val rightColor = Color.rgb(255, 248, 192)
+        c.drawRect(0f, 0f, 100f, 160f, Paint().apply { color = leftColor })
+        c.drawRect(100f, 0f, 200f, 160f, Paint().apply { color = rightColor })
+        c.drawRect(20f, 40f, 60f, 80f, Paint().apply { color = Color.BLACK })
+        c.drawRect(130f, 40f, 170f, 80f, Paint().apply { color = Color.BLACK })
+        val masked = createMaskedBitmapCopy(twoTone, listOf(Rect(20, 40, 60, 80), Rect(130, 40, 170, 80)))!!
+        assertEquals(leftColor, masked.getPixel(40, 60))
+        assertEquals(rightColor, masked.getPixel(150, 60))
+        twoTone.recycle()
+        masked.recycle()
+
+        val icon = Bitmap.createBitmap(24, 24, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.DKGRAY) }
+        val pngBytes = ByteArrayOutputStream().also { icon.compress(Bitmap.CompressFormat.PNG, 100, it) }.toByteArray()
+        icon.recycle()
+        val b64 = Base64.encodeToString(pngBytes, Base64.NO_WRAP)
+        val html = "<html><body><img src=\"data:image/png;base64,$b64\"><img src=\"data:image/png;base64,!!!\"></body></html>"
+        val extracted = extractHtmlEmbeddedDataImages(html)
+        assertEquals(1, extracted.size)
+        assertEquals(24, extracted[0].width)
+        assertEquals(24, extracted[0].height)
+        extracted.forEach { it.recycle() }
+
+        val rasterSession = object : DocumentSession {
+            override val pageCount: Int = 2
+            override fun getPageText(pageIndex: Int): String = if (pageIndex == 0) "" else "Native Header"
+            override fun close() {}
+        }
+        val rasterMatches = runBlocking {
+            collectDocumentSearchMatches(
+                query = "Invoice",
+                useReflowLayout = false,
+                fullReflowText = "",
+                viewportPageRanges = emptyList(),
+                totalPages = 2,
+                isHexSession = false,
+                session = rasterSession,
+                pageOcrProvider = { idx -> if (idx == 0) "Scanned Invoice 42" else "" },
+                includeHybridRasterSearch = false
+            )
+        }
+        assertEquals(1, rasterMatches.size)
+        assertEquals(0, rasterMatches[0].pageIndex)
+        assertEquals("Invoice", rasterMatches[0].matchedText)
+
+        val hybridMatches = runBlocking {
+            collectDocumentSearchMatches(
+                query = "Raster Stamp",
+                useReflowLayout = false,
+                fullReflowText = "",
+                viewportPageRanges = emptyList(),
+                totalPages = 2,
+                isHexSession = false,
+                session = rasterSession,
+                pageOcrProvider = { idx -> if (idx == 1) "Native Header\nRaster Stamp 99" else "" },
+                includeHybridRasterSearch = true
+            )
+        }
+        assertEquals(1, hybridMatches.size)
+        assertEquals(1, hybridMatches[0].pageIndex)
+        assertEquals("Raster Stamp", hybridMatches[0].matchedText)
+
+        val reflowMatches = runBlocking {
+            collectDocumentSearchMatches(
+                query = "Diagram Label",
+                useReflowLayout = true,
+                fullReflowText = "Body paragraph",
+                viewportPageRanges = listOf(0..14),
+                totalPages = 1,
+                isHexSession = false,
+                session = rasterSession,
+                reflowIllustrationAnchors = listOf(ImageAnchorMeta(charOffsetInCleanText = 4, imageIndex = 0)),
+                reflowIllustrationOcrProvider = { idx -> if (idx == 0) "Diagram Label 7" else "" }
+            )
+        }
+        assertEquals(1, reflowMatches.size)
+        assertEquals("OCR • #1", reflowMatches[0].customBadge)
+
+        val htmlController = HtmlViewerController()
+        assertEquals(null, runBlocking { htmlController.captureRenderedSnapshot() })
+        val webView = object : WebView(ApplicationProvider.getApplicationContext<Context>()) {
+            override fun draw(canvas: Canvas) {
+                canvas.drawRect(80f, 80f, 240f, 240f, Paint().apply { color = Color.BLUE })
+            }
+        }
+        webView.left = 0
+        webView.top = 0
+        webView.right = 480
+        webView.bottom = 320
+        assertEquals(480, webView.width)
+        assertEquals(320, webView.height)
+        htmlController.attach(webView)
+        val snap = runBlocking { htmlController.captureRenderedSnapshot(maxDim = 300) }
+        assertTrue(
+            "Attached sized WebView must produce a scaled snapshot bitmap (was ${snap?.width}x${snap?.height})",
+            snap != null && snap.width == 300 && snap.height == 200
+        )
+        assertEquals(Color.BLUE, snap!!.getPixel(100, 100))
+        assertEquals(Color.WHITE, snap.getPixel(2, 2))
+        snap.recycle()
+        htmlController.attach(null)
     }
 }

@@ -21,11 +21,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.Signature
-import android.net.Uri
-import android.os.Build
 import android.provider.Settings
 import androidx.compose.runtime.Stable
 import androidx.core.content.FileProvider
+import androidx.core.net.toUri
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URI
@@ -45,7 +44,7 @@ import me.hlebkukleuski.fullfilestudio.net.Tls13Https
 import org.json.JSONObject
 
 @Stable
-internal class StandaloneUpdateManager(
+class StandaloneUpdateManager(
     private val appContext: Context,
     private val scope: CoroutineScope
 ) {
@@ -80,8 +79,46 @@ internal class StandaloneUpdateManager(
             return host in ALLOWED_DOWNLOAD_HOSTS
         }
 
+        internal fun isValidSha256Hex(candidate: String?): Boolean =
+            candidate != null && candidate.length == 64 && candidate.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+
+        internal fun verifyChecksumStrict(expectedSha256: String?, actualSha256: String) {
+            if (!isValidSha256Hex(expectedSha256)) {
+                throw SecurityException("Release manifest is missing a valid 64-character SHA-256 digest.")
+            }
+            if (!expectedSha256!!.equals(actualSha256, ignoreCase = true)) {
+                throw SecurityException("APK SHA-256 checksum mismatch.")
+            }
+        }
+
         internal fun sha256Hex(digest: ByteArray): String =
             digest.joinToString("") { "%02x".format(Locale.US, it) }
+
+        internal fun parseAndValidateManifest(jsonBody: String): StandaloneReleaseInfo {
+            val json = JSONObject(jsonBody)
+            val remoteCode = json.optInt("versionCode", -1)
+            val remoteName = json.optString("versionName", "").trim()
+            val apkUrl = json.optString("apkUrl", "").trim()
+            val notes = json.optString("releaseNotes", "").trim()
+            val sha256 = json.optString("sha256", "").trim().lowercase(Locale.ROOT)
+
+            if (remoteCode <= 0 || remoteName.isEmpty()) {
+                throw SecurityException("Release manifest is missing versionCode or versionName.")
+            }
+            if (!isAllowedReleaseUrl(apkUrl)) {
+                throw SecurityException("Release manifest apkUrl is not on the official GitHub Releases allowlist.")
+            }
+            if (!isValidSha256Hex(sha256)) {
+                throw SecurityException("Release manifest is missing a valid 64-character SHA-256 digest.")
+            }
+            return StandaloneReleaseInfo(
+                versionCode = remoteCode,
+                versionName = remoteName,
+                apkUrl = apkUrl,
+                releaseNotes = notes,
+                sha256 = sha256
+            )
+        }
 
         internal fun signaturesMatch(installed: Array<Signature>?, candidate: Array<Signature>?): Boolean {
             if (installed.isNullOrEmpty() || candidate.isNullOrEmpty()) return false
@@ -118,25 +155,13 @@ internal class StandaloneUpdateManager(
                 val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
                 conn.disconnect()
 
-                val json = JSONObject(body)
-                val remoteCode = json.optInt("versionCode", BuildConfig.VERSION_CODE)
-                val remoteName = json.optString("versionName", BuildConfig.VERSION_NAME)
-                val apkUrl = json.optString("apkUrl", "").trim()
-                val notes = json.optString("releaseNotes", "").trim()
-                val sha256 = json.optString("sha256", "").trim().lowercase(Locale.ROOT).takeIf { it.length == 64 && it.all { c -> c in '0'..'9' || c in 'a'..'f' } }
-
-                if (remoteCode > BuildConfig.VERSION_CODE && isAllowedReleaseUrl(apkUrl)) {
+                val manifest = parseAndValidateManifest(body)
+                if (manifest.versionCode > BuildConfig.VERSION_CODE) {
                     _state.update {
                         it.copy(
                             isChecking = false,
                             isUpToDate = false,
-                            availableRelease = StandaloneReleaseInfo(
-                                versionCode = remoteCode,
-                                versionName = remoteName,
-                                apkUrl = apkUrl,
-                                releaseNotes = notes,
-                                sha256 = sha256
-                            )
+                            availableRelease = manifest
                         )
                     }
                 } else {
@@ -159,9 +184,7 @@ internal class StandaloneUpdateManager(
     }
 
     private fun verifyDownloadedApk(apkFile: File, expectedSha256: String?, actualSha256: String) {
-        if (expectedSha256 != null && !expectedSha256.equals(actualSha256, ignoreCase = true)) {
-            throw SecurityException("APK SHA-256 checksum mismatch.")
-        }
+        verifyChecksumStrict(expectedSha256, actualSha256)
         val pm = appContext.packageManager
         val archiveInfo = pm.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.GET_SIGNING_CERTIFICATES)
             ?: throw SecurityException("Downloaded file is not a valid Android APK.")
@@ -183,19 +206,19 @@ internal class StandaloneUpdateManager(
         }
     }
 
-    fun downloadAndInstall(activityContext: Context) {
+    fun downloadAndInstall() {
         val release = _state.value.availableRelease ?: return
         if (_state.value.isDownloading) return
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !appContext.packageManager.canRequestPackageInstalls()) {
+        if (!appContext.packageManager.canRequestPackageInstalls()) {
             try {
                 val permIntent = Intent(
                     Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                    Uri.parse("package:${appContext.packageName}")
+                    "package:${appContext.packageName}".toUri()
                 ).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
-                activityContext.startActivity(permIntent)
+                appContext.startActivity(permIntent)
             } catch (_: Throwable) {}
             return
         }
@@ -290,7 +313,7 @@ internal class StandaloneUpdateManager(
                             availableRelease = null
                         )
                     }
-                    activityContext.startActivity(installIntent)
+                    appContext.startActivity(installIntent)
                 }
             } catch (e: Throwable) {
                 try { if (apkFile.exists()) apkFile.delete() } catch (_: Throwable) {}

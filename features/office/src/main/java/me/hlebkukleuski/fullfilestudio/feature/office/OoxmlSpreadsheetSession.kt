@@ -32,7 +32,7 @@ import me.hlebkukleuski.fullfilestudio.core.document.DmlNode
 import me.hlebkukleuski.fullfilestudio.core.document.DmlPackage
 import me.hlebkukleuski.fullfilestudio.core.document.DmlPresentation
 import me.hlebkukleuski.fullfilestudio.core.document.DmlSlideRenderer
-import me.hlebkukleuski.fullfilestudio.core.document.EbookTextSession
+import me.hlebkukleuski.fullfilestudio.core.security.XmlSecurity
 import me.hlebkukleuski.fullfilestudio.core.document.ExcelFormula
 import me.hlebkukleuski.fullfilestudio.core.document.ExcelNumberFormat
 import me.hlebkukleuski.fullfilestudio.core.document.FormulaError
@@ -51,8 +51,9 @@ class OoxmlSpreadsheetSession(
     private val password: String? = null
 ) : SpreadsheetGridSession() {
     companion object {
-        private const val MAX_SHEET_ROWS = 10_000
-        private const val MAX_SHEET_COLS = 256
+        private const val MAX_SHEET_ROWS = 1_048_576
+        private const val MAX_SHEET_COLS = 16_384
+        private const val MAX_POPULATED_CELLS_PER_SHEET = 500_000
 
         private val INDEXED_EXCEL_COLORS = mapOf(
             0 to Color.rgb(0, 0, 0),
@@ -146,8 +147,7 @@ class OoxmlSpreadsheetSession(
 
     private fun parseExcelThemeXml(themeBytes: ByteArray) {
         try {
-            val parser = EbookTextSession.createSafeXmlParser()
-            parser.setInput(InputStreamReader(ByteArrayInputStream(themeBytes), StandardCharsets.UTF_8))
+            val parser = XmlSecurity.openSecurePullParser(themeBytes, "UTF-8", namespaceAware = true)
             var ev = parser.eventType
             var inClrScheme = false
             var slotIdx = -1
@@ -600,7 +600,7 @@ class OoxmlSpreadsheetSession(
         sheetBytes: ByteArray,
         sharedStrings: List<String>
     ): SheetModel {
-        val rowsMap = TreeMap<Int, ArrayList<String>>()
+        val sparseRows = SparseSheetGrid()
         val colWidths = HashMap<Int, Float>()
         val colStyles = HashMap<Int, SheetCellStyle>()
         val rowHeights = HashMap<Int, Float>()
@@ -614,15 +614,16 @@ class OoxmlSpreadsheetSession(
         var pos = 0
         var currentRowIdx = -1
         var maxColSeen = -1
+        var populatedCells = 0
         var showGrid = true
         var defaultRow = Math.round(defaultFontSize * 1.364f * 4f) / 4f * PX_PER_PT
         val defaultCol = defaultExcelColumnWidthPx()
 
         fun putCellAt(r: Int, col: Int, value: String, styleRef: Int, kind: Int = 0, fmt: ExcelNumberFormat.Result? = null) {
             if (r !in 0 until MAX_SHEET_ROWS || col !in 0 until MAX_SHEET_COLS) return
-            val rowList = rowsMap.getOrPut(r) { ArrayList() }
-            while (rowList.size <= col) rowList.add("")
-            rowList[col] = value
+            if (populatedCells >= MAX_POPULATED_CELLS_PER_SHEET) return
+            sparseRows.putCell(r, col, value)
+            if (value.isNotEmpty()) populatedCells++
             if (col > maxColSeen) maxColSeen = col
             val key = packCoord(r, col)
             xfStyles.getOrNull(styleRef)?.style?.let { if (styles.size < 250_000) styles[key] = it }
@@ -651,7 +652,7 @@ class OoxmlSpreadsheetSession(
         var iconFlags = 0
         val iconSets = listOf("3Arrows", "3ArrowsGray", "3Flags", "3TrafficLights1", "3TrafficLights2", "3Signs", "3Symbols", "3Symbols2", "4Arrows", "4ArrowsGray", "4RedToBlack", "4Rating", "4TrafficLights", "5Arrows", "5ArrowsGray", "5Rating", "5Quarters", "3Stars", "3Triangles", "5Boxes")
 
-        while (pos < sheetBytes.size && rowsMap.size < MAX_SHEET_ROWS) {
+        while (pos < sheetBytes.size && populatedCells < MAX_POPULATED_CELLS_PER_SHEET) {
             val hdr = readBiff12RecordHeader(sheetBytes, pos) ?: break
             val (recId, recLen, dataStart) = hdr
             when (recId) {
@@ -745,7 +746,9 @@ class OoxmlSpreadsheetSession(
                             else if (miy > 0) rowHeights[currentRowIdx] = miy / 20f * PX_PER_PT
                             if ((fl and 0x4000) != 0) xfStyles.getOrNull(ixfe)?.style?.let { rowStyles[currentRowIdx] = it }
                         }
-                        rowsMap.getOrPut(currentRowIdx) { ArrayList() }
+                        if (rowHeights.containsKey(currentRowIdx) || rowStyles.containsKey(currentRowIdx)) {
+                            sparseRows.touchRow(currentRowIdx)
+                        }
                     }
                 }
                 0x0001 -> if (recLen >= 8 && currentRowIdx >= 0) {
@@ -822,22 +825,14 @@ class OoxmlSpreadsheetSession(
             pos = dataStart + recLen
         }
 
-        while (rowsMap.isNotEmpty()) {
-            val last = rowsMap.lastKey()
-            val row = rowsMap[last]!!
-            if (row.isEmpty() && !rowHeights.containsKey(last) && !rowStyles.containsKey(last)) rowsMap.remove(last) else break
-        }
-        val maxRowKey = rowsMap.keys.maxOrNull() ?: -1
-        val denseRows = ArrayList<List<String>>(maxRowKey + 1)
-        for (r in 0..maxRowKey) denseRows.add(rowsMap[r] ?: emptyList())
         val colCount = maxColSeen + 1
         val model = SheetModel(
             name = sheetName,
-            rows = denseRows,
+            rows = sparseRows,
             styles = styles,
             colWidthsPx = if (colCount > 0) FloatArray(colCount) { c -> colWidths[c] ?: defaultCol } else null,
             mergedRegions = merges,
-            rowHeightsPx = if (denseRows.isNotEmpty()) FloatArray(denseRows.size) { r -> rowHeights[r] ?: defaultRow } else null,
+            rowHeightsPx = if (sparseRows.isNotEmpty() && rowHeights.isNotEmpty()) FloatArray(sparseRows.size) { r -> rowHeights[r] ?: defaultRow } else null,
             flags = flags,
             formatColors = formatColors,
             fills = fills,
@@ -1009,8 +1004,7 @@ class OoxmlSpreadsheetSession(
         val sharedStrings = mutableListOf<String>()
         zipEntries["xl/sharedStrings.xml"]?.let { ssBytes ->
             try {
-                val parser = EbookTextSession.createSafeXmlParser()
-                parser.setInput(InputStreamReader(ByteArrayInputStream(ssBytes), StandardCharsets.UTF_8))
+                val parser = XmlSecurity.openSecurePullParser(ssBytes, "UTF-8", namespaceAware = true)
                 var event = parser.eventType
                 var currentSi = StringBuilder()
                 var inSi = false
@@ -1052,8 +1046,7 @@ class OoxmlSpreadsheetSession(
             ?: zipEntries.entries.firstOrNull { it.key.endsWith("workbook.xml.rels", ignoreCase = true) }?.value
         if (relsBytes != null) {
             try {
-                val parser = EbookTextSession.createSafeXmlParser()
-                parser.setInput(InputStreamReader(ByteArrayInputStream(relsBytes), StandardCharsets.UTF_8))
+                val parser = XmlSecurity.openSecurePullParser(relsBytes, "UTF-8", namespaceAware = true)
                 var ev = parser.eventType
                 while (ev != XmlPullParser.END_DOCUMENT) {
                     val local = parser.name?.substringAfterLast(':')?.lowercase(Locale.ROOT) ?: ""
@@ -1080,8 +1073,7 @@ class OoxmlSpreadsheetSession(
             ?: zipEntries.entries.firstOrNull { it.key.endsWith("/workbook.xml", ignoreCase = true) }?.value
         if (wbXml != null) {
             try {
-                val parser = EbookTextSession.createSafeXmlParser()
-                parser.setInput(InputStreamReader(ByteArrayInputStream(wbXml), StandardCharsets.UTF_8))
+                val parser = XmlSecurity.openSecurePullParser(wbXml, "UTF-8", namespaceAware = true)
                 var ev = parser.eventType
                 while (ev != XmlPullParser.END_DOCUMENT) {
                     val local = parser.name?.substringAfterLast(':')?.lowercase(Locale.ROOT) ?: ""
@@ -1140,7 +1132,7 @@ class OoxmlSpreadsheetSession(
             if (sheetPath.contains("/chartsheets/", ignoreCase = true)) {
                 if (drawings.isNotEmpty()) {
                     sheetDrawings[sheetName.lowercase(Locale.ROOT)] = drawings
-                    pendingSheets.add(RawWorksheetParseResult(sheetName, ArrayList(), HashMap(), emptyMap(), null, emptyList(), chartSheet = true))
+                    pendingSheets.add(RawWorksheetParseResult(sheetName, SparseSheetGrid(), HashMap(), emptyMap(), null, emptyList(), chartSheet = true))
                 }
                 continue
             }
@@ -1175,8 +1167,8 @@ class OoxmlSpreadsheetSession(
         if (pendingSheets.any { it.formulas.isNotEmpty() }) {
             for (ps in pendingSheets) {
                 if (ps.chartSheet) continue
-                workbook.add(FormulaWorkbook.Sheet(ps.name, ps.grid.size, maxOf(ps.grid.maxOfOrNull { it.size } ?: 0, 1), ps.formulas) { r, c ->
-                    rawFor(ps.name)[packCoord(r, c)]?.toDoubleOrNull() ?: typedCell(ps.grid.getOrNull(r)?.getOrNull(c), ps.flags[r]?.getOrNull(c)?.toInt() ?: 0)
+                workbook.add(FormulaWorkbook.Sheet(ps.name, ps.grid.size, maxOf(ps.grid.maxColCount, 1), ps.formulas) { r, c ->
+                    rawFor(ps.name)[packCoord(r, c)]?.toDoubleOrNull() ?: typedCell(ps.grid.cellOrEmpty(r, c), ps.flags[r]?.getOrNull(c)?.toInt() ?: 0)
                 })
             }
         }
@@ -1189,29 +1181,28 @@ class OoxmlSpreadsheetSession(
                 for ((key, v) in computed) {
                     val r = (key ushr 32).toInt()
                     val c = (key and 0xFFFFFFFFL).toInt()
-                    val row = ps.grid.getOrNull(r) ?: continue
-                    while (row.size <= c) row.add("")
+                    if (r !in 0 until MAX_SHEET_ROWS || c !in 0 until MAX_SHEET_COLS) continue
                     when (v) {
                         is Double -> {
                             val xf = xfStyles.getOrNull(ps.formulaXf[key] ?: -1)
                             val res = ExcelNumberFormat.format(v, xf?.numFmtId ?: 0, xf?.formatCode, use1904DateSystem)
-                            row[c] = res.text
+                            ps.grid.putCell(r, c, res.text)
                             rowFlags(ps.flags, r, c, SheetCellFlags.NUMBER or (if (res.general) SheetCellFlags.GENERAL else 0))
                             res.color?.let { ps.formatColors[key] = it }
                             if (res.fillAt >= 0) ps.fills[key] = (res.fillAt shl 16) or res.fillChar.code
                         }
-                        is Boolean -> { row[c] = if (v) "TRUE" else "FALSE"; rowFlags(ps.flags, r, c, SheetCellFlags.BOOL) }
-                        is FormulaError -> { row[c] = v.code; rowFlags(ps.flags, r, c, SheetCellFlags.ERROR) }
-                        null -> row[c] = ""
-                        else -> row[c] = v.toString()
+                        is Boolean -> { ps.grid.putCell(r, c, if (v) "TRUE" else "FALSE"); rowFlags(ps.flags, r, c, SheetCellFlags.BOOL) }
+                        is FormulaError -> { ps.grid.putCell(r, c, v.code); rowFlags(ps.flags, r, c, SheetCellFlags.ERROR) }
+                        null -> ps.grid.putCell(r, c, "")
+                        else -> ps.grid.putCell(r, c, v.toString())
                     }
                 }
             }
             val drawings = sheetDrawings[ps.name.lowercase(Locale.ROOT)].orEmpty()
             if (!ps.chartSheet && drawings.isNotEmpty()) padGridForDrawings(ps.grid, drawings, MAX_SHEET_ROWS, MAX_SHEET_COLS)
-            val colCount = maxOf(ps.grid.maxOfOrNull { it.size } ?: 0, ps.colWidthsPx?.size ?: 0)
-            val widths = if (ps.chartSheet) null else FloatArray(colCount) { c -> ps.colWidthsPx?.getOrNull(c) ?: ps.colWidthMap[c] ?: ps.defaultColWidthPx }
-            val heights = if (ps.chartSheet || ps.grid.isEmpty()) null else FloatArray(ps.grid.size) { r -> ps.rowHeights[r] ?: ps.defaultRowHeightPx }
+            val colCount = maxOf(ps.grid.maxColCount, ps.colWidthsPx?.size ?: 0)
+            val widths = if (ps.chartSheet || colCount <= 0) null else FloatArray(colCount) { c -> ps.colWidthsPx?.getOrNull(c) ?: ps.colWidthMap[c] ?: ps.defaultColWidthPx }
+            val heights = if (ps.chartSheet || ps.grid.isEmpty() || ps.rowHeights.isEmpty()) null else FloatArray(ps.grid.size) { r -> ps.rowHeights[r] ?: ps.defaultRowHeightPx }
             val model =
                 SheetModel(
                     name = ps.name,
@@ -1271,7 +1262,7 @@ class OoxmlSpreadsheetSession(
 
     private class RawWorksheetParseResult(
         val name: String,
-        val grid: ArrayList<ArrayList<String>>,
+        val grid: SparseSheetGrid,
         val formulas: HashMap<Long, String>,
         val styles: Map<Long, SheetCellStyle>,
         val colWidthsPx: FloatArray?,
@@ -1293,8 +1284,7 @@ class OoxmlSpreadsheetSession(
     private fun rawNumericValues(sheetBytes: ByteArray): Map<Long, String> {
         val out = HashMap<Long, String>()
         try {
-            val parser = EbookTextSession.createSafeXmlParser()
-            parser.setInput(InputStreamReader(ByteArrayInputStream(sheetBytes), StandardCharsets.UTF_8))
+            val parser = XmlSecurity.openSecurePullParser(sheetBytes, "UTF-8", namespaceAware = true)
             var ev = parser.eventType
             var key = -1L
             var numeric = false
@@ -1378,8 +1368,7 @@ class OoxmlSpreadsheetSession(
     private fun xmlSubtrees(bytes: ByteArray, names: Set<String>): List<DmlNode> {
         val out = ArrayList<DmlNode>()
         try {
-            val parser = EbookTextSession.createSafeXmlParser()
-            parser.setInput(InputStreamReader(ByteArrayInputStream(bytes), StandardCharsets.UTF_8))
+            val parser = XmlSecurity.openSecurePullParser(bytes, "UTF-8", namespaceAware = true)
             val stack = ArrayList<DmlNode>()
             var ev = parser.eventType
             var count = 0
@@ -1504,7 +1493,7 @@ class OoxmlSpreadsheetSession(
         sheetBytes: ByteArray,
         sharedStrings: List<String>
     ): RawWorksheetParseResult {
-        val grid = ArrayList<ArrayList<String>>()
+        val grid = SparseSheetGrid()
         val stylesMap = HashMap<Long, SheetCellStyle>()
         val formulasMap = HashMap<Long, String>()
         val formulaXf = HashMap<Long, Int>()
@@ -1521,12 +1510,12 @@ class OoxmlSpreadsheetSession(
         var defaultColWidth = defaultExcelColumnWidthPx()
         var maxColSeen = -1
         var maxWidthCol = -1
+        var populatedCells = 0
 
         try {
-            val parser = EbookTextSession.createSafeXmlParser()
-            parser.setInput(InputStreamReader(ByteArrayInputStream(sheetBytes), StandardCharsets.UTF_8))
+            val parser = XmlSecurity.openSecurePullParser(sheetBytes, "UTF-8", namespaceAware = true)
             var event = parser.eventType
-            var currentRow: ArrayList<String>? = null
+            var currentRowActive = false
             var currentRowIdx = -1
             var currentCellType: String? = null
             var currentCellStyleIdx = -1
@@ -1541,7 +1530,7 @@ class OoxmlSpreadsheetSession(
             val cellTextBuilder = StringBuilder()
             val formulaTextBuilder = StringBuilder()
 
-            while (event != XmlPullParser.END_DOCUMENT && grid.size <= MAX_SHEET_ROWS) {
+            while (event != XmlPullParser.END_DOCUMENT && populatedCells < MAX_POPULATED_CELLS_PER_SHEET) {
                 val local = parser.name?.substringAfterLast(':')?.lowercase(Locale.ROOT) ?: ""
                 when (event) {
                     XmlPullParser.START_TAG -> {
@@ -1570,7 +1559,8 @@ class OoxmlSpreadsheetSession(
                                     widthChars != null && widthChars >= 0f -> SpreadsheetCoordinateUtils.excelCharWidthToPixels(widthChars)
                                     else -> null
                                 }
-                                for (c in startC..endC) {
+                                val spanCap = minOf(endC, startC + 1024)
+                                for (c in startC..spanCap) {
                                     if (px != null) colWidthsMap[c] = px
                                     if (colStyle != null) colStyles[c] = colStyle
                                 }
@@ -1579,22 +1569,30 @@ class OoxmlSpreadsheetSession(
                             "row" -> {
                                 val rAttr = parser.getAttributeValue(null, "r")?.toIntOrNull()
                                 val targetRowIdx = if (rAttr != null && rAttr > 0) (rAttr - 1) else (currentRowIdx + 1)
-                                if (targetRowIdx < MAX_SHEET_ROWS) {
-                                    while (grid.size < targetRowIdx && grid.size < MAX_SHEET_ROWS) {
-                                        grid.add(ArrayList())
-                                    }
-                                    currentRow = ArrayList()
+                                if (targetRowIdx in 0 until MAX_SHEET_ROWS) {
+                                    currentRowActive = true
                                     currentRowIdx = targetRowIdx
+                                    var hasRowMeta = false
                                     if (xmlBool(parser.getAttributeValue(null, "hidden"))) {
                                         rowHeights[targetRowIdx] = 0f
+                                        hasRowMeta = true
                                     } else {
-                                        parser.getAttributeValue(null, "ht")?.toFloatOrNull()?.let { if (it >= 0f) rowHeights[targetRowIdx] = it * PX_PER_PT }
+                                        parser.getAttributeValue(null, "ht")?.toFloatOrNull()?.let {
+                                            if (it >= 0f) {
+                                                rowHeights[targetRowIdx] = it * PX_PER_PT
+                                                hasRowMeta = true
+                                            }
+                                        }
                                     }
                                     if (xmlBool(parser.getAttributeValue(null, "customFormat"))) {
-                                        parser.getAttributeValue(null, "s")?.toIntOrNull()?.let { xfStyles.getOrNull(it)?.style }?.let { rowStyles[targetRowIdx] = it }
+                                        parser.getAttributeValue(null, "s")?.toIntOrNull()?.let { xfStyles.getOrNull(it)?.style }?.let {
+                                            rowStyles[targetRowIdx] = it
+                                            hasRowMeta = true
+                                        }
                                     }
+                                    if (hasRowMeta) grid.touchRow(targetRowIdx)
                                 } else {
-                                    currentRow = null
+                                    currentRowActive = false
                                 }
                                 currentColIdx = 0
                             }
@@ -1629,7 +1627,10 @@ class OoxmlSpreadsheetSession(
                                     val r0 = (parts[0].filter { it.isDigit() }.toIntOrNull() ?: 0) - 1
                                     val r1 = (parts[1].filter { it.isDigit() }.toIntOrNull() ?: 0) - 1
                                     if (c0 in 0..c1 && r0 in 0..r1 && c0 < MAX_SHEET_COLS && r0 < MAX_SHEET_ROWS) {
-                                        mergedRegions.add(MergedCellRegion(r0, minOf(r1, MAX_SHEET_ROWS - 1), c0, minOf(c1, MAX_SHEET_COLS - 1)))
+                                        val mr1 = minOf(r1, MAX_SHEET_ROWS - 1)
+                                        val mc1 = minOf(c1, MAX_SHEET_COLS - 1)
+                                        mergedRegions.add(MergedCellRegion(r0, mr1, c0, mc1))
+                                        grid.ensureBounds(mr1 + 1, mc1 + 1)
                                     }
                                 }
                             }
@@ -1650,8 +1651,7 @@ class OoxmlSpreadsheetSession(
                             "rph", "phoneticpr" -> if (inRph > 0) inRph--
                             "is" -> inIs = false
                             "c" -> {
-                                val row = currentRow
-                                if (row != null && currentColIdx in 0 until MAX_SHEET_COLS) {
+                                if (currentRowActive && currentColIdx in 0 until MAX_SHEET_COLS) {
                                     val rawText = cellTextBuilder.toString()
                                     val rawVal = rawText.trim()
                                     val xfSpec = xfStyles.getOrNull(currentCellStyleIdx)
@@ -1686,42 +1686,36 @@ class OoxmlSpreadsheetSession(
                                         } else txt
                                     }
 
-                                    while (row.size < currentColIdx && row.size < MAX_SHEET_COLS) {
-                                        row.add("")
-                                    }
-                                    if (row.size == currentColIdx) {
-                                        row.add(resolved)
-                                    } else if (currentColIdx < row.size) {
-                                        row[currentColIdx] = resolved
-                                    }
-                                    if (currentColIdx > maxColSeen) maxColSeen = currentColIdx
-                                    if (kind != 0 && resolved.isNotEmpty()) rowFlags(flags, currentRowIdx, currentColIdx, kind)
-                                    fmt?.let { f ->
-                                        f.color?.let { if (formatColors.size < 250_000) formatColors[packedCoord] = it }
-                                        if (f.fillAt >= 0 && fills.size < 250_000) fills[packedCoord] = (f.fillAt shl 16) or f.fillChar.code
-                                    }
-
                                     var fStr = formulaTextBuilder.toString().trim()
                                     val si = formulaSi
                                     if (formulaType == "shared" && si != null) {
                                         if (fStr.isNotEmpty()) sharedMasters[si] = Triple(fStr, currentRowIdx, currentColIdx)
                                         else sharedMasters[si]?.let { (m, mr, mc) -> fStr = SheetConditionalFormats.shiftFormula(m, currentRowIdx - mr, currentColIdx - mc) }
                                     }
-                                    if (fStr.isNotEmpty() && resolved.isEmpty() && formulasMap.size < 100_000) {
-                                        formulasMap[packedCoord] = fStr
-                                        if (currentCellStyleIdx >= 0) formulaXf[packedCoord] = currentCellStyleIdx
-                                    }
-
                                     val vs = xfSpec?.style
-                                    if (vs != null && currentRowIdx >= 0 && stylesMap.size < 250_000) {
-                                        stylesMap[packedCoord] = vs
+                                    val hasMeaningfulContent = resolved.isNotEmpty() || fStr.isNotEmpty() || vs != null
+                                    if (hasMeaningfulContent) {
+                                        grid.putCell(currentRowIdx, currentColIdx, resolved)
+                                        if (resolved.isNotEmpty()) populatedCells++
+                                        if (currentColIdx > maxColSeen) maxColSeen = currentColIdx
+                                        if (kind != 0 && resolved.isNotEmpty()) rowFlags(flags, currentRowIdx, currentColIdx, kind)
+                                        fmt?.let { f ->
+                                            f.color?.let { if (formatColors.size < 250_000) formatColors[packedCoord] = it }
+                                            if (f.fillAt >= 0 && fills.size < 250_000) fills[packedCoord] = (f.fillAt shl 16) or f.fillChar.code
+                                        }
+                                        if (fStr.isNotEmpty() && resolved.isEmpty() && formulasMap.size < 100_000) {
+                                            formulasMap[packedCoord] = fStr
+                                            if (currentCellStyleIdx >= 0) formulaXf[packedCoord] = currentCellStyleIdx
+                                        }
+                                        if (vs != null && currentRowIdx >= 0 && stylesMap.size < 250_000) {
+                                            stylesMap[packedCoord] = vs
+                                        }
                                     }
                                 }
                                 currentColIdx++
                             }
                             "row" -> {
-                                currentRow?.let { grid.add(it) }
-                                currentRow = null
+                                currentRowActive = false
                             }
                         }
                     }
@@ -1730,7 +1724,6 @@ class OoxmlSpreadsheetSession(
             }
         } catch (_: Exception) {}
 
-        while (grid.size > MAX_SHEET_ROWS) grid.removeAt(grid.lastIndex)
         val widthCols = maxOf(maxColSeen, minOf(maxWidthCol, maxColSeen + 1))
         val colWidthsArr = if (widthCols >= 0) {
             FloatArray(widthCols + 1) { c -> colWidthsMap[c] ?: defaultColWidth }

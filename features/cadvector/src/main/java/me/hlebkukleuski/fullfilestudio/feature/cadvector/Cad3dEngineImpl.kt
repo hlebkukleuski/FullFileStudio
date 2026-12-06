@@ -49,17 +49,16 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
-import me.hlebkukleuski.fullfilestudio.core.document.mesh.Gles30MeshRenderer
-import me.hlebkukleuski.fullfilestudio.core.document.mesh.Gles30OffscreenContext
 import me.hlebkukleuski.fullfilestudio.core.engine.DocumentSession
 import me.hlebkukleuski.fullfilestudio.core.engine.FileEngineProvider
-import me.hlebkukleuski.fullfilestudio.core.engine.PackedTileKey
+import me.hlebkukleuski.fullfilestudio.core.security.ZeroCacheReadableSource
 import org.json.JSONObject
 
 internal class CadPreadInputStream(
-    private val fd: FileDescriptor,
+    fd: FileDescriptor,
     private val totalSize: Long
 ) : InputStream() {
+    private val source = ZeroCacheReadableSource(fd)
     private var pos = 0L
     private val singleByte = ByteArray(1)
     private val reusableDirect = ByteBuffer.allocateDirect(32 * 1024)
@@ -78,7 +77,7 @@ internal class CadPreadInputStream(
         reusableDirect.clear()
         reusableDirect.limit(toRead)
         val r = try {
-            Os.pread(fd, reusableDirect, pos)
+            source.readAt(pos, reusableDirect)
         } catch (e: Exception) {
             throw IOException("pread error at offset $pos: ${e.message}", e)
         }
@@ -150,11 +149,14 @@ class Stl3dMeshSession(
     internal val password: String? = null
 ) : DocumentSession, me.hlebkukleuski.fullfilestudio.core.document.mesh.MeshSceneSource {
     @Volatile private var isClosed = false
+    @Volatile private var stateVersionCounter = 1L
     @Volatile internal var lastErrorMsg: String? = null
     @Volatile internal var isGeometryTruncated = false
 
-    override val is3dContent: Boolean = true
+    override val is3dContent: Boolean
+        get() = !(vertexCount == 0 && dwgPreviewBitmap != null)
     override val pageCount: Int = 1
+    internal val readableSource = ZeroCacheReadableSource(pfd.fileDescriptor)
 
     data class CadTextLabel3D(
         val text: String,
@@ -270,6 +272,8 @@ class Stl3dMeshSession(
     }
 
     internal fun resolveDescriptorFileSize(): Long {
+        val srcSize = readableSource.size
+        if (srcSize > 0L) return srcSize
         val statSize = try { Os.fstat(pfd.fileDescriptor).st_size } catch (_: Throwable) { -1L }
         if (statSize > 0L) return statSize
         return try {
@@ -285,15 +289,10 @@ class Stl3dMeshSession(
     internal fun readDescriptorSliceAt(offset: Long, length: Int): ByteArray {
         if (length <= 0 || offset < 0L) return ByteArray(0)
         val buf = ByteBuffer.allocateDirect(length)
-        var total = 0
-        while (buf.hasRemaining()) {
-            val r = try { Os.pread(pfd.fileDescriptor, buf, offset + total) } catch (_: Throwable) { -1 }
-            if (r <= 0) break
-            total += r
-        }
-        if (total <= 0) return ByteArray(0)
+        val got = try { readableSource.readAt(offset, buf) } catch (_: Throwable) { -1 }
+        if (got <= 0) return ByteArray(0)
         buf.flip()
-        val out = ByteArray(total)
+        val out = ByteArray(got)
         buf.get(out)
         return out
     }
@@ -357,8 +356,14 @@ class Stl3dMeshSession(
         if (isClosed) return false
         resetModel()
         parseModel()
-        return vertexCount > 0
+        if (vertexCount > 0) {
+            stateVersionCounter++
+            return true
+        }
+        return false
     }
+
+    override fun getStateVersion(): Long = stateVersionCounter
 
     private fun resetModel() {
         rawVertices = FloatArray(30_000)
@@ -998,9 +1003,6 @@ class Stl3dMeshSession(
         sceneRenderer.render(exportMeshScene(), pageIndex, tileX, tileY, zoomPermille, bitmap)
     }
 
-    override fun renderTile(key: PackedTileKey, bitmap: Bitmap) {
-        renderTile(key.zoom, key.x, key.y, 1000, bitmap)
-    }
 
     @Synchronized
     override fun close() {

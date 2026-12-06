@@ -1,8 +1,18 @@
 /*
  * Copyright (C) 2026 Hleb Kukleuski <hlebkukleuskiprojectssupport@gmail.com>
  *
- * Dual-licensed under GPL-3.0-or-later and Commercial License.
- * See LICENSING.md and LICENSE in the repository root for details.
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <https://gnu.org>.
  */
 
 package me.hlebkukleuski.fullfilestudio.core.document
@@ -19,16 +29,13 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.system.Os
 import android.system.OsConstants
-import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
-import java.util.zip.Inflater
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import me.hlebkukleuski.fullfilestudio.core.engine.DocumentSession
-import me.hlebkukleuski.fullfilestudio.core.engine.PackedTileKey
 import me.hlebkukleuski.fullfilestudio.core.security.ZeroCacheReadableSource
 
 class PdfDocumentSession(
@@ -46,13 +53,9 @@ class PdfDocumentSession(
     private val matrix = Matrix()
     private val pageTextCache = ConcurrentHashMap<Int, String>()
 
-    private data class PdfStreamSlice(val offset: Long, val length: Int)
-
-    private val readableSource = ZeroCacheReadableSource(pfd.fileDescriptor)
+    private val readableSource = ZeroCacheReadableSource(pfd)
     override val isCopyRestricted: Boolean = PdfPermissionParser.isCopyRestricted(readableSource)
-    private var indexedContentSlices: List<PdfStreamSlice>? = null
-    private val cmapTable = HashMap<Int, String>()
-    @Volatile private var isStreamsIndexed = false
+    private var structureTextExtractor: PdfStructureTextExtractor? = null
 
     init {
         if (PdfPermissionParser.isDrmProtected(readableSource)) {
@@ -127,14 +130,10 @@ class PdfDocumentSession(
             if (isClosed || pdfRenderer == null) 1 else (pdfRenderer?.pageCount ?: 1).coerceAtLeast(1)
         }
 
-    /**
-     * Groups character or word-run `RectF` bounds from Android 15+ `PdfPageTextContent.getBounds()`
-     * into distinct visual line rectangles, keeping multi-column segments separate.
-     */
     private fun clusterPdfContentBoundsIntoLineRects(rawBounds: List<RectF>): List<RectF> {
         val valid = rawBounds.filter {
             it.width() > 0.5f && it.height() > 0.5f &&
-                    it.left.isFinite() && it.top.isFinite() && it.right.isFinite() && it.bottom.isFinite()
+                it.left.isFinite() && it.top.isFinite() && it.right.isFinite() && it.bottom.isFinite()
         }
         if (valid.size <= 1) return valid
 
@@ -162,10 +161,6 @@ class PdfDocumentSession(
         return clustered
     }
 
-    /**
-     * Splits a single paragraph string (when Android 15 PDFium returns `getText()` without `\n`
-     * while `getBounds()` has one `RectF` per visual line) across [lineRects] proportionally to each line's width.
-     */
     private fun distributeParagraphAcrossLineRects(paragraph: String, lineRects: List<RectF>): List<Pair<RectF, String>> {
         if (lineRects.isEmpty()) return emptyList()
         if (lineRects.size == 1) return listOf(lineRects[0] to paragraph)
@@ -229,10 +224,6 @@ class PdfDocumentSession(
         return out
     }
 
-    /**
-     * Extracts text and normalized line-level bounding boxes directly from Android 15+ (API 35+)
-     * `PdfRenderer.Page.getTextContents()` via the system PDFium engine.
-     */
     private fun extractNativePdfPageTextAndroid15(cleanIdx: Int): String? {
         if (Build.VERSION.SDK_INT < 35) return null
         synchronized(rendererLock) {
@@ -305,23 +296,16 @@ class PdfDocumentSession(
 
                         when {
                             !rawBoundsList.isNullOrEmpty() && rawBoundsList.size == lines.size -> {
-                                for (i in lines.indices) {
-                                    appendNormalizedBoxLine(rawBoundsList[i], lines[i])
-                                }
+                                for (i in lines.indices) appendNormalizedBoxLine(rawBoundsList[i], lines[i])
                             }
                             lineRects.size == lines.size && lines.isNotEmpty() -> {
-                                for (i in lines.indices) {
-                                    appendNormalizedBoxLine(lineRects[i], lines[i])
-                                }
+                                for (i in lines.indices) appendNormalizedBoxLine(lineRects[i], lines[i])
                             }
                             mergedVisualRows.size == lines.size && lines.isNotEmpty() -> {
-                                for (i in lines.indices) {
-                                    appendNormalizedBoxLine(mergedVisualRows[i], lines[i])
-                                }
+                                for (i in lines.indices) appendNormalizedBoxLine(mergedVisualRows[i], lines[i])
                             }
                             lines.size == 1 && lineRects.size > 1 -> {
-                                val pairs = distributeParagraphAcrossLineRects(lines[0], lineRects)
-                                for ((r, t) in pairs) {
+                                for ((r, t) in distributeParagraphAcrossLineRects(lines[0], lineRects)) {
                                     appendNormalizedBoxLine(r, t)
                                 }
                             }
@@ -350,9 +334,7 @@ class PdfDocumentSession(
                                     sb.append(rawText).append('\n')
                                 }
                             }
-                            else -> {
-                                sb.append(rawText).append('\n')
-                            }
+                            else -> sb.append(rawText).append('\n')
                         }
                     }
                     sb.toString().trim().takeIf { it.isNotEmpty() }
@@ -392,394 +374,14 @@ class PdfDocumentSession(
         synchronized(textExtractLock) {
             if (isClosed) return ""
             pageTextCache[cleanIdx]?.let { return it }
-            ensurePdfStreamsIndexedLocked()
-
-            val slices = indexedContentSlices ?: return ""
-            if (slices.isEmpty()) {
-                pageTextCache[cleanIdx] = ""
-                return ""
+            val extractor = structureTextExtractor ?: PdfStructureTextExtractor(readableSource).also {
+                structureTextExtractor = it
             }
-
-            val targetSliceIdx = if (cleanIdx < slices.size) {
-                cleanIdx
-            } else {
-                (cleanIdx.toLong() * slices.size / total.coerceAtLeast(1)).toInt().coerceIn(0, slices.lastIndex)
-            }
-            val slice = slices[targetSliceIdx]
-            val safeLen = slice.length.coerceIn(1, 2 * 1024 * 1024)
-            val rawBuf = ByteBuffer.allocateDirect(safeLen)
-            val got = readableSource.readAt(slice.offset, rawBuf)
-            if (got <= 0) return ""
-            rawBuf.flip()
-            val rawChunk = ByteArray(got)
-            rawBuf.get(rawChunk)
-            val decompressed = tryDecompressFlate(rawChunk) ?: rawChunk
-
-            val sb = StringBuilder()
-            extractTextFromPdfContentStream(decompressed, cmapTable, sb)
-            val extracted = sb.toString().replace(Regex("[ \\t]{2,}"), " ").trim()
-            if (pageTextCache.size > 256) {
-                pageTextCache.clear()
-            }
+            val extracted = extractor.extractPageTextWithBoxes(cleanIdx)
+            if (pageTextCache.size > 256) pageTextCache.clear()
             pageTextCache[cleanIdx] = extracted
             return extracted
         }
-    }
-
-    /**
-     * Zero-spike sliding-window indexer (`256 KB` window) that locates `stream ... endstream`
-     * byte offsets across the PDF file without allocating a 24 MB byte array in heap memory.
-     */
-    private fun ensurePdfStreamsIndexedLocked() {
-        if (isStreamsIndexed) return
-        isStreamsIndexed = true
-        try {
-            val totalFileSize = minOf(readableSource.size, 128L * 1024L * 1024L)
-            if (totalFileSize <= 32L) return
-
-            val windowSize = 256 * 1024
-            val overlap = 1024
-            val directBuf = ByteBuffer.allocateDirect(windowSize)
-            val windowArr = ByteArray(windowSize)
-
-            val streamMarker = "stream".toByteArray(StandardCharsets.ISO_8859_1)
-            val endStreamMarker = "endstream".toByteArray(StandardCharsets.ISO_8859_1)
-            val contentSlices = ArrayList<PdfStreamSlice>()
-            var cmapsParsed = 0
-
-            var fileOffset = 0L
-            var pendingStreamStart = -1L
-            var pendingIsImageOrFont = false
-            var pendingIsLikelyCMap = false
-
-            while (fileOffset < totalFileSize && !isClosed && contentSlices.size < 20_000) {
-                val toRead = minOf(windowSize.toLong(), totalFileSize - fileOffset).toInt()
-                if (toRead < 16) break
-                directBuf.clear()
-                directBuf.limit(toRead)
-                val read = readableSource.readAt(fileOffset, directBuf)
-                if (read < 16) break
-                directBuf.flip()
-                directBuf.get(windowArr, 0, read)
-
-                var searchPos = 0
-                while (searchPos < read - 10 && !isClosed) {
-                    if (pendingStreamStart < 0L) {
-                        val startIdx = indexOfBytes(windowArr, read, streamMarker, searchPos)
-                        if (startIdx < 0) break
-
-                        val dictStart = maxOf(0, startIdx - 320)
-                        val dictHeader = String(windowArr, dictStart, startIdx - dictStart, StandardCharsets.ISO_8859_1)
-                        pendingIsImageOrFont = dictHeader.contains("/Subtype/Image") ||
-                                dictHeader.contains("/Subtype /Image") ||
-                                dictHeader.contains("/FontFile") ||
-                                dictHeader.contains("/Metadata") ||
-                                dictHeader.contains("/XRef")
-                        pendingIsLikelyCMap = cmapsParsed < 24 &&
-                                (dictHeader.contains("/CMap") || dictHeader.contains("ToUnicode"))
-
-                        var contentStartInWin = startIdx + streamMarker.size
-                        if (contentStartInWin < read && windowArr[contentStartInWin] == '\r'.code.toByte()) contentStartInWin++
-                        if (contentStartInWin < read && windowArr[contentStartInWin] == '\n'.code.toByte()) contentStartInWin++
-
-                        pendingStreamStart = fileOffset + contentStartInWin
-                        searchPos = contentStartInWin
-                    } else {
-                        val endIdx = indexOfBytes(windowArr, read, endStreamMarker, searchPos)
-                        if (endIdx < 0) break
-
-                        val streamEndAbs = fileOffset + endIdx
-                        val streamLength = (streamEndAbs - pendingStreamStart).toInt()
-                        if (!pendingIsImageOrFont && streamLength in 8..(1024 * 1024)) {
-                            if (pendingIsLikelyCMap && streamLength < 65536) {
-                                val cBuf = ByteBuffer.allocateDirect(streamLength)
-                                val cGot = readableSource.readAt(pendingStreamStart, cBuf)
-                                if (cGot > 0) {
-                                    cBuf.flip()
-                                    val rawChunk = ByteArray(cGot)
-                                    cBuf.get(rawChunk)
-                                    val decompressed = tryDecompressFlate(rawChunk) ?: rawChunk
-                                    val latin = String(decompressed, StandardCharsets.ISO_8859_1)
-                                    if (latin.contains("beginbfchar") || latin.contains("beginbfrange")) {
-                                        parseToUnicodeCMapStream(latin, cmapTable)
-                                        cmapsParsed++
-                                    } else {
-                                        contentSlices.add(PdfStreamSlice(pendingStreamStart, streamLength))
-                                    }
-                                }
-                            } else {
-                                contentSlices.add(PdfStreamSlice(pendingStreamStart, streamLength))
-                            }
-                        }
-                        pendingStreamStart = -1L
-                        searchPos = endIdx + endStreamMarker.size
-                    }
-                }
-
-                if (fileOffset + read >= totalFileSize) break
-                fileOffset += (read - overlap).coerceAtLeast(1)
-            }
-
-            indexedContentSlices = contentSlices
-        } catch (_: Throwable) {
-        }
-    }
-
-    private fun parseToUnicodeCMapStream(cmapText: String, outMap: MutableMap<Int, String>) {
-        val bfCharBlocks = Regex("beginbfchar([\\s\\S]*?)endbfchar").findAll(cmapText)
-        val pairRegex = Regex("<([0-9A-Fa-f]+)>\\s*<([0-9A-Fa-f]+)>")
-        for (block in bfCharBlocks) {
-            for (m in pairRegex.findAll(block.groupValues[1])) {
-                val srcCode = m.groupValues[1].toIntOrNull(16) ?: continue
-                val dstStr = decodeUtf16Hex(m.groupValues[2])
-                if (dstStr.isNotEmpty()) outMap[srcCode] = dstStr
-            }
-        }
-
-        val bfRangeBlocks = Regex("beginbfrange([\\s\\S]*?)endbfrange").findAll(cmapText)
-        val rangeRegex = Regex("<([0-9A-Fa-f]+)>\\s*<([0-9A-Fa-f]+)>\\s*<([0-9A-Fa-f]+)>")
-        for (block in bfRangeBlocks) {
-            for (m in rangeRegex.findAll(block.groupValues[1])) {
-                val startCode = m.groupValues[1].toIntOrNull(16) ?: continue
-                val endCode = m.groupValues[2].toIntOrNull(16) ?: continue
-                val targetStartStr = decodeUtf16Hex(m.groupValues[3])
-                if (targetStartStr.isEmpty()) continue
-                val targetStartCp = targetStartStr.codePointAt(0)
-                val span = (endCode - startCode).coerceIn(0, 2048)
-                for (offset in 0..span) {
-                    val cp = targetStartCp + offset
-                    if (Character.isValidCodePoint(cp)) {
-                        outMap[startCode + offset] = String(Character.toChars(cp))
-                    }
-                }
-            }
-        }
-    }
-
-    private fun decodeUtf16Hex(hex: String): String {
-        val clean = hex.trim()
-        if (clean.length < 2) return ""
-        val bytes = ByteArray(clean.length / 2)
-        for (i in bytes.indices) {
-            bytes[i] = clean.substring(i * 2, i * 2 + 2).toIntOrNull(16)?.toByte() ?: 0
-        }
-        return if (bytes.size >= 2 && bytes.size % 2 == 0) {
-            String(bytes, StandardCharsets.UTF_16BE).replace("\u0000", "")
-        } else {
-            String(bytes, StandardCharsets.ISO_8859_1)
-        }
-    }
-
-    private fun extractTextFromPdfContentStream(
-        streamBytes: ByteArray,
-        cmapTable: Map<Int, String>,
-        out: StringBuilder
-    ) {
-        val str = String(streamBytes, StandardCharsets.ISO_8859_1)
-        val btBlocks = Regex("BT([\\s\\S]*?)ET").findAll(str)
-        val tokenRegex = Regex(
-            "(-?\\d+(?:\\.\\d+)?)\\s+(-?\\d+(?:\\.\\d+)?)\\s+T[dD]|" +
-                    "(-?\\d+(?:\\.\\d+)?)\\s+(-?\\d+(?:\\.\\d+)?)\\s+(-?\\d+(?:\\.\\d+)?)\\s+(-?\\d+(?:\\.\\d+)?)\\s+(-?\\d+(?:\\.\\d+)?)\\s+(-?\\d+(?:\\.\\d+)?)\\s+Tm|" +
-                    "\\((?:\\\\.|[^\\\\)])*\\)\\s*(?:Tj|'|\\\")|" +
-                    "\\[(?:[^]]*)\\]\\s*TJ|" +
-                    "<([0-9A-Fa-f]+)>\\s*Tj|" +
-                    "T\\*"
-        )
-
-        for (bt in btBlocks) {
-            val block = bt.groupValues[1]
-            var lastTmY: Float? = null
-            for (m in tokenRegex.findAll(block)) {
-                val tok = m.value
-                when {
-                    tok == "T*" -> {
-                        if (out.isNotEmpty() && !out.endsWith("\n")) out.append('\n')
-                    }
-                    tok.endsWith("Td") || tok.endsWith("TD") -> {
-                        val dx = m.groupValues[1].toFloatOrNull() ?: 0f
-                        val dy = m.groupValues[2].toFloatOrNull() ?: 0f
-                        if (abs(dy) > 1.5f) {
-                            if (out.isNotEmpty() && !out.endsWith("\n")) out.append('\n')
-                        } else if (dx > 1.5f && out.isNotEmpty() && !out.endsWith(" ") && !out.endsWith("\n")) {
-                            out.append(' ')
-                        }
-                    }
-                    tok.endsWith("Tm") -> {
-                        val newY = m.groupValues[8].toFloatOrNull()
-                        if (newY != null) {
-                            val prevY = lastTmY
-                            if (prevY != null && abs(newY - prevY) > 2.5f) {
-                                if (out.isNotEmpty() && !out.endsWith("\n")) out.append('\n')
-                            } else if (prevY != null && out.isNotEmpty() && !out.endsWith(" ") && !out.endsWith("\n")) {
-                                out.append(' ')
-                            }
-                            lastTmY = newY
-                        }
-                    }
-                    tok.endsWith("'") || tok.endsWith("\"") -> {
-                        if (out.isNotEmpty() && !out.endsWith("\n")) out.append('\n')
-                        val inner = tok.substringAfter("(").substringBeforeLast(")")
-                        out.append(unescapePdfString(inner, cmapTable))
-                    }
-                    tok.endsWith("Tj") && tok.startsWith("(") -> {
-                        val inner = tok.substringAfter("(").substringBeforeLast(")")
-                        out.append(unescapePdfString(inner, cmapTable))
-                    }
-                    tok.endsWith("Tj") && tok.startsWith("<") -> {
-                        val hex = m.groupValues[9]
-                        out.append(decodePdfHexString(hex, cmapTable))
-                    }
-                    tok.endsWith("TJ") -> {
-                        val inner = tok.substringAfter("[").substringBeforeLast("]")
-                        val subMatcher = Regex("\\((?:\\\\.|[^\\\\)])*\\)|<([0-9A-Fa-f]+)>|(-?\\d+(?:\\.\\d+)?)").findAll(inner)
-                        for (sub in subMatcher) {
-                            val s = sub.value
-                            when {
-                                s.startsWith("(") -> out.append(unescapePdfString(s.substring(1, s.length - 1), cmapTable))
-                                s.startsWith("<") -> out.append(decodePdfHexString(s.substring(1, s.length - 1), cmapTable))
-                                else -> {
-                                    val kern = s.toFloatOrNull() ?: 0f
-                                    if (kern < -100f && out.isNotEmpty() && !out.endsWith(" ") && !out.endsWith("\n")) {
-                                        out.append(' ')
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if (out.isNotEmpty() && !out.endsWith("\n")) out.append('\n')
-        }
-    }
-
-    private fun unescapePdfString(raw: String, cmapTable: Map<Int, String>): String {
-        val sb = StringBuilder(raw.length)
-        var i = 0
-        while (i < raw.length) {
-            val ch = raw[i]
-            if (ch == '\\' && i + 1 < raw.length) {
-                val next = raw[i + 1]
-                when (next) {
-                    'n' -> { sb.append('\n'); i += 2 }
-                    'r' -> { sb.append('\r'); i += 2 }
-                    't' -> { sb.append('\t'); i += 2 }
-                    '(', ')', '\\' -> { sb.append(next); i += 2 }
-                    '\r' -> {
-                        i += if (i + 2 < raw.length && raw[i + 2] == '\n') 3 else 2
-                    }
-                    '\n' -> { i += 2 }
-                    in '0'..'7' -> {
-                        var oct = "" + next
-                        var j = i + 2
-                        while (j < raw.length && oct.length < 3 && raw[j] in '0'..'7') {
-                            oct += raw[j]
-                            j++
-                        }
-                        val code = oct.toInt(8)
-                        sb.append(cmapTable[code] ?: code.toChar().toString())
-                        i = j
-                    }
-                    else -> { sb.append(next); i += 2 }
-                }
-            } else {
-                val code = ch.code and 0xFF
-                sb.append(cmapTable[code] ?: ch.toString())
-                i++
-            }
-        }
-        return sb.toString()
-    }
-
-    private fun decodePdfHexString(hex: String, cmapTable: Map<Int, String>): String {
-        val clean = hex.filter { !it.isWhitespace() }
-        if (clean.length < 2) return ""
-        if (cmapTable.isNotEmpty()) {
-            if (clean.length % 4 == 0) {
-                val sb4 = StringBuilder()
-                var matched4 = 0
-                for (i in 0 until clean.length step 4) {
-                    val code = clean.substring(i, i + 4).toIntOrNull(16) ?: continue
-                    val mapped = cmapTable[code]
-                    if (mapped != null) {
-                        sb4.append(mapped)
-                        matched4++
-                    }
-                }
-                if (matched4 > 0 && matched4 >= (clean.length / 4) / 2) {
-                    return sb4.toString()
-                }
-            }
-            val sb2 = StringBuilder()
-            var matched2 = false
-            for (i in 0 until clean.length step 2) {
-                if (i + 2 > clean.length) break
-                val code = clean.substring(i, i + 2).toIntOrNull(16) ?: continue
-                val mapped = cmapTable[code]
-                if (mapped != null) {
-                    sb2.append(mapped)
-                    matched2 = true
-                } else if (code in 32..126) {
-                    sb2.append(code.toChar())
-                }
-            }
-            if (matched2) return sb2.toString()
-        }
-
-        val bytes = ByteArray(clean.length / 2)
-        for (i in bytes.indices) {
-            bytes[i] = clean.substring(i * 2, i * 2 + 2).toIntOrNull(16)?.toByte() ?: 0x20
-        }
-        return if (bytes.size >= 2 && bytes.size % 2 == 0 && (bytes[0].toInt() == 0 || (bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte()))) {
-            String(bytes, StandardCharsets.UTF_16BE).replace("\u0000", "")
-        } else {
-            String(bytes, StandardCharsets.UTF_8)
-        }
-    }
-
-    private fun tryDecompressFlate(data: ByteArray): ByteArray? {
-        val outputStream = ByteArrayOutputStream(minOf(data.size * 3, 2 * 1024 * 1024))
-        val buffer = ByteArray(8192)
-        for (nowrap in arrayOf(false, true)) {
-            val inflater = Inflater(nowrap)
-            try {
-                inflater.setInput(data)
-                var total = 0
-                while (!inflater.finished() && !inflater.needsDictionary() && total < 4 * 1024 * 1024) {
-                    val count = inflater.inflate(buffer)
-                    if (count <= 0) break
-                    outputStream.write(buffer, 0, count)
-                    total += count
-                }
-                val result = outputStream.toByteArray()
-                if (result.isNotEmpty()) return result
-            } catch (_: Throwable) {
-            } finally {
-                inflater.end()
-                outputStream.reset()
-            }
-        }
-        return null
-    }
-
-    private fun indexOfBytes(data: ByteArray, dataLimit: Int, target: ByteArray, startFrom: Int): Int {
-        if (target.isEmpty() || startFrom >= dataLimit) return -1
-        val first = target[0]
-        val limit = dataLimit - target.size
-        var i = startFrom
-        while (i <= limit) {
-            if (data[i] == first) {
-                var found = true
-                for (j in 1 until target.size) {
-                    if (data[i + j] != target[j]) {
-                        found = false
-                        break
-                    }
-                }
-                if (found) return i
-            }
-            i++
-        }
-        return -1
     }
 
     override fun getPageAspectRatio(pageIndex: Int): Float {
@@ -798,6 +400,46 @@ class PdfDocumentSession(
     }
 
     override fun renderTile(pageIndex: Int, tileX: Int, tileY: Int, zoomPermille: Int, bitmap: Bitmap) {
+        renderPdfRegionInternal(
+            pageIndex = pageIndex,
+            tileCenterX = tileX,
+            tileCenterY = tileY,
+            refWidth = bitmap.width.toFloat(),
+            refHeight = bitmap.height.toFloat(),
+            zoomPermille = zoomPermille,
+            bitmap = bitmap
+        )
+    }
+
+    override fun renderRegionTile(
+        pageIndex: Int,
+        tileCenterX: Int,
+        tileCenterY: Int,
+        referenceWidth: Int,
+        referenceHeight: Int,
+        zoomPermille: Int,
+        tileBitmap: Bitmap
+    ) {
+        renderPdfRegionInternal(
+            pageIndex = pageIndex,
+            tileCenterX = tileCenterX,
+            tileCenterY = tileCenterY,
+            refWidth = referenceWidth.toFloat(),
+            refHeight = referenceHeight.toFloat(),
+            zoomPermille = zoomPermille,
+            bitmap = tileBitmap
+        )
+    }
+
+    private fun renderPdfRegionInternal(
+        pageIndex: Int,
+        tileCenterX: Int,
+        tileCenterY: Int,
+        refWidth: Float,
+        refHeight: Float,
+        zoomPermille: Int,
+        bitmap: Bitmap
+    ) {
         if (isClosed) return
         bitmap.eraseColor(Color.TRANSPARENT)
 
@@ -814,15 +456,18 @@ class PdfDocumentSession(
                     activePageHeight = page.height.toFloat().coerceAtLeast(1f)
 
                     matrix.reset()
-                    val zoom = (zoomPermille / 1000f).coerceAtLeast(0.5f)
-                    val baseScale = minOf(bitmap.width.toFloat() / page.width, bitmap.height.toFloat() / page.height)
+                    val zoom = (zoomPermille / 1000f).coerceIn(0.5f, 8.0f)
+                    val baseScale = minOf(
+                        refWidth.coerceAtLeast(1f) / page.width,
+                        refHeight.coerceAtLeast(1f) / page.height
+                    )
                     val totalScale = baseScale * zoom
 
                     val scaledWidth = page.width * totalScale
                     val scaledHeight = page.height * totalScale
 
-                    val dx = (bitmap.width - scaledWidth) / 2f - tileX.toFloat()
-                    val dy = (bitmap.height - scaledHeight) / 2f - tileY.toFloat()
+                    val dx = (bitmap.width - scaledWidth) / 2f - tileCenterX.toFloat()
+                    val dy = (bitmap.height - scaledHeight) / 2f - tileCenterY.toFloat()
 
                     val visLeft = maxOf(0f, dx).toInt()
                     val visTop = maxOf(0f, dy).toInt()
@@ -856,10 +501,6 @@ class PdfDocumentSession(
         }
     }
 
-    override fun renderTile(key: PackedTileKey, bitmap: Bitmap) {
-        renderTile(key.zoom, key.x, key.y, 1000, bitmap)
-    }
-
     override fun search(query: String, startPage: Int): Long {
         if (query.isBlank() || isClosed || pdfRenderer == null) return -1L
         val total = pageCount
@@ -883,7 +524,7 @@ class PdfDocumentSession(
             pdfRenderer = null
         }
         synchronized(textExtractLock) {
-            indexedContentSlices = null
+            structureTextExtractor = null
             pageTextCache.clear()
         }
         readableSource.close()

@@ -1,3 +1,4 @@
+<!DOCTYPE html>
 <!--
   Copyright (C) 2026 Hleb Kukleuski <hlebkukleuskiprojectssupport@gmail.com>
 
@@ -14,124 +15,156 @@
   You should have received a copy of the GNU General Public License
   along with this program. If not, see <https://gnu.org>.
 -->
-<!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Release History — FullFileStudio</title>
-    <link rel="icon" type="image/png" href="favicon.png">
-    <link rel="apple-touch-icon" href="favicon.png">
-    <meta property="og:title" content="Release History — FullFileStudio">
-    <meta property="og:description" content="Complete version changelog for FullFileStudio on Android">
-    <meta property="og:image" content="https://fullfile.studio/og-image.png">
-    <meta property="og:type" content="website">
-    <meta name="twitter:card" content="summary">
-    <meta name="twitter:image" content="https://fullfile.studio/og-image.png">
-    <style>
-        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; background: #101014; color: #f5f7fa; margin: 0; padding: 0; line-height: 1.6; }
-        .container { max-width: 800px; margin: 0 auto; padding: 40px 20px; text-align: left; }
-        h1 { font-size: 2.5rem; color: #00E676; margin-bottom: 10px; text-align: center; }
-        p.subtitle { font-size: 1.1rem; color: #a6adc8; margin-bottom: 30px; text-align: center; }
-        .nav-btn {
-            display: inline-flex;
-            align-items: center;
-            gap: 8px;
-            padding: 10px 20px;
-            background: #1e1e2e;
-            color: #00E676;
-            border: 1px solid #00E676;
-            border-radius: 12px;
-            font-weight: 600;
-            font-size: 0.95rem;
-            text-decoration: none;
-            transition: all 0.2s ease;
-            margin-bottom: 28px;
-        }
-        .nav-btn:hover {
-            background: #00E676;
-            color: #101014;
-            transform: translateY(-2px);
-            box-shadow: 0 4px 12px rgba(0, 230, 118, 0.25);
-        }
-        .nav-icon { width: 18px; height: 18px; }
-        .changelog-card { background: #1e1e2e; border: 1px solid #313244; border-radius: 14px; padding: 24px; margin-bottom: 20px; }
-        .version-badge { display: inline-block; background: #00E676; color: #101014; font-weight: bold; padding: 4px 12px; border-radius: 8px; font-size: 0.95rem; margin-right: 12px; }
-        .release-date { color: #a6adc8; font-size: 0.95rem; }
-        .release-title { font-weight: bold; font-size: 1.2rem; color: #cdd6f4; margin-top: 14px; margin-bottom: 8px; }
-        .release-desc { color: #bac2de; font-size: 0.98rem; }
-        .legal-footer { margin-top: 60px; font-size: 0.9rem; color: #6c7086; border-top: 1px solid #313244; padding-top: 20px; text-align: center; }
-        .legal-footer a { color: #00E676; text-decoration: none; margin: 0 10px; transition: color 0.2s; }
-        .legal-footer a:hover { color: #00C853; text-decoration: underline; }
-    </style>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>Release History — FullFileStudio</title>
+  <meta name="description" content="Complete release changelog and version history for FullFileStudio on Android.">
+  <link rel="canonical" href="https://fullfile.studio/changelog.html">
+  <link rel="icon" type="image/png" href="favicon.png">
+  <link rel="apple-touch-icon" href="favicon.png">
+  <meta property="og:title" content="Release History — FullFileStudio">
+  <meta property="og:description" content="Complete version changelog for FullFileStudio on Android">
+  <meta property="og:image" content="https://fullfile.studio/og-image.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:type" content="website">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:image" content="https://fullfile.studio/og-image.png">
+  <link rel="stylesheet" href="styles.css">
+  <script src="site.js" defer></script>
 </head>
 <body>
-    <div class="container">
-        <a href="index.html" class="nav-btn">
-            <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-                <line x1="19" y1="12" x2="5" y2="12"></line>
-                <polyline points="12 19 5 12 12 5"></polyline>
-            </svg>
-            <span>Home</span>
-        </a>
+  <a href="#main-content" class="skip-link">Skip to main content</a>
 
-        <h1>Release History</h1>
-        <p class="subtitle">Complete version changelog for FullFileStudio on Android</p>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="site-logo" href="index.html">
+        <img src="favicon.png" width="28" height="28" alt="">
+        <span>FullFileStudio</span>
+      </a>
 
-        <div class="changelog-card">
-            <div>
-                <span class="version-badge">v0.9.9</span>
-                <span class="release-date">25.11.2026</span>
-            </div>
-            <div class="release-title">FullFileStudio v0.9.9 Release</div>
-            <div class="release-desc">
-                Massive architectural update: production-ready DuckDB & AVI engines, hardware audio detection, and critical core stability improvements.
-            </div>
-        </div>
+      <nav class="site-nav" aria-label="Primary">
+        <button
+          type="button"
+          class="menu-button"
+          popovertarget="site-menu"
+          popovertargetaction="toggle"
+          aria-controls="site-menu"
+          aria-expanded="false"
+        >
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="4" y1="7" x2="20" y2="7"></line>
+            <line x1="4" y1="12" x2="20" y2="12"></line>
+            <line x1="4" y1="17" x2="20" y2="17"></line>
+          </svg>
+          <span>Menu</span>
+        </button>
 
-        <div class="changelog-card">
-            <div>
-                <span class="version-badge">v0.9.8</span>
-                <span class="release-date">23.11.2026</span>
-            </div>
-            <div class="release-title">FullFileStudio v0.9.8 Release</div>
-            <div class="release-desc">
-                License update, new engines, text copying fix and user experience improvement.
-            </div>
-        </div>
-
-        <div class="changelog-card">
-            <div>
-                <span class="version-badge">v0.9.2</span>
-                <span class="release-date">16.11.2026</span>
-            </div>
-            <div class="release-title">FullFileStudio v0.9.2 Release</div>
-            <div class="release-desc">
-                Audio Stream Quality Settings, Media Controls Notification, MHTML Sandbox & Bug Fixes
-            </div>
-        </div>
-
-        <div class="changelog-card">
-            <div>
-                <span class="version-badge">v0.9.0</span>
-                <span class="release-date">15.11.2026</span>
-            </div>
-            <div class="release-title">FullFileStudio v0.9.0 Release</div>
-            <div class="release-desc">
-                First Public Release
-            </div>
-        </div>
-
-        <div class="legal-footer">
-            <p><a href="https://github.com/hlebkukleuski/FullFileStudio" target="_blank" rel="noopener">GitHub Repository</a></p>
-            <p>Developed by Hleb Kukleuski &bull; Licensed under GNU GPL v3.0</p>
-            <p>
-                <a href="index.html">Home</a> |
-                <a href="privacy.html">Privacy Policy</a> |
-                <a href="terms.html">Terms &amp; License Notice</a> |
-                <a href="licenses.html">Open Source Notices</a>
-            </p>
-        </div>
+        <ul id="site-menu" class="site-menu" popover="auto">
+          <li><a href="index.html">Overview</a></li>
+          <li><a href="index.html#formats">Formats</a></li>
+          <li><a href="index.html#security">Security</a></li>
+          <li><a href="index.html#support">Support</a></li>
+          <li><a href="index.html#ratings">Ratings</a></li>
+          <li><a href="index.html#sponsors">Sponsors</a></li>
+          <li><a href="changelog.html" aria-current="page">Changelog</a></li>
+          <li><a href="privacy.html">Privacy</a></li>
+          <li><a href="terms.html">Terms</a></li>
+          <li><a href="licenses.html">Licenses</a></li>
+          <li><a href="https://github.com/hlebkukleuski/FullFileStudio" target="_blank" rel="noopener noreferrer">GitHub</a></li>
+        </ul>
+      </nav>
     </div>
+  </header>
+
+  <main id="main-content" class="page-main" tabindex="-1">
+    <div class="container prose">
+      <h1>Release History</h1>
+      <p class="page-meta">Complete version changelog for FullFileStudio on Android.</p>
+
+      <div class="changelog-list">
+        <!-- changelog:start -->
+        <article class="changelog-card">
+          <div class="changelog-top">
+            <span class="version-tag">v1.0.0</span>
+            <span class="release-date">06.12.2026</span>
+          </div>
+          <h2>FullFileStudio v1.0.0 Release</h2>
+          <p>Selectable OCR text, safer link handling, project support and a Google Play build with no Google libraries.</p>
+          <ul>
+            <li>Select, copy and search text recognized on scanned PDFs, photos and paused video frames</li>
+            <li>Copy a document&#39;s whole text, or the file itself, to the clipboard</li>
+            <li>Links ask before opening; the GitHub build opens them in an isolated in-app browser</li>
+            <li>Rate the app and support the project from the side drawer, with an optional sponsor wall</li>
+            <li>Picture-in-picture video and video aspect-ratio modes</li>
+            <li>Graphical subtitles: PGS, VobSub and DVB</li>
+            <li>Large DBF tables open page by page; reworked SQLite, Realm and DuckDB readers</li>
+            <li>PDF text layer extraction for search and selection</li>
+            <li>OpenGL ES 3.0 renderer for 3D models</li>
+            <li>File inspection now runs inside the isolated sandbox process, with stricter XML validation</li>
+            <li>Google Play build: no Google libraries, no network access, no payment code</li>
+            <li>Redesigned fullfile.studio website</li>
+          </ul>
+        </article>
+
+        <article class="changelog-card">
+          <div class="changelog-top">
+            <span class="version-tag">v0.9.9</span>
+            <span class="release-date">25.11.2026</span>
+          </div>
+          <h2>FullFileStudio v0.9.9 Release</h2>
+          <p>Massive architectural update: production-ready DuckDB &amp; AVI engines, hardware audio detection, and critical core stability improvements.</p>
+        </article>
+
+        <article class="changelog-card">
+          <div class="changelog-top">
+            <span class="version-tag">v0.9.8</span>
+            <span class="release-date">23.11.2026</span>
+          </div>
+          <h2>FullFileStudio v0.9.8 Release</h2>
+          <p>License update, new engines, text copying fix and user experience improvement.</p>
+        </article>
+
+        <article class="changelog-card">
+          <div class="changelog-top">
+            <span class="version-tag">v0.9.2</span>
+            <span class="release-date">16.11.2026</span>
+          </div>
+          <h2>FullFileStudio v0.9.2 Release</h2>
+          <p>Audio Stream Quality Settings, Media Controls Notification, MHTML Sandbox &amp; Bug Fixes</p>
+        </article>
+
+        <article class="changelog-card">
+          <div class="changelog-top">
+            <span class="version-tag">v0.9.0</span>
+            <span class="release-date">15.11.2026</span>
+          </div>
+          <h2>FullFileStudio v0.9.0 Release</h2>
+          <p>First Public Release</p>
+        </article>
+        <!-- changelog:end -->
+      </div>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-grid">
+      <div class="footer-brand">
+        <strong>FullFileStudio</strong>
+        <p>Developed by Hleb Kukleuski &bull; Licensed under GNU GPL v3.0 or later &bull; <a href="mailto:hlebkukleuskiprojectssupport@gmail.com">hlebkukleuskiprojectssupport@gmail.com</a></p>
+      </div>
+
+      <nav class="footer-nav" aria-label="Footer">
+        <a href="index.html">Overview</a>
+        <a href="https://github.com/hlebkukleuski/FullFileStudio" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="privacy.html">Privacy</a>
+        <a href="terms.html">Terms</a>
+        <a href="licenses.html">Open Source Notices</a>
+      </nav>
+    </div>
+  </footer>
 </body>
 </html>

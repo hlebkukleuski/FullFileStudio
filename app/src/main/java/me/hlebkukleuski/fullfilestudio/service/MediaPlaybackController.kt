@@ -33,9 +33,13 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.provider.OpenableColumns
+import androidx.core.content.ContextCompat
+import androidx.core.net.toUri
 import java.util.WeakHashMap
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -50,17 +54,30 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.hlebkukleuski.fullfilestudio.core.media.AudioQualitySpec
 import me.hlebkukleuski.fullfilestudio.core.media.EmbeddedSubtitle
+import me.hlebkukleuski.fullfilestudio.core.media.IsolatedMediaBridgeRegistry
 import me.hlebkukleuski.fullfilestudio.core.media.MediaEngineImpl
 import me.hlebkukleuski.fullfilestudio.core.media.MediaPlaybackSession
+import me.hlebkukleuski.fullfilestudio.core.media.SubtitleCue
 import me.hlebkukleuski.fullfilestudio.core.media.SubtitleTrack
+import me.hlebkukleuski.fullfilestudio.core.media.SubtitleTrackCodec
 import me.hlebkukleuski.fullfilestudio.core.media.SubtitleTrackParser
+import me.hlebkukleuski.fullfilestudio.ui.reader.DocumentIntentResolver
 
 object MediaPlaybackController {
 
     private const val EXTERNAL_BASE = -1000
     private const val EMBEDDED_BASE = -100000
 
-    data class QueueItem(val uri: String?, val title: String)
+    data class QueueItem(
+        val uri: String?,
+        val title: String,
+        val archivePfd: ParcelFileDescriptor? = null,
+        val archiveExt: String = ""
+    ) {
+        fun closeArchivePfd() {
+            try { archivePfd?.close() } catch (_: Exception) {}
+        }
+    }
 
     data class TrackOption(val id: Int, val label: String, val external: Boolean = false)
 
@@ -85,6 +102,9 @@ object MediaPlaybackController {
 
     private val _subtitleText = MutableStateFlow<String?>(null)
     val subtitleText: StateFlow<String?> = _subtitleText.asStateFlow()
+
+    private val _subtitleCues = MutableStateFlow<List<SubtitleCue>>(emptyList())
+    val subtitleCues: StateFlow<List<SubtitleCue>> = _subtitleCues.asStateFlow()
 
     private val _audioTracks = MutableStateFlow<List<TrackOption>>(emptyList())
     val audioTracks: StateFlow<List<TrackOption>> = _audioTracks.asStateFlow()
@@ -116,12 +136,16 @@ object MediaPlaybackController {
     private var activeSubtitle: SubtitleTrack? = null
     private var subtitleJob: Job? = null
     private var embeddedJob: Job? = null
+    private var tracksRevisionJob: Job? = null
+    private var playAtJob: Job? = null
     private var resumeAfterTransientLoss = false
     private var ducked = false
     private var focusRequest: AudioFocusRequest? = null
+    private var focusHasVideo: Boolean? = null
     private var noisyRegistered = false
     private var pendingAutoPlay = false
     private var mediaSession: MediaSession? = null
+    private val pendingArchiveItems = HashMap<String, QueueItem>()
 
     val sessionToken: MediaSession.Token? get() = mediaSession?.sessionToken
 
@@ -205,7 +229,7 @@ object MediaPlaybackController {
             var actions = PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or PlaybackState.ACTION_PLAY_PAUSE or
                 PlaybackState.ACTION_SEEK_TO or PlaybackState.ACTION_STOP or PlaybackState.ACTION_SKIP_TO_PREVIOUS
             if (hasNext()) actions = actions or PlaybackState.ACTION_SKIP_TO_NEXT
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) actions = actions or PlaybackState.ACTION_SET_PLAYBACK_SPEED
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) actions = actions or PlaybackState.ACTION_SET_PLAYBACK_SPEED
             val playing = _isPlaying.value
             ms.setPlaybackState(
                 PlaybackState.Builder()
@@ -244,16 +268,31 @@ object MediaPlaybackController {
         return if (!s.isClosed && s.sourceUri == uri) s else null
     }
 
+    fun registerArchiveQueueItem(
+        uri: String,
+        title: String,
+        pfd: ParcelFileDescriptor?,
+        extensionHint: String
+    ) {
+        synchronized(pendingArchiveItems) {
+            pendingArchiveItems.remove(uri)?.closeArchivePfd()
+            pendingArchiveItems[uri] = QueueItem(uri, title, pfd, extensionHint)
+        }
+    }
+
     fun attach(s: MediaPlaybackSession, title: String) {
         if (_session.value === s) return
         synchronized(known) { if (known.containsKey(s)) return; known[s] = true }
         val previous = _session.value
         val q = _queue.value
         val pos = q.indexOfFirst { it.uri != null && it.uri == s.sourceUri }
-        if (pos >= 0) {
+        val archiveItem = s.sourceUri?.let { u -> synchronized(pendingArchiveItems) { pendingArchiveItems.remove(u) } }
+        if (pos >= 0 && archiveItem == null) {
             _index.value = pos
         } else {
-            _queue.value = listOf(QueueItem(s.sourceUri, title))
+            val newItem = archiveItem ?: QueueItem(s.sourceUri, title)
+            q.forEach { if (it.archivePfd !== newItem.archivePfd) it.closeArchivePfd() }
+            _queue.value = listOf(newItem)
             _index.value = 0
         }
         switchTo(s, autoPlay = false)
@@ -274,7 +313,9 @@ object MediaPlaybackController {
         activeSubtitle = null
         subtitleJob?.cancel()
         embeddedJob?.cancel()
+        tracksRevisionJob?.cancel()
         _subtitleText.value = null
+        _subtitleCues.value = emptyList()
         _selectedText.value = -1
         _audioTracks.value = emptyList()
         _textTracks.value = emptyList()
@@ -293,6 +334,11 @@ object MediaPlaybackController {
             val am = appContext?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
             s.setAudioQualitySpec(currentAudioQualitySpec, am)
             refreshTracks()
+            tracksRevisionJob = scope.launch {
+                s.audioTracksRevision.collect {
+                    if (_session.value === s && !s.isClosed) refreshTracks()
+                }
+            }
             embeddedJob = scope.launch {
                 s.embeddedSubtitles.collect { list ->
                     if (_session.value === s && list !== embeddedSubs) {
@@ -360,13 +406,14 @@ object MediaPlaybackController {
         try {
             mp.selectTrack(id)
             _selectedAudio.value = id
-            mp.seekTo(pos)
+            mp.seekTo(pos.toLong(), MediaPlayer.SEEK_CLOSEST)
         } catch (_: Throwable) {}
     }
 
     fun selectTextTrack(id: Int) {
         subtitleJob?.cancel()
         _subtitleText.value = null
+        _subtitleCues.value = emptyList()
         activeSubtitle = when {
             id <= EMBEDDED_BASE -> embeddedSubs.getOrNull(EMBEDDED_BASE - id)?.track
             id <= EXTERNAL_BASE -> externalSubs.getOrNull(EXTERNAL_BASE - id)?.second
@@ -384,36 +431,84 @@ object MediaPlaybackController {
                 val mp = player()
                 if (mp != null) {
                     val p = try { mp.currentPosition.toLong() } catch (_: Throwable) { 0L }
-                    _subtitleText.value = track.textAt(p)
+                    val cues = track.activeCuesAt(p)
+                    _subtitleCues.value = cues
+                    _subtitleText.value = cues
+                        .filter { !it.isGraphical && it.text.isNotBlank() }
+                        .joinToString("\n") { it.text }
+                        .takeIf { it.isNotEmpty() }
                 }
                 delay(100)
             }
         }
     }
 
-    fun loadSubtitles(uri: Uri): Boolean {
-        val ctx = appContext ?: return false
-        val bytes = try {
-            ctx.contentResolver.openInputStream(uri)?.use { input ->
-                val buf = java.io.ByteArrayOutputStream()
-                val chunk = ByteArray(16384)
-                var total = 0
-                while (true) {
-                    val r = input.read(chunk)
-                    if (r <= 0) break
-                    total += r
-                    if (total > 16 * 1024 * 1024) return false
-                    buf.write(chunk, 0, r)
+    fun loadSubtitles(uri: Uri, onResult: (Boolean) -> Unit = {}) {
+        val ctx = appContext ?: run {
+            onResult(false)
+            return
+        }
+        scope.launch {
+            val parsed: Pair<String, SubtitleTrack>? = withContext(Dispatchers.IO) {
+                val name = displayName(ctx, uri) ?: uri.lastPathSegment ?: "subtitles"
+                val bridge = IsolatedMediaBridgeRegistry.bridge
+                var isolatedHandled = false
+                val isolatedTrack = if (bridge != null) {
+                    try {
+                        ctx.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                            val encoded = bridge.parseExternalSubtitles(pfd.fileDescriptor, name)
+                            if (encoded != null) {
+                                isolatedHandled = true
+                                if (encoded.isEmpty()) {
+                                    null
+                                } else {
+                                    SubtitleTrackCodec.decode(encoded).firstOrNull()?.track
+                                }
+                            } else {
+                                null
+                            }
+                        }
+                    } catch (_: Exception) {
+                        null
+                    }
+                } else {
+                    null
                 }
-                buf.toByteArray()
+                if (isolatedTrack != null) {
+                    return@withContext name to isolatedTrack
+                }
+                if (isolatedHandled) {
+                    return@withContext null
+                }
+                val bytes = try {
+                    ctx.contentResolver.openInputStream(uri)?.use { input ->
+                        val buf = java.io.ByteArrayOutputStream()
+                        val chunk = ByteArray(16384)
+                        var total = 0
+                        while (true) {
+                            val r = input.read(chunk)
+                            if (r <= 0) break
+                            total += r
+                            if (total > 16 * 1024 * 1024) return@withContext null
+                            buf.write(chunk, 0, r)
+                        }
+                        buf.toByteArray()
+                    }
+                } catch (_: Exception) {
+                    null
+                } ?: return@withContext null
+                val localTrack = SubtitleTrackParser.parse(bytes, name) ?: return@withContext null
+                name to localTrack
             }
-        } catch (_: Throwable) { null } ?: return false
-        val name = displayName(ctx, uri) ?: uri.lastPathSegment ?: "subtitles"
-        val track = SubtitleTrackParser.parse(bytes, name) ?: return false
-        externalSubs.add(name to track)
-        refreshTracks()
-        selectTextTrack(EXTERNAL_BASE - (externalSubs.size - 1))
-        return true
+            if (parsed == null) {
+                onResult(false)
+                return@launch
+            }
+            externalSubs.add(parsed)
+            refreshTracks()
+            selectTextTrack(EXTERNAL_BASE - (externalSubs.size - 1))
+            onResult(true)
+        }
     }
 
     private fun displayName(ctx: Context, uri: Uri): String? = try {
@@ -424,30 +519,45 @@ object MediaPlaybackController {
 
     private fun requestFocus(): Boolean {
         val am = appContext?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return true
-        val req = focusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(if (_session.value?.hasVideo == true) AudioAttributes.CONTENT_TYPE_MOVIE else AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .build()
-            )
-            .setWillPauseWhenDucked(false)
-            .setOnAudioFocusChangeListener(focusListener, main)
-            .build()
-            .also { focusRequest = it }
+        val video = _session.value?.hasVideo == true
+        val req = if (focusRequest != null && focusHasVideo == video) {
+            focusRequest!!
+        } else {
+            focusRequest?.let { try { am.abandonAudioFocusRequest(it) } catch (_: Throwable) {} }
+            AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(if (video) AudioAttributes.CONTENT_TYPE_MOVIE else AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build()
+                )
+                .setWillPauseWhenDucked(false)
+                .setOnAudioFocusChangeListener(focusListener, main)
+                .build()
+                .also {
+                    focusRequest = it
+                    focusHasVideo = video
+                }
+        }
         return am.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
     }
 
     private fun abandonFocus() {
         val am = appContext?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
         focusRequest?.let { try { am.abandonAudioFocusRequest(it) } catch (_: Throwable) {} }
+        focusHasVideo = null
     }
 
     private fun setNoisyReceiver(on: Boolean) {
         val ctx = appContext ?: return
         if (on && !noisyRegistered) {
             try {
-                ctx.registerReceiver(noisyReceiver, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
+                ContextCompat.registerReceiver(
+                    ctx,
+                    noisyReceiver,
+                    IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+                    ContextCompat.RECEIVER_NOT_EXPORTED
+                )
                 noisyRegistered = true
             } catch (_: Throwable) {}
         } else if (!on && noisyRegistered) {
@@ -542,23 +652,58 @@ object MediaPlaybackController {
 
     fun playAt(i: Int, autoPlay: Boolean = true) {
         val item = _queue.value.getOrNull(i) ?: return
-        val uri = item.uri ?: return
+        val uri = item.uri
+        val archivePfd = item.archivePfd
+        if (uri == null && archivePfd == null) return
         val ctx = appContext ?: return
-        scope.launch {
-            val created = withContext(Dispatchers.IO) {
-                try {
-                    ctx.contentResolver.openFileDescriptor(Uri.parse(uri), "r")?.use { pfd ->
-                        MediaEngineImpl().createSession(pfd.fileDescriptor) as? MediaPlaybackSession
+        playAtJob?.cancel()
+        playAtJob = scope.launch {
+            var created: MediaPlaybackSession? = null
+            try {
+                created = withContext(Dispatchers.IO) {
+                    try {
+                        if (archivePfd != null) {
+                            MediaEngineImpl().createSession(archivePfd.fileDescriptor, item.archiveExt) as? MediaPlaybackSession
+                        } else {
+                            val parsedUri = uri!!.toUri()
+                            val resolver = DocumentIntentResolver(ctx)
+                            val pfd = resolver.openSeekableDescriptor(
+                                uri = parsedUri,
+                                virtualDupProvider = { null },
+                                bufferingErrorPrefix = "Failed to open media",
+                                onBufferingProgress = {}
+                            )
+                            pfd?.use { descriptor ->
+                                val ext = resolver.extractExtensionFromFileName(item.title)
+                                    .ifEmpty { resolver.extractExtension(parsedUri) }
+                                MediaEngineImpl().createSession(descriptor.fileDescriptor, ext) as? MediaPlaybackSession
+                            }
+                        }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Exception) {
+                        null
                     }
-                } catch (_: Throwable) { null }
-            } ?: return@launch
-            created.sourceUri = uri
-            synchronized(known) { known[created] = true }
-            val previous = _session.value
-            try { previous?.mediaPlayer?.takeIf { it.isPlaying }?.pause() } catch (_: Throwable) {}
-            _index.value = i
-            switchTo(created, autoPlay)
-            if (previous != null && previous !== created) closeQuietly(previous)
+                }
+                if (!isActive || created == null) {
+                    created?.let { closeQuietly(it) }
+                    if (archivePfd != null) {
+                        item.closeArchivePfd()
+                    }
+                    return@launch
+                }
+                created.sourceUri = uri
+                synchronized(known) { known[created] = true }
+                val previous = _session.value
+                try { previous?.mediaPlayer?.takeIf { it.isPlaying }?.pause() } catch (_: Exception) {}
+                _index.value = i
+                switchTo(created, autoPlay)
+                created = null
+                if (previous != null) closeQuietly(previous)
+            } catch (ce: CancellationException) {
+                created?.let { closeQuietly(it) }
+                throw ce
+            }
         }
     }
 
@@ -576,6 +721,7 @@ object MediaPlaybackController {
     fun removeFromQueue(i: Int) {
         val q = _queue.value
         if (i !in q.indices || i == _index.value) return
+        q[i].closeArchivePfd()
         _queue.value = q.filterIndexed { k, _ -> k != i }
         if (i < _index.value) _index.value = _index.value - 1
         notifyState()
@@ -596,9 +742,9 @@ object MediaPlaybackController {
         notifyState()
     }
 
-    fun releaseFromUi(s: MediaPlaybackSession): Boolean {
+    fun releaseFromUi(s: MediaPlaybackSession, keepPlaying: Boolean = !s.hasVideo): Boolean {
         if (_session.value !== s) return false
-        if (_isPlaying.value) return true
+        if (_isPlaying.value && keepPlaying) return true
         stop()
         return true
     }
@@ -606,6 +752,10 @@ object MediaPlaybackController {
     fun stop() {
         val s = _session.value
         _session.value = null
+        playAtJob?.cancel()
+        playAtJob = null
+        tracksRevisionJob?.cancel()
+        tracksRevisionJob = null
         try { s?.mediaPlayer?.takeIf { it.isPlaying }?.pause() } catch (_: Throwable) {}
         _isPlaying.value = false
         pendingAutoPlay = false
@@ -615,9 +765,15 @@ object MediaPlaybackController {
         subtitleJob?.cancel()
         embeddedJob?.cancel()
         activeSubtitle = null
+        _queue.value.forEach { it.closeArchivePfd() }
+        synchronized(pendingArchiveItems) {
+            pendingArchiveItems.values.forEach { it.closeArchivePfd() }
+            pendingArchiveItems.clear()
+        }
         _queue.value = emptyList()
         _index.value = 0
         _subtitleText.value = null
+        _subtitleCues.value = emptyList()
         if (s != null) closeQuietly(s)
         deactivateSession()
         appContext?.let { MediaPlaybackNotificationService.stopService(it) }

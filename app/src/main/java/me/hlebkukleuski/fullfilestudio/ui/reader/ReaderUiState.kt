@@ -19,15 +19,31 @@ package me.hlebkukleuski.fullfilestudio.ui.reader
 
 import android.net.Uri
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.Stable
 import me.hlebkukleuski.fullfilestudio.core.engine.DocumentSession
+
+@Immutable
+data class PersistedViewerState(
+    val pageIndex: Int = 0,
+    val sheetIndex: Int = 0,
+    val zoomScale: Float = 1f,
+    val panOffsetX: Float = 0f,
+    val panOffsetY: Float = 0f,
+    val orbitYaw: Float = 25f,
+    val orbitPitch: Float = -20f,
+    val reflowFontScale: Float = 1f,
+    val htmlBrowserMode: Boolean? = null,
+    val htmlZoomPercent: Int = 100,
+    val isSearchVisible: Boolean = false,
+    val searchQuery: String = ""
+)
 
 internal data class SessionStateFrame(
     val session: DocumentSession,
     val isArchive: Boolean,
     val archiveEntries: List<String>,
     val activeSessionId: Int,
-    val savedPageIndex: Int = 0,
-    val savedSheetIndex: Int = 0
+    val viewerState: PersistedViewerState = PersistedViewerState()
 )
 
 enum class UiErrorCategory {
@@ -44,7 +60,7 @@ data class StructuredUiError(
     val allowHexFallback: Boolean = true
 )
 
-@Immutable
+@Stable
 data class ReaderUiState(
     val currentSession: DocumentSession? = null,
     val isArchiveSession: Boolean = false,
@@ -57,9 +73,15 @@ data class ReaderUiState(
     val isBufferingFile: Boolean = false,
     val bufferingProgress: Float = 0f,
     val hasVirtualHexBackup: Boolean = false,
-    val savedPageIndex: Int = 0,
-    val savedSheetIndex: Int = 0
-)
+    val missingCompanionResources: List<String> = emptyList(),
+    val viewerState: PersistedViewerState = PersistedViewerState()
+) {
+    val savedPageIndex: Int
+        get() = viewerState.pageIndex
+
+    val savedSheetIndex: Int
+        get() = viewerState.sheetIndex
+}
 
 sealed interface ReaderUiAction {
     data class OpenUri(val uri: Uri, val password: String? = null) : ReaderUiAction
@@ -67,6 +89,12 @@ sealed interface ReaderUiAction {
     data class OpenHexFallback(val uri: Uri) : ReaderUiAction
     data object NavigateBack : ReaderUiAction
     data object DismissError : ReaderUiAction
+    data class AttachCompanionTree(val treeUri: Uri) : ReaderUiAction
+    data object DismissMissingCompanions : ReaderUiAction
     data class PageChanged(val pageIndex: Int) : ReaderUiAction
     data class SheetChanged(val sheetIndex: Int) : ReaderUiAction
+    data class SyncViewerState(
+        val viewerState: PersistedViewerState,
+        val sourceSession: DocumentSession? = null
+    ) : ReaderUiAction
 }

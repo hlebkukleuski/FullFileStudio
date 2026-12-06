@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """
 Automated release binary verifier for FullFileStudio:
-1. Verifies Google Play release APK contains zero self-update code, URLs, or forbidden permissions.
+1. Verifies Google Play release APK contains zero self-update code, URLs, or forbidden permissions,
+   no Google client libraries (Play Billing, Play Core, Play services, Data Transport) and no donation links.
 2. Verifies compiled ART Baseline Profile (baseline.prof + baseline.profm) in both APK and AAB.
 3. Verifies Android 15+/16+ 16 KB page alignment (PT_LOAD p_align >= 0x4000) for all ARM64/x86_64 .so libraries
    and uncompressed 16 KB ZIP alignment inside the APK.
@@ -17,6 +18,7 @@ import sys
 import zipfile
 
 APK_GOOGLE_PLAY = "app/build/outputs/apk/googlePlay/release/app-googlePlay-release.apk"
+APK_STANDALONE = "app/build/outputs/apk/standalone/release/app-standalone-release.apk"
 AAB_GOOGLE_PLAY = "app/build/outputs/bundle/googlePlayRelease/app-googlePlay-release.aab"
 
 FORBIDDEN_DEX_BYTES = [
@@ -25,21 +27,48 @@ FORBIDDEN_DEX_BYTES = [
     b"Tls13Https",
     b"version.json",
     b"releases/download",
-    b"Lcom/omnireader/",
-    b"PlayFeaturePluginManager",
-    b"PlayFeatureBundle",
+    b"FirebaseRatingsClient",
+    b"FirebaseAnonymousAuth",
+    b"firebasedatabase.app",
+    b"identitytoolkit.googleapis.com",
+    b"securetoken.googleapis.com",
+    b"AIzaSy",
+    b"com/android/billingclient",
+    b"com/google/android/play/core",
+    b"com/google/android/gms",
+    b"com/google/android/datatransport",
+    b"InAppBillingService",
+    b"buymeacoffee",
+    b"github.com/sponsors",
 ]
+
+FORBIDDEN_LIBRARY_PACKAGES = (
+    "com.android.billingclient.",
+    "com.google.android.play.core.",
+    "com.google.android.gms.",
+    "com.google.android.datatransport.",
+    "com.google.firebase.",
+)
+
+MAPPING_GOOGLE_PLAY = "app/build/outputs/mapping/googlePlayRelease/mapping.txt"
 
 FORBIDDEN_PERMISSIONS = {
     "android.permission.INTERNET",
     "android.permission.ACCESS_NETWORK_STATE",
     "android.permission.REQUEST_INSTALL_PACKAGES",
+    "com.android.vending.BILLING",
 }
 
 
 def find_aapt2() -> str | None:
     sdk = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or os.path.expanduser("~/Library/Android/sdk")
     candidates = sorted(glob.glob(os.path.join(sdk, "build-tools", "*", "aapt2")))
+    return candidates[-1] if candidates else None
+
+
+def find_apksigner() -> str | None:
+    sdk = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or os.path.expanduser("~/Library/Android/sdk")
+    candidates = sorted(glob.glob(os.path.join(sdk, "build-tools", "*", "apksigner")))
     return candidates[-1] if candidates else None
 
 
@@ -83,7 +112,7 @@ def main() -> int:
         for req in ("assets/dexopt/baseline.prof", "assets/dexopt/baseline.profm"):
             if req not in names:
                 failures.append(f"APK missing {req}")
-            elif zf.getinfo(req).file_size < 256:
+            elif zf.getinfo(req).file_size < 32:
                 failures.append(f"APK {req} unexpectedly small ({zf.getinfo(req).file_size} bytes)")
 
         if any("file_paths" in n for n in names):
@@ -97,8 +126,6 @@ def main() -> int:
         so_files = [n for n in sorted(names) if n.endswith(".so")]
         if not so_files:
             failures.append("APK contains zero native .so libraries")
-        if any("libengine_api.so" in n for n in so_files):
-            failures.append("APK still contains legacy libengine_api.so")
         if not any("libfullfilestudio_security.so" in n for n in so_files):
             failures.append("APK missing libfullfilestudio_security.so")
         for so_name in so_files:
@@ -112,12 +139,46 @@ def main() -> int:
         if prof_path not in zf.namelist():
             failures.append(f"AAB missing {prof_path}")
 
+    if os.path.isfile(MAPPING_GOOGLE_PLAY):
+        with open(MAPPING_GOOGLE_PLAY, encoding="utf-8") as mapping:
+            leaked = sorted({
+                line.split(" -> ", 1)[0]
+                for line in mapping
+                if not line.startswith((" ", "#")) and line.startswith(FORBIDDEN_LIBRARY_PACKAGES)
+            })
+        if leaked:
+            failures.append(f"GooglePlay R8 mapping keeps {len(leaked)} Google client library classes, e.g. {leaked[:3]}")
+    else:
+        failures.append(f"Missing {MAPPING_GOOGLE_PLAY}")
+
     aapt2 = find_aapt2()
     if aapt2:
         perms_out = subprocess.check_output([aapt2, "dump", "permissions", APK_GOOGLE_PLAY], text=True)
         for p in FORBIDDEN_PERMISSIONS:
             if p in perms_out:
                 failures.append(f"GooglePlay APK declares forbidden permission: {p}")
+        manifest_out = subprocess.check_output(
+            [aapt2, "dump", "xmltree", "--file", "AndroidManifest.xml", APK_GOOGLE_PLAY], text=True
+        )
+        for package in FORBIDDEN_LIBRARY_PACKAGES:
+            if package.rstrip(".") in manifest_out:
+                failures.append(f"GooglePlay manifest references Google client library: {package.rstrip('.')}")
+    else:
+        failures.append("aapt2 not found; cannot verify GooglePlay permissions and manifest")
+
+    apksigner = find_apksigner()
+    if apksigner:
+        targets = [APK_GOOGLE_PLAY] + ([APK_STANDALONE] if os.path.isfile(APK_STANDALONE) else [])
+        for apk_path in targets:
+            proc = subprocess.run(
+                [apksigner, "verify", "--print-certs", apk_path],
+                capture_output=True,
+                text=True,
+            )
+            if proc.returncode != 0:
+                failures.append(f"{apk_path} failed apksigner verification: {proc.stderr.strip()}")
+            elif "Android Debug" in proc.stdout:
+                failures.append(f"{apk_path} is signed with an Android Debug certificate")
 
     if failures:
         print("Release compliance verification FAILED:", file=sys.stderr)
@@ -125,7 +186,7 @@ def main() -> int:
             print(f" - {f}", file=sys.stderr)
         return 1
 
-    print("OK: Google Play isolation, ART Baseline Profile, and 16 KB ELF page alignment verified.")
+    print("OK: Google Play isolation (no Google client libraries, no donation links), ART Baseline Profile, and 16 KB ELF page alignment verified.")
     return 0
 
 

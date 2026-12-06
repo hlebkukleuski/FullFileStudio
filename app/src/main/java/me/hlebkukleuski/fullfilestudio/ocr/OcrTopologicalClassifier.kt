@@ -28,6 +28,7 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.Typeface
+import androidx.core.graphics.createBitmap
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
@@ -214,7 +215,68 @@ internal fun binarizeCropBipolar(pixels: IntArray, w: Int, h: Int): BooleanArray
         if (isFg) fgCount++
     }
 
-    return if (fgCount in 3..(total * 88 / 100)) mask else null
+    if (fgCount in 3..(total * 82 / 100)) {
+        return mask
+    }
+    return binarizeSauvolaIntegral(luma, w, h, isBackgroundBright)
+}
+
+private fun binarizeSauvolaIntegral(
+    luma: IntArray,
+    w: Int,
+    h: Int,
+    isBackgroundBright: Boolean
+): BooleanArray? {
+    if (w < 3 || h < 3) return null
+    val total = w * h
+    val stride = w + 1
+    val intSum = LongArray(stride * (h + 1))
+    val intSq = LongArray(stride * (h + 1))
+    for (y in 0 until h) {
+        var rowSum = 0L
+        var rowSq = 0L
+        val yOff = y * w
+        val dstRow = (y + 1) * stride
+        val prevRow = y * stride
+        for (x in 0 until w) {
+            val v = luma[yOff + x].toLong()
+            rowSum += v
+            rowSq += v * v
+            intSum[dstRow + x + 1] = intSum[prevRow + x + 1] + rowSum
+            intSq[dstRow + x + 1] = intSq[prevRow + x + 1] + rowSq
+        }
+    }
+
+    val halfWin = (minOf(w, h) / 2).coerceIn(3, 8)
+    val k = 0.25
+    val mask = BooleanArray(total)
+    var fgCount = 0
+    for (y in 0 until h) {
+        val y0 = (y - halfWin).coerceAtLeast(0)
+        val y1 = (y + halfWin).coerceAtMost(h - 1)
+        val row0 = y0 * stride
+        val row1 = (y1 + 1) * stride
+        for (x in 0 until w) {
+            val x0 = (x - halfWin).coerceAtLeast(0)
+            val x1 = (x + halfWin).coerceAtMost(w - 1)
+            val area = ((y1 - y0 + 1) * (x1 - x0 + 1)).toDouble().coerceAtLeast(1.0)
+            val s = (intSum[row1 + x1 + 1] - intSum[row0 + x1 + 1] - intSum[row1 + x0] + intSum[row0 + x0]).toDouble()
+            val sq = (intSq[row1 + x1 + 1] - intSq[row0 + x1 + 1] - intSq[row1 + x0] + intSq[row0 + x0]).toDouble()
+            val mean = s / area
+            val variance = (sq / area - mean * mean).coerceAtLeast(0.0)
+            val stdDev = kotlin.math.sqrt(variance)
+            val t = if (isBackgroundBright) {
+                mean * (1.0 + k * (stdDev / 128.0 - 1.0))
+            } else {
+                mean * (1.0 - k * (stdDev / 128.0 - 1.0))
+            }
+            val pix = luma[y * w + x].toDouble()
+            val isFg = if (isBackgroundBright) pix < t - 3.0 else pix > t + 3.0
+            mask[y * w + x] = isFg
+            if (isFg) fgCount++
+        }
+    }
+    return if (fgCount in 3..(total * 85 / 100)) mask else null
 }
 
 internal fun recognizeLineViaTopologicalClassifier(
@@ -365,7 +427,7 @@ internal fun ensureTopologicalGlyphBankLocked() {
         Typeface.DEFAULT_BOLD to 0.74f
     )
 
-    val scratchBmp = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888)
+    val scratchBmp = createBitmap(32, 32)
     val scratchCanvas = Canvas(scratchBmp)
     val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE

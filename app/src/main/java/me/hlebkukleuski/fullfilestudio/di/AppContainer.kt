@@ -17,21 +17,41 @@
 
 package me.hlebkukleuski.fullfilestudio.di
 
+import me.hlebkukleuski.fullfilestudio.data.support.SupportStateRepository
 import android.content.Context
 import android.net.Uri
+import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.os.SharedMemory
 import androidx.compose.runtime.Stable
 import java.io.FileDescriptor
+import java.lang.ref.WeakReference
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import me.hlebkukleuski.fullfilestudio.FullFileStudioApp
+import me.hlebkukleuski.fullfilestudio.StandaloneUpdateManager
 import me.hlebkukleuski.fullfilestudio.bootstrap.FirstLaunchEngineBootstrapper
+import me.hlebkukleuski.fullfilestudio.browser.FlavorLinkOpener
+import me.hlebkukleuski.fullfilestudio.browser.LinkOpener
+import me.hlebkukleuski.fullfilestudio.clipboard.FileClipboardExporter
 import me.hlebkukleuski.fullfilestudio.core.database.UniversalHexInspectorImpl
-import me.hlebkukleuski.fullfilestudio.core.document.DocumentRendererEngineImpl
 import me.hlebkukleuski.fullfilestudio.core.engine.DetectedFormat
 import me.hlebkukleuski.fullfilestudio.core.engine.DocumentSession
+import me.hlebkukleuski.fullfilestudio.core.engine.IIsolatedEngineService
+import me.hlebkukleuski.fullfilestudio.core.engine.UnwrappableDocumentSession
+import me.hlebkukleuski.fullfilestudio.core.media.IsolatedMediaBridge
+import me.hlebkukleuski.fullfilestudio.core.media.IsolatedMediaBridgeRegistry
 import me.hlebkukleuski.fullfilestudio.core.media.MediaEngineImpl
 import me.hlebkukleuski.fullfilestudio.core.media.MediaPlaybackSession
 import me.hlebkukleuski.fullfilestudio.data.settings.AppSettingsManager
 import me.hlebkukleuski.fullfilestudio.service.MediaPlaybackController
+import me.hlebkukleuski.fullfilestudio.support.AppSupportGateway
+import me.hlebkukleuski.fullfilestudio.support.FlavorSupportGateway
 import me.hlebkukleuski.fullfilestudio.ui.reader.AndroidIsolatedRenderClient
 import me.hlebkukleuski.fullfilestudio.ui.reader.DocumentIntentResolver
 import me.hlebkukleuski.fullfilestudio.ui.reader.IsolatedRenderClient
@@ -41,22 +61,24 @@ interface AppContainer {
     val settingsManager: AppSettingsManager
     val bootstrapper: FirstLaunchEngineBootstrapper
     val documentIntentResolver: DocumentIntentResolver
+    val standaloneUpdateManager: StandaloneUpdateManager
+    val supportState: SupportStateRepository
+    val supportGateway: AppSupportGateway
+    val fileClipboardExporter: FileClipboardExporter
+    val linkOpener: LinkOpener
 
     fun createIsolatedRenderClient(timeoutMessageProvider: () -> String): IsolatedRenderClient
 
-    fun classifyHostOrMediaFormat(
+    fun isHostMediaFormat(
         format: DetectedFormat,
         effectiveExt: String,
         headerSignature: ByteArray
-    ): Pair<Boolean, Boolean>
+    ): Boolean
 
-    fun createHostOrMediaSession(
+    fun createHostMediaSession(
         uri: Uri,
         sourcePfd: ParcelFileDescriptor,
-        format: DetectedFormat,
         effectiveExt: String,
-        isMedia: Boolean,
-        isHostDecodedImage: Boolean,
         allowMediaReuse: Boolean
     ): DocumentSession
 
@@ -65,81 +87,188 @@ interface AppContainer {
 
 class DefaultAppContainer(context: Context) : AppContainer {
     private val appContext: Context = context.applicationContext ?: context
+    private val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    private val mediaEngine: MediaEngineImpl = MediaEngineImpl()
+    private val hexInspector: UniversalHexInspectorImpl = UniversalHexInspectorImpl()
+    private val activeRenderClientRef = AtomicReference<WeakReference<IsolatedRenderClient>?>(null)
+
+    init {
+        IsolatedMediaBridgeRegistry.bridge = createIsolatedMediaBridge()
+    }
 
     override val settingsManager: AppSettingsManager = AppSettingsManager(appContext)
     override val bootstrapper: FirstLaunchEngineBootstrapper = FirstLaunchEngineBootstrapper(
         context = appContext,
         settingsManager = settingsManager
     )
+    override val fileClipboardExporter: FileClipboardExporter = FileClipboardExporter(appContext)
+    override val linkOpener: LinkOpener = FlavorLinkOpener()
     override val documentIntentResolver: DocumentIntentResolver = DocumentIntentResolver(appContext)
+    override val standaloneUpdateManager: StandaloneUpdateManager = StandaloneUpdateManager(
+        appContext = appContext,
+        scope = appScope
+    )
+    override val supportState: SupportStateRepository = SupportStateRepository(appContext)
+    override val supportGateway: AppSupportGateway = FlavorSupportGateway(appContext, supportState)
 
     override fun createIsolatedRenderClient(timeoutMessageProvider: () -> String): IsolatedRenderClient {
-        return AndroidIsolatedRenderClient(
+        val client = AndroidIsolatedRenderClient(
             appContext = appContext,
             timeoutMessageProvider = timeoutMessageProvider
         )
+        activeRenderClientRef.set(WeakReference(client))
+        return client
     }
 
-    override fun classifyHostOrMediaFormat(
+    private inline fun <T> withMediaBridgeService(block: (IIsolatedEngineService) -> T?): T? {
+        val activeClient = activeRenderClientRef.get()?.get()
+        if (activeClient != null) {
+            val activeSvc = activeClient.peekService() ?: if (Looper.myLooper() != Looper.getMainLooper()) {
+                try {
+                    activeClient.ensureBound()
+                    runBlocking { withTimeoutOrNull(2500L) { activeClient.getService() } }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Exception) {
+                    null
+                }
+            } else {
+                null
+            }
+            if (activeSvc != null) return block(activeSvc)
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) return null
+        val transientClient = AndroidIsolatedRenderClient(appContext) { "Render service timed out" }
+        return try {
+            transientClient.ensureBound()
+            val svc = runBlocking {
+                withTimeoutOrNull(2500L) { transientClient.getService() }
+            } ?: return null
+            block(svc)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            null
+        } finally {
+            try { transientClient.unbindSafely() } catch (_: Throwable) {}
+        }
+    }
+
+    private fun readAndCloseSharedMemory(sm: SharedMemory?): ByteArray? {
+        if (sm == null) return null
+        return try {
+            val size = sm.size
+            if (size <= 0) null else {
+                val buf = sm.mapReadOnly()
+                try {
+                    val out = ByteArray(size)
+                    buf.get(out)
+                    if (out.size == 1 && out[0] == 0x00.toByte()) ByteArray(0) else out
+                } finally {
+                    SharedMemory.unmap(buf)
+                }
+            }
+        } catch (_: Exception) {
+            null
+        } finally {
+            try { sm.close() } catch (_: Exception) {}
+        }
+    }
+
+    private fun createIsolatedMediaBridge(): IsolatedMediaBridge = object : IsolatedMediaBridge {
+        override fun probeMediaFormat(fd: FileDescriptor, extensionHint: String): String? {
+            return withMediaBridgeService { svc ->
+                val dup = try { ParcelFileDescriptor.dup(fd) } catch (_: Exception) { null } ?: return@withMediaBridgeService null
+                try {
+                    dup.use { svc.probeMediaFile(it, extensionHint) }
+                } catch (_: Exception) {
+                    null
+                }
+            }
+        }
+
+        override fun parseAviIndex(fd: FileDescriptor): ByteArray? {
+            return withMediaBridgeService { svc ->
+                val dup = try { ParcelFileDescriptor.dup(fd) } catch (_: Exception) { null } ?: return@withMediaBridgeService null
+                try {
+                    dup.use { readAndCloseSharedMemory(svc.parseAviIndexIsolated(it)) }
+                } catch (_: Exception) {
+                    null
+                }
+            }
+        }
+
+        override fun extractEmbeddedSubtitles(fd: FileDescriptor, extensionHint: String): ByteArray? {
+            return withMediaBridgeService { svc ->
+                val dup = try { ParcelFileDescriptor.dup(fd) } catch (_: Exception) { null } ?: return@withMediaBridgeService null
+                try {
+                    dup.use { readAndCloseSharedMemory(svc.extractSubtitlesIsolated(it, extensionHint)) }
+                } catch (_: Exception) {
+                    null
+                }
+            }
+        }
+
+        override fun parseExternalSubtitles(fd: FileDescriptor, nameHint: String): ByteArray? {
+            return withMediaBridgeService { svc ->
+                val dup = try { ParcelFileDescriptor.dup(fd) } catch (_: Exception) { null } ?: return@withMediaBridgeService null
+                try {
+                    dup.use { readAndCloseSharedMemory(svc.parseExternalSubtitlesIsolated(it, nameHint)) }
+                } catch (_: Exception) {
+                    null
+                }
+            }
+        }
+    }
+
+    override fun isHostMediaFormat(
         format: DetectedFormat,
         effectiveExt: String,
         headerSignature: ByteArray
-    ): Pair<Boolean, Boolean> {
+    ): Boolean {
         val isGraphicFormat = format in setOf(
             DetectedFormat.PNG, DetectedFormat.JPEG, DetectedFormat.WEBP,
             DetectedFormat.GIF, DetectedFormat.BMP, DetectedFormat.TIFF,
             DetectedFormat.HEIC, DetectedFormat.AVIF, DetectedFormat.SVG, DetectedFormat.SVGZ
         )
-        val mediaEngine = MediaEngineImpl()
-        val isMedia = !isGraphicFormat && (
+        return !isGraphicFormat && (
             format in setOf(DetectedFormat.MP4, DetectedFormat.MP3) ||
                 mediaEngine.canHandle(headerSignature, effectiveExt)
             )
-        val isHostDecodedImage = format in setOf(DetectedFormat.HEIC, DetectedFormat.AVIF) ||
-            effectiveExt in setOf("heic", "heif", "hif", "avif", "avifs")
-        return isMedia to isHostDecodedImage
     }
 
-    override fun createHostOrMediaSession(
+    override fun createHostMediaSession(
         uri: Uri,
         sourcePfd: ParcelFileDescriptor,
-        format: DetectedFormat,
         effectiveExt: String,
-        isMedia: Boolean,
-        isHostDecodedImage: Boolean,
         allowMediaReuse: Boolean
     ): DocumentSession {
-        val reused = if (isMedia && allowMediaReuse) {
+        val reused = if (allowMediaReuse) {
             MediaPlaybackController.sessionForUri(uri.toString())
         } else {
             null
         }
-        val dupPfd = if (reused == null) ParcelFileDescriptor.dup(sourcePfd.fileDescriptor) else null
-        val underlyingSession = reused ?: if (isHostDecodedImage) {
-            DocumentRendererEngineImpl().createSessionForFormat(dupPfd!!.fileDescriptor, format, effectiveExt)
-        } else {
-            MediaEngineImpl().createSession(dupPfd!!.fileDescriptor).also { session ->
-                if (allowMediaReuse) {
-                    (session as? MediaPlaybackSession)?.sourceUri = uri.toString()
-                }
+        val underlyingSession = reused ?: mediaEngine.createSession(sourcePfd.fileDescriptor, effectiveExt).also { session ->
+            if (allowMediaReuse || uri.scheme == "virtual") {
+                (session as? MediaPlaybackSession)?.sourceUri = uri.toString()
             }
         }
-        return object : DocumentSession by underlyingSession {
+        return object : UnwrappableDocumentSession, DocumentSession by underlyingSession {
+            override val delegateSession: DocumentSession
+                get() = underlyingSession
+
             override fun close() {
-                try {
-                    val media = underlyingSession as? MediaPlaybackSession
-                    if (media == null || !MediaPlaybackController.releaseFromUi(media)) {
-                        underlyingSession.close()
-                    }
-                } finally {
-                    try { dupPfd?.close() } catch (_: Exception) {}
+                val media = underlyingSession as? MediaPlaybackSession
+                if (media == null || !MediaPlaybackController.releaseFromUi(media)) {
+                    underlyingSession.close()
                 }
             }
         }
     }
 
     override fun createLocalHexSession(fd: FileDescriptor): DocumentSession {
-        return UniversalHexInspectorImpl().createSession(fd)
+        return hexInspector.createSession(fd)
     }
 }
 

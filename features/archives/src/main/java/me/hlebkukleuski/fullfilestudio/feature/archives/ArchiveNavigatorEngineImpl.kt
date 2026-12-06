@@ -56,7 +56,6 @@ import me.hlebkukleuski.fullfilestudio.core.document.Iso9660ArchiveSession
 import me.hlebkukleuski.fullfilestudio.core.engine.DetectedFormat
 import me.hlebkukleuski.fullfilestudio.core.engine.DocumentSession
 import me.hlebkukleuski.fullfilestudio.core.engine.FileSignatureDetector
-import me.hlebkukleuski.fullfilestudio.core.engine.PackedTileKey
 import me.hlebkukleuski.fullfilestudio.core.engine.modules.ArchiveNavigatorEngine
 import me.hlebkukleuski.fullfilestudio.core.engine.modules.ArchiveSession
 import me.hlebkukleuski.fullfilestudio.core.security.ZeroCacheReadableSource
@@ -943,7 +942,7 @@ class ArchiveSessionImpl(
         val header = ByteBuffer.allocateDirect(512).order(ByteOrder.LITTLE_ENDIAN)
         val read = try { source.readAt(0L, header) } catch (_: Exception) { 0 }
         if (read < 2) {
-            lastErrorMsg = "Файл архива пуст или недоступен для чтения."
+            lastErrorMsg = "Archive file is empty or unreadable."
             return
         }
 
@@ -982,7 +981,7 @@ class ArchiveSessionImpl(
                         arcType = ArcType.TAR
                         lastErrorMsg = null
                     } else if (lastErrorMsg == null) {
-                        lastErrorMsg = "В архиве не найдено файлов или оглавление повреждено."
+                        lastErrorMsg = "Archive contains no entries or its directory is corrupted."
                     }
                 }
             }
@@ -1001,7 +1000,7 @@ class ArchiveSessionImpl(
             ArcType.RAR4 -> parseRar4Entries()
             ArcType.RAR5 -> parseRar5Entries()
             ArcType.UNKNOWN -> {
-                lastErrorMsg = "Неизвестный или повреждённый формат архива."
+                lastErrorMsg = "Unsupported or corrupted archive format."
             }
         }
     }
@@ -1026,7 +1025,7 @@ class ArchiveSessionImpl(
 
         if (normalizedSize > MAX_SINGLE_EXTRACTED_BYTES * 8L || highRatioBomb) {
             isZipBombDetected = true
-            lastErrorMsg = "Обнаружена потенциальная ZIP-бомба (аномальный коэффициент сжатия или размер файла)."
+            lastErrorMsg = "Blocked potential Zip-Bomb (abnormal compression ratio or entry size)."
             return
         }
 
@@ -1142,7 +1141,7 @@ class ArchiveSessionImpl(
         if (sawEncryptedEntry && entryMetaList.isEmpty()) {
             lastErrorMsg = "UNSUPPORTED_ENCRYPTION: Password decryption for encrypted ZIP archives is not supported in this version."
         } else if (entryMetaList.isEmpty() && lastErrorMsg == null) {
-            lastErrorMsg = "В архиве не найдено файлов или оглавление повреждено."
+            lastErrorMsg = "Archive contains no entries or its directory is corrupted."
         }
     }
 
@@ -1746,9 +1745,6 @@ class ArchiveSessionImpl(
         canvas.drawText("Archive entries: ${entriesList.size}", 32f, 48f, paint)
     }
 
-    override fun renderTile(key: PackedTileKey, bitmap: Bitmap) {
-        renderTile(key.zoom, key.x, key.y, 1000, bitmap)
-    }
 
     override fun search(query: String, startPage: Int): Long {
         if (query.isBlank()) return -1L

@@ -104,7 +104,7 @@ internal fun Stl3dMeshSession.parseGltfOrGlbScene(customBytes: ByteArray? = null
 
 
 /**
- * Clean-Room Blender 3D (`.blend`) binary parser supporting Blender 2.7x, 2.8x, 2.9x, 3.x, 4.x, and 5.x.
+ * Binary Blender 3D (`.blend`) loader delegating to the GPL-isolated engine bridge in `:features:gpl-engines`
  * Handles uncompressed `"BLENDER"` files and GZIP-compressed `.blend` files, parses `DNA1`
  * structure definitions (`Mesh`, `MVert`, `MPoly`, `MLoop`, `MFace`, and Blender 4.0+ SOA float3/int32
  * attribute buffers), and triangulates all mesh geometry.
@@ -186,7 +186,7 @@ internal fun Stl3dMeshSession.parseUsdOrUsdzScene() {
 }
 
 /**
- * Full Clean-Room parser for Autodesk FBX (`.fbx` Binary v7000–v7700+ and ASCII) 3D models.
+ * Autodesk FBX (`.fbx` Binary v7000–v7700+ and ASCII) loader delegating to `:features:gpl-engines`.
  * Parses the binary FBX node hierarchy (`Objects` -> `Geometry` -> `Vertices` & `PolygonVertexIndex`),
  * decompresses zlib-deflated property arrays (`encoding == 1`), and triangulates all polygon loops.
  */
@@ -211,7 +211,7 @@ internal fun Stl3dMeshSession.parseFbxScene() {
 }
 
 /**
- * Clean-Room parser for 3D Manufacturing Format (`.3mf` ZIP + XML `<mesh><vertices><triangles>`).
+ * Parser for 3D Manufacturing Format (`.3mf` ZIP + XML `<mesh><vertices><triangles>`).
  */
 internal fun Stl3dMeshSession.parse3mfModel() {
     val fileSize = resolveDescriptorFileSize().let { if (it > 0L) it else 256L * 1024L * 1024L }
@@ -260,7 +260,7 @@ internal fun Stl3dMeshSession.parse3mfModel() {
 }
 
 /**
- * Clean-Room parser for Khronos COLLADA (`.dae` XML) 3D models.
+ * Parser for Khronos COLLADA (`.dae` XML) 3D models.
  */
 internal fun Stl3dMeshSession.parseColladaDaeScene() {
     val bytes = readDescriptorBytes(256 * 1024 * 1024)
@@ -309,7 +309,7 @@ internal fun Stl3dMeshSession.parseColladaDaeScene() {
 }
 
 /**
- * Clean-Room parser for ISO 10303-21 STEP (`.step` / `.stp`) CAD models.
+ * Parser for ISO 10303-21 STEP (`.step` / `.stp`) CAD models.
  * Extracts `CARTESIAN_POINT`, `VERTEX_POINT`, `EDGE_CURVE`, `POLY_LOOP`, `B_SPLINE_CURVE_WITH_KNOTS`,
  * and triangulates faceted B-Rep loops and wireframe topology.
  */
@@ -330,7 +330,7 @@ internal fun Stl3dMeshSession.parseIgesModel(stream: InputStream) {
 }
 
 /**
- * Clean-Room parser for DWG Compatible `.dwg` files (`AC1012` R13 through `AC1032` R2018+) without RealDWG.
+ * DWG (`.dwg` `AC1012` R13 through `AC1032` R2018+) entry point delegating to `:features:gpl-engines`.
  */
 internal fun Stl3dMeshSession.parseDwgDrawing() {
     val statSize = resolveDescriptorFileSize()

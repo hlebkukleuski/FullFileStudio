@@ -17,7 +17,11 @@
 
 package me.hlebkukleuski.fullfilestudio.ui.viewer
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.graphics.Bitmap
+import android.widget.Toast
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -26,6 +30,7 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -33,8 +38,13 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -59,9 +69,9 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.platform.LocalTextToolbar
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLayoutResult
@@ -71,10 +81,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlin.math.abs
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import me.hlebkukleuski.fullfilestudio.core.engine.DocumentSession
+import me.hlebkukleuski.fullfilestudio.ocr.PaddleOcrManager
+import me.hlebkukleuski.fullfilestudio.ui.icons.AppIcons
 import me.hlebkukleuski.fullfilestudio.ui.theme.LocalAppPalette
+import me.hlebkukleuski.fullfilestudio.ui.theme.LocalAppStrings
 
 @Composable
 internal fun ReflowDocumentViewport(
@@ -114,16 +129,20 @@ internal fun ReflowDocumentViewport(
     isSearchDropdownExpanded: Boolean,
     onDismissSearchDropdown: () -> Unit,
     onCopySelection: (String) -> Unit,
+    selectionMenu: SelectionActionMenu,
+    rootOffset: () -> Offset,
+    onFindInDocument: (String) -> Unit,
     onNavigateToPage: (Int) -> Unit,
     paddingHorizPx: Float,
     paddingVertPx: Float,
     modifier: Modifier = Modifier
 ) {
     val palette = LocalAppPalette.current
+    val strings = LocalAppStrings.current
+    val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
     val haptic = LocalHapticFeedback.current
-    val textToolbar = LocalTextToolbar.current
 
     val latestPageText by rememberUpdatedState(pageText)
     val latestPageTableRows by rememberUpdatedState(pageTableRows)
@@ -173,19 +192,56 @@ internal fun ReflowDocumentViewport(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(204.dp)
+                        .heightIn(min = 120.dp, max = 260.dp)
                         .padding(bottom = 12.dp)
                         .clip(RoundedCornerShape(12.dp))
                         .background(palette.surfaceElevated)
-                        .border(1.dp, palette.border, RoundedCornerShape(12.dp)),
+                        .border(1.dp, palette.border, RoundedCornerShape(12.dp))
+                        .pointerInput(activeBitmap, session.isCopyRestricted) {
+                            detectTapGestures(
+                                onLongPress = {
+                                    if (session.isCopyRestricted || activeBitmap.isRecycled) return@detectTapGestures
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    val bmpCopy = try {
+                                        activeBitmap.copy(Bitmap.Config.ARGB_8888, false)
+                                    } catch (_: Throwable) {
+                                        null
+                                    } ?: return@detectTapGestures
+                                    coroutineScope.launch {
+                                        val recognized = withContext(Dispatchers.Default) {
+                                            try {
+                                                val payload = PaddleOcrManager.recognize(
+                                                    bitmap = bmpCopy,
+                                                    pageTextHint = "",
+                                                    zoomPermille = 1000,
+                                                    tileX = 0,
+                                                    tileY = 0,
+                                                    docWidth = bmpCopy.width.toFloat(),
+                                                    docHeight = bmpCopy.height.toFloat()
+                                                )
+                                                payload.lines.joinToString("\n") { it.text }.trim()
+                                            } finally {
+                                                if (!bmpCopy.isRecycled) bmpCopy.recycle()
+                                            }
+                                        }
+                                        if (recognized.isNotBlank()) {
+                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                            cm?.setPrimaryClip(ClipData.newPlainText("Illustration OCR", recognized))
+                                            Toast.makeText(context, "${strings.copyActionButton}: ${recognized.take(40)}", Toast.LENGTH_SHORT).show()
+                                        }
+                                    }
+                                }
+                            )
+                        },
                     contentAlignment = Alignment.Center
                 ) {
                     Image(
                         bitmap = activeBitmap.asImageBitmap(),
-                        contentDescription = "Document Illustration",
+                        contentDescription = strings.illustrationDescription,
                         contentScale = ContentScale.Fit,
                         modifier = Modifier
-                            .fillMaxSize()
+                            .fillMaxWidth()
+                            .heightIn(min = 108.dp, max = 248.dp)
                             .padding(6.dp)
                     )
 
@@ -196,39 +252,60 @@ internal fun ReflowDocumentViewport(
                                 .padding(8.dp)
                                 .background(palette.surface.copy(alpha = 0.88f), RoundedCornerShape(12.dp))
                                 .border(1.dp, palette.border, RoundedCornerShape(12.dp))
-                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                                .padding(horizontal = 4.dp, vertical = 2.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            horizontalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
-                            Text(
-                                text = "◀",
-                                color = palette.accent,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.clickable {
-                                    onSelectIllustrationPos(
-                                        (selectedReflowIllustrationPos - 1 + activeReflowIllustrationIndices.size) %
-                                            activeReflowIllustrationIndices.size
-                                    )
-                                }
+                            Box(
+                                modifier = Modifier
+                                    .sizeIn(minWidth = 40.dp, minHeight = 40.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable {
+                                        onSelectIllustrationPos(
+                                            (selectedReflowIllustrationPos - 1 + activeReflowIllustrationIndices.size) %
+                                                activeReflowIllustrationIndices.size
+                                        )
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = AppIcons.ChevronLeft,
+                                    contentDescription = strings.backButton,
+                                    tint = palette.accent,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                            Icon(
+                                imageVector = AppIcons.Image,
+                                contentDescription = null,
+                                tint = palette.primaryText,
+                                modifier = Modifier.size(14.dp)
                             )
                             Text(
-                                text = "🖼 ${selectedReflowIllustrationPos + 1}/${activeReflowIllustrationIndices.size}",
+                                text = "${selectedReflowIllustrationPos + 1}/${activeReflowIllustrationIndices.size}",
                                 color = palette.primaryText,
                                 fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 4.dp)
                             )
-                            Text(
-                                text = "▶",
-                                color = palette.accent,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.clickable {
-                                    onSelectIllustrationPos(
-                                        (selectedReflowIllustrationPos + 1) % activeReflowIllustrationIndices.size
-                                    )
-                                }
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .sizeIn(minWidth = 40.dp, minHeight = 40.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable {
+                                        onSelectIllustrationPos(
+                                            (selectedReflowIllustrationPos + 1) % activeReflowIllustrationIndices.size
+                                        )
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = AppIcons.ChevronRight,
+                                    contentDescription = strings.nextIllustrationAction,
+                                    tint = palette.accent,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -305,10 +382,10 @@ internal fun ReflowDocumentViewport(
                             val maxO = maxOf(textSelStart, textSelEnd).coerceIn(minO, curText.length - 1)
 
                             val selPath = layout.getPathForRange(minO, (maxO + 1).coerceAtMost(curText.length))
-                            drawPath(selPath, Color(0x6600E676))
+                            drawPath(selPath, palette.accent.copy(alpha = 0.40f))
 
                             val handleRadius = 9.dp.toPx()
-                            val handleColor = Color(0xFF00E676)
+                            val handleColor = palette.accent
 
                             val startBox = layout.getBoundingBox(minO)
                             val endBox = layout.getBoundingBox(maxO)
@@ -367,7 +444,7 @@ internal fun ReflowDocumentViewport(
                                     } else {
                                         isDraggingEnd = true
                                     }
-                                    textToolbar.hide()
+                                    selectionMenu.hide()
                                     val screenPoint = downPos + Offset(paddingHorizPx, paddingVertPx)
                                     onUpdateDragPoint(screenPoint, screenPoint)
                                 }
@@ -391,7 +468,7 @@ internal fun ReflowDocumentViewport(
                                     val wordBoundary = curLayout.getWordBoundary(offsetIdx)
                                     val wStart = wordBoundary.start.coerceIn(0, txtNow.length - 1)
                                     val wEnd = (wordBoundary.end - 1).coerceIn(wStart, txtNow.length - 1)
-                                    textToolbar.hide()
+                                    selectionMenu.hide()
                                     onUpdateTextSelection(wStart, wEnd)
                                     val screenPoint = downPos + Offset(paddingHorizPx, paddingVertPx)
                                     onUpdateDragPoint(screenPoint, screenPoint)
@@ -472,7 +549,7 @@ internal fun ReflowDocumentViewport(
                                         timerJob.cancel()
                                         if (latestTextSelStart >= 0 || latestTextSelEnd >= 0) {
                                             onUpdateTextSelection(-1, -1)
-                                            textToolbar.hide()
+                                            selectionMenu.hide()
                                         }
                                         event.changes.forEach { if (it.positionChanged()) it.consume() }
                                     }
@@ -500,22 +577,35 @@ internal fun ReflowDocumentViewport(
 
                                     val selRect = Rect(
                                         left = minOf(startBox.left, endBox.left) + paddingHorizPx,
-                                        top = (minOf(startBox.top, endBox.top) + paddingVertPx - 20f).coerceAtLeast(10f),
+                                        top = (minOf(startBox.top, endBox.top) + paddingVertPx).coerceAtLeast(0f),
                                         right = maxOf(startBox.right, endBox.right) + paddingHorizPx,
                                         bottom = maxOf(startBox.bottom, endBox.bottom) + paddingVertPx
                                     )
 
-                                    textToolbar.showMenu(
-                                        rect = selRect,
-                                        onCopyRequested = { onCopySelection(latestPageText) },
-                                        onSelectAllRequested = {
-                                            val t = latestPageText
-                                            if (t.isNotEmpty()) {
-                                                onUpdateTextSelection(0, t.length - 1)
-                                            }
-                                        },
-                                        onCutRequested = null,
-                                        onPasteRequested = null
+                                    selectionMenu.show(
+                                        rectInRoot = selRect.translate(rootOffset()),
+                                        menuActions = SelectionMenuActions(
+                                            selectedText = {
+                                                val t = latestPageText
+                                                val a = latestTextSelStart
+                                                val b = latestTextSelEnd
+                                                if (t.isEmpty() || a < 0 || b < 0) {
+                                                    ""
+                                                } else {
+                                                    val lo = minOf(a, b).coerceIn(0, t.length - 1)
+                                                    val hi = (maxOf(a, b) + 1).coerceIn(lo, t.length)
+                                                    t.substring(lo, hi)
+                                                }
+                                            },
+                                            onCopy = { onCopySelection(latestPageText) },
+                                            onSelectAll = {
+                                                val t = latestPageText
+                                                if (t.isNotEmpty()) {
+                                                    onUpdateTextSelection(0, t.length - 1)
+                                                }
+                                            },
+                                            onFindInDocument = onFindInDocument
+                                        )
                                     )
                                 }
                             } else if (!panStarted && !pinchStarted) {
@@ -530,7 +620,7 @@ internal fun ReflowDocumentViewport(
                                     onUpdateLastTap(nowMs, downPos)
                                     if (hadPreviousSelection || latestTextSelStart >= 0 || latestTextSelEnd >= 0) {
                                         onUpdateTextSelection(-1, -1)
-                                        textToolbar.hide()
+                                        selectionMenu.hide()
                                     }
                                     if (latestDropdownExpanded) {
                                         onDismissSearchDropdown()

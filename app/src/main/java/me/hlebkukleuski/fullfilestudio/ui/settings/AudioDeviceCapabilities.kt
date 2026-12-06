@@ -27,6 +27,7 @@ import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioTrack
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -39,21 +40,20 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
 import java.util.Locale
 import me.hlebkukleuski.fullfilestudio.ui.i18n.AppStrings
 
 fun detectMaxDisplayRefreshRate(context: Context): Int {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-        try {
-            val display = (context as? Activity)?.window?.decorView?.display
-                ?: (context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager)?.getDisplay(Display.DEFAULT_DISPLAY)
-            val modes = display?.supportedModes
-            if (!modes.isNullOrEmpty()) {
-                val maxHz = modes.maxOf { it.refreshRate }.toInt()
-                if (maxHz > 0) return maxHz
-            }
-        } catch (_: Throwable) {}
-    }
+    try {
+        val display = (context as? Activity)?.window?.decorView?.display
+            ?: (context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager)?.getDisplay(Display.DEFAULT_DISPLAY)
+        val modes = display?.supportedModes
+        if (!modes.isNullOrEmpty()) {
+            val maxHz = modes.maxOf { it.refreshRate }.toInt()
+            if (maxHz > 0) return maxHz
+        }
+    } catch (_: Throwable) {}
     return 120
 }
 
@@ -75,18 +75,25 @@ data class ActiveAudioDeviceCapabilities(
         AudioDeviceCategory.GENERIC -> rawProductName.ifBlank { strings.audioDeviceGeneric }
     }
 
-    fun getLocalizedFormatDescription(): String = "$maxBitDepth-bit / ${maxSampleRateHz / 1000} kHz"
+    fun getLocalizedFormatDescription(): String {
+        val khz = if (maxSampleRateHz % 1000 == 0) {
+            "${maxSampleRateHz / 1000}"
+        } else {
+            String.format(Locale.US, "%.1f", maxSampleRateHz / 1000.0)
+        }
+        return "$maxBitDepth-bit / $khz kHz"
+    }
 }
 
 object AudioDeviceCapabilitiesDetector {
 
     fun detectActiveAudioDevice(context: Context): ActiveAudioDeviceCapabilities {
         val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-            ?: return ActiveAudioDeviceCapabilities(AudioDeviceCategory.SPEAKER, "", "🔊", 48000, 16)
+            ?: return ActiveAudioDeviceCapabilities(AudioDeviceCategory.SPEAKER, "", "", 48000, 16)
 
         var category = AudioDeviceCategory.SPEAKER
         var rawName = ""
-        var bestIcon = "🔊"
+        var bestIcon = ""
         var maxSampleRate = 48000
         var maxBitDepth = 16
 
@@ -115,40 +122,71 @@ object AudioDeviceCapabilitiesDetector {
                     AudioDeviceInfo.TYPE_LINE_ANALOG,
                     AudioDeviceInfo.TYPE_LINE_DIGITAL -> {
                         category = AudioDeviceCategory.WIRED
-                        bestIcon = "🎧"
                     }
                     AudioDeviceInfo.TYPE_USB_DEVICE,
                     AudioDeviceInfo.TYPE_USB_HEADSET -> {
                         category = AudioDeviceCategory.USB_DAC
-                        bestIcon = "🔌"
                     }
                     AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
-                    AudioDeviceInfo.TYPE_HEARING_AID,
-                    26, 27 -> {
+                    AudioDeviceInfo.TYPE_HEARING_AID -> {
                         category = AudioDeviceCategory.BLUETOOTH
-                        bestIcon = "📻"
                     }
                     AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
                     AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> {
                         category = AudioDeviceCategory.SPEAKER
-                        bestIcon = "🔊"
                     }
                     else -> {
-                        category = AudioDeviceCategory.GENERIC
-                        bestIcon = "🎧"
+                        category = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                            (activeDevice.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                                activeDevice.type == AudioDeviceInfo.TYPE_BLE_SPEAKER)
+                        ) {
+                            AudioDeviceCategory.BLUETOOTH
+                        } else {
+                            AudioDeviceCategory.GENERIC
+                        }
                     }
                 }
 
                 val rates = activeDevice.sampleRates
                 if (rates.isNotEmpty()) {
                     maxSampleRate = rates.maxOrNull()?.coerceAtLeast(44100) ?: 48000
+                } else {
+                    // Per AudioDeviceInfo.getSampleRates(), an empty array means all standard rates are supported
+                    val probedMaxRate = intArrayOf(192000, 96000, 88200, 48000).firstOrNull { candidate ->
+                        try {
+                            AudioTrack.getMinBufferSize(
+                                candidate,
+                                AudioFormat.CHANNEL_OUT_STEREO,
+                                AudioFormat.ENCODING_PCM_16BIT
+                            ) > 0
+                        } catch (_: Throwable) {
+                            false
+                        }
+                    }
+                    if (probedMaxRate != null && (category == AudioDeviceCategory.USB_DAC || category == AudioDeviceCategory.WIRED)) {
+                        maxSampleRate = probedMaxRate
+                    }
                 }
 
                 val encodings = activeDevice.encodings
                 if (encodings.isNotEmpty()) {
-                    if (encodings.contains(AudioFormat.ENCODING_PCM_FLOAT) || encodings.contains(AudioFormat.ENCODING_PCM_24BIT_PACKED) || encodings.contains(AudioFormat.ENCODING_PCM_32BIT)) {
-                        maxBitDepth = 24
+                    maxBitDepth = when {
+                        encodings.contains(AudioFormat.ENCODING_PCM_32BIT) -> 32
+                        encodings.contains(AudioFormat.ENCODING_PCM_FLOAT) ||
+                            encodings.contains(AudioFormat.ENCODING_PCM_24BIT_PACKED) -> 24
+                        else -> 16
                     }
+                } else if (category == AudioDeviceCategory.USB_DAC || category == AudioDeviceCategory.WIRED) {
+                    val supportsFloatOr24 = try {
+                        AudioTrack.getMinBufferSize(
+                            maxSampleRate.coerceAtLeast(48000),
+                            AudioFormat.CHANNEL_OUT_STEREO,
+                            AudioFormat.ENCODING_PCM_FLOAT
+                        ) > 0
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    if (supportsFloatOr24) maxBitDepth = 24
                 }
             }
         } catch (_: Throwable) {}
@@ -206,7 +244,7 @@ fun rememberActiveAudioDeviceCapabilities(): ActiveAudioDeviceCapabilities {
             addAction("android.bluetooth.device.action.ACL_CONNECTED")
             addAction("android.bluetooth.device.action.ACL_DISCONNECTED")
         }
-        context.registerReceiver(receiver, filter)
+        ContextCompat.registerReceiver(context, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
 
         onDispose {
             audioManager?.unregisterAudioDeviceCallback(callback)

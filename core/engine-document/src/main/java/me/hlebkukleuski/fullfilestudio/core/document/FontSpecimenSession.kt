@@ -23,7 +23,6 @@ import java.nio.charset.StandardCharsets
 import java.util.Locale
 import java.util.zip.Inflater
 import me.hlebkukleuski.fullfilestudio.core.engine.DocumentSession
-import me.hlebkukleuski.fullfilestudio.core.engine.PackedTileKey
 import me.hlebkukleuski.fullfilestudio.core.security.ZeroCacheReadableSource
 
 class FontSpecimenSession(
@@ -610,7 +609,7 @@ class FontSpecimenSession(
         val canvas = Canvas(bitmap)
         canvas.drawColor(bgColor)
 
-        val zoom = (zoomPermille / 1000f).coerceIn(0.5f, 6.0f)
+        val zoom = (zoomPermille / 1000f).coerceIn(0.5f, 8.0f)
         val baseScale = minOf(
             bitmap.width.toFloat() / VIRTUAL_DOC_WIDTH,
             bitmap.height.toFloat() / VIRTUAL_DOC_HEIGHT
@@ -862,9 +861,6 @@ class FontSpecimenSession(
         }
     }
 
-    override fun renderTile(key: PackedTileKey, bitmap: Bitmap) {
-        renderTile(key.zoom, key.x, key.y, 1000, bitmap)
-    }
 
     override fun search(query: String, startPage: Int): Long {
         if (query.isBlank() || isClosed) return -1L

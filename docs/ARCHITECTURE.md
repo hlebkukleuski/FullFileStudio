@@ -1,6 +1,6 @@
 # FullFileStudio — System Architecture
 
-**FullFileStudio** is an offline, multi-process universal file reader and inspector for Android 11+ (`minSdk = 30`, `targetSdk = 37`, Kotlin `2.4.21`, Java `25` build toolchain, C++20 NDK). Every untrusted binary container is parsed out-of-process inside an unprivileged Linux sandbox (`android:isolatedProcess="true"` + `seccomp-bpf`), while rendered tiles and 3D geometry cross the process boundary via 16 KB-aligned kernel `SharedMemory` (`ashmem`).
+**FullFileStudio** is an offline, multi-process universal file reader and inspector for Android 11+ (`minSdk = 30`, `targetSdk = 37`, Kotlin `2.4.21`, Java `25` build toolchain, C++20 NDK). Document, spreadsheet, presentation, CAD/3D, archive, database, raster/HEIC/AVIF image, and media metadata/subtitle streams are parsed out-of-process inside an unprivileged Linux sandbox (`android:isolatedProcess="true"` + `seccomp-bpf`), while rendered `PROT_READ` tiles and 3D geometry cross the process boundary via 16 KB-aligned kernel `SharedMemory` (`ashmem`). Interactive 3D CAD meshes render directly to an EGL14 `TextureView` window surface (`Gles30WindowContext`), and live audio/video playback (`HybridMediaPlayer` / `AudioTrack` in `:core:engine-media`) runs in `:app` strictly after out-of-process DRM and header screening.
 
 ---
 
@@ -12,14 +12,14 @@ flowchart LR
         Act["MainActivity"]
         VM["ReaderViewModel\n(UDF + SavedStateHandle)"]
         URI["DocumentIntentResolver\n(Canonical Path & Symlink Guard)"]
-        Canvas["TiledZoomableCanvas\n(60/90/120 Hz + Gles30MeshRenderer)"]
-        Proxy["ProxyDocumentSession"]
+        Canvas["TiledZoomableCanvas\n(60/90/120 Hz + Mesh3dSurfaceViewport)"]
+        Proxy["ProxyDocumentSession\n(+ Gles30WindowContext / Gles30MeshRenderer)"]
         OCR["PaddleOcrManager\n(Local ONNX Runtime)"]
     end
 
     subgraph IPC["Kernel IPC Boundary"]
         AIDL["AIDL IIsolatedEngineService\n(Read-Only FD + Coordinates)"]
-        Ashmem["16 KB-Aligned SharedMemory\n(ARGB_8888 Tiles & PROT_READ 3D Meshes)"]
+        Ashmem["16 KB-Aligned SharedMemory\n(PROT_READ-Sealed ARGB_8888 Tiles & 3D Meshes)"]
     end
 
     subgraph Render["Isolated Process (:render)\nandroid:isolatedProcess=true\nseccomp-bpf Active | Zero Storage | Zero Network"]
@@ -47,13 +47,14 @@ flowchart LR
 
 ### Defense-in-Depth Layers
 
-1. **URI & Sandbox Escape Prevention (`DocumentIntentResolver`):**
-   Incoming `content://` and `file://` URIs are opened strictly read-only (`MODE_READ_ONLY`). Before passing any `ParcelFileDescriptor` to `:render`, `DocumentIntentResolver` resolves canonical filesystem paths and `/proc/self/fd/<n>` symlinks to ensure an attacker-crafted intent cannot trick the app into reading its own private sandbox (`dataDir` or `deviceProtectedDataDir`).
+1. **URI, FIFO, Companion & Sandbox Escape Prevention (`DocumentIntentResolver`):**
+   Incoming `content://` and `file://` URIs are opened strictly read-only. Local `file://` paths are opened with `O_RDONLY | O_NONBLOCK | O_CLOEXEC`, verified via `Os.fstat` (`S_ISREG` required — blocking named pipes/FIFOs and character devices are rejected immediately), cleared of `O_NONBLOCK` via `Os.fcntlInt(F_SETFL)` on the same open file description, wrapped via `ParcelFileDescriptor.dup` without reopening by path, and checked against canonical paths and `/proc/self/fd/<n>` symlinks so an attacker-crafted intent cannot trick the app into reading its own private sandbox (`dataDir` or `deviceProtectedDataDir`) or hanging an I/O thread. Companion resources requested by `:render` sessions (such as SQLite `-wal`/`-shm` journals, 3D scene assets, and SVG external images) are resolved with identical canonical/tree validation across both `file://` directories and SAF `content://` trees; external subtitle files (`.srt`, `.ass`, `.ssa`, `.vtt`, `.sbv`, `.sub`, `.lrc`) are loaded via the explicit user file picker.
 2. **Kernel UID + `seccomp-bpf` Isolation (`IsolatedRenderService` + `SecurityArena`):**
-   The `:render` service runs under an ephemeral Android isolated UID with zero filesystem permissions and zero network sockets. On startup, `native_security_arena.cpp` enforces `PR_SET_NO_NEW_PRIVS` and installs a `seccomp-bpf` filter trapping `execve`, `execveat`, `socket`, `connect`, `bind`, `listen`, `accept4`, `sendto`, and `ptrace` with `EPERM`.
-3. **Header Sanitization & DRM Compliance (`MaliciousHeaderSanitizer` + `LegalLicensePolicy`):**
-   - `LegalLicensePolicy` blocks proprietary DRM-encrypted containers (`Kindle KFX/DRM`, `Office IRM/RMS`, `DRM EPUB`, `DRM PDF`, encrypted media) and enforces PDF `/P` copy-restriction flags.
-   - `MaliciousHeaderSanitizer` intercepts `ELF`, `DEX`, Mach-O, and PE executables, PDF/ZIP polyglots, and XML `<!ENTITY` / `<!DOCTYPE` XXE payloads before format parsers execute, routing raw binaries safely to the read-only `UniversalHexInspectorImpl`.
+   The `:render` service runs under an ephemeral Android isolated UID with zero filesystem permissions and zero network sockets. On startup, `native_security_arena.cpp` (compiled with `-Wall -Wextra -Werror`) pre-initializes logging, enforces `PR_SET_NO_NEW_PRIVS`, and installs a `seccomp-bpf` filter trapping `execve`, `execveat`, `socket` (all domains including `AF_UNIX`), `socketpair`, `connect`, `bind`, `listen`, `accept4`/`accept`, `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `sendmmsg`, `recvmmsg`, `setsockopt`, `getsockopt`, and `ptrace` with `EPERM` (verified at install time against `socket(AF_INET)`, `socket(AF_UNIX)`, and `connect(-1, ...)`).
+3. **Out-of-Process Header Triage, Media/Subtitle Isolation, XML Prolog Gate & DRM Policy (`IsolatedRenderService` + `MaliciousHeaderSanitizer` + `XmlSecurity`):**
+   - `:app` (`ReaderViewModel`) performs only a constant-space 576-byte `Os.pread` signature check to recognize host-played media streams; container detection (`FileSignatureDetector`), ZIP Central Directory + Local File Header fallback traversal, deflate/gzip/HTML payload inspection (`MaliciousHeaderSanitizer`), media DRM/metadata probing (`probeMediaFile`), AVI index building (`parseAviIndexIsolated`), and embedded/external subtitle parsing (`extractSubtitlesIsolated`, `parseExternalSubtitlesIsolated`) execute inside `:render` via `IIsolatedEngineService` (falling back to local parsing only if the isolated bridge is unavailable).
+   - `LegalLicensePolicy` and `MediaDrmDetector` block proprietary DRM-encrypted containers (`Kindle KFX/DRM`, `Office IRM/RMS`, `DRM EPUB`, `DRM PDF`, encrypted/DRM media) and enforce PDF `/P` copy-restriction flags.
+   - `XmlSecurity` decodes prolog streams through `CharsetDecoder` (`UTF-8`, `UTF-16LE/BE`, `UTF-32LE/BE` with or without BOM), halts prolog inspection in `O(1)` memory once the root `<Name` start-tag opens, validates XML 1.0 §4.5 codepoints including surrogate pairs inside numeric character references, forbids all `SYSTEM` DTDs, and wraps `XmlPullParser` in single-pass `PrologCheckingReader` + `EnforcingXmlPullParser` enforcement. All XML pull and DOM parsing across the repository routes exclusively through `XmlSecurity` (verified at build time by `CodeQualityConventionPlugin`).
 4. **Crash Containment & Automatic Rebind (`AndroidIsolatedRenderClient`):**
    If a malformed multi-gigabyte file triggers a native abort or `OutOfMemoryError` inside `:render`, the UI process remains unaffected, surfaces a localized `StructuredUiError`, and automatically re-establishes the service binding.
 
@@ -74,10 +75,10 @@ flowchart TD
         Gpl[":features:gpl-engines\nStrictly GPL-3.0-or-later:\nBLEND, FBX, DjVu, DWG/ACIS, MOBI, MDB/ACCDB"]
     end
 
-    subgraph Core["Clean-Room Core Modules"]
+    subgraph Core["Non-GPL Core Modules"]
         Doc[":core:engine-document\nPDF, DOC/DOCX/ODT/RTF, XLS, PPT, ONE,\nSVG (MPL-2.0), GLES30 Mesh, Fonts, Images"]
         Db[":core:engine-database\nSQLite, DuckDB, Realm, Parquet, DBF, HEX"]
-        Media[":core:engine-media\nAudio/Video Controller, ADPCM, MKV/MP4 Subs"]
+        Media[":core:engine-media\nHybridMediaPlayer, ADPCM, AVI Demux,\nText & Graphical (PGS/VobSub/DVB) Subs"]
         Sec[":core:security\nC++20 seccomp/fadvise/NEON,\nZeroCacheReadableSource, CompressionCodecs"]
         Api[":core:engine-api\nAIDL Contracts, DocumentSession,\nFileSignatureDetector, SPI Bridges"]
     end
@@ -119,9 +120,9 @@ flowchart TD
     Sec --> Api
 ```
 
-### Dual-Licensing Boundary
+### GPL Copyleft Isolation Boundary
 
-Clean-room modules (`:core:*`, `:features:office`, `:features:cadvector`, `:features:archives`) have **zero compile-time dependencies** on `:features:gpl-engines`. Optional GPL-derived format support (`BLEND`, `FBX`, `DjVu`, `DWG/ACIS`, `MOBI/AZW3`, `MDB/ACCDB`) is wired inward via SPI interfaces in `me.hlebkukleuski.fullfilestudio.core.engine.bridge` (`GplCoreEngineBridge`, `GplCadEngineBridge`). Removing `:features:gpl-engines` from `app/build.gradle.kts` yields a 100% clean-room build (with file-level `MPL-2.0` isolation in `core/document/svg/*.kt`).
+Non-GPL modules (`:core:*`, `:features:office`, `:features:cadvector`, `:features:archives`) have **zero compile-time dependencies** on `:features:gpl-engines`. Optional GPL-derived format support (`BLEND`, `FBX`, `DjVu`, `DWG/ACIS`, `MOBI/AZW3`, `MDB/ACCDB`) is wired inward via SPI interfaces (`GplCoreEngineBridge` in `me.hlebkukleuski.fullfilestudio.core.engine.bridge` inside `:core:engine-api`, and `GplCad3dBridge` in `me.hlebkukleuski.fullfilestudio.feature.cadvector` inside `:features:cadvector`). Removing `:features:gpl-engines` from `app/build.gradle.kts` yields a build containing solely first-party author-owned code and permissively licensed (`Apache-2.0` / `MIT` / `BSD-2-Clause` / `TOST-1.0` / file-level `MPL-2.0`) components; see [LICENSING.md](../LICENSING.md).
 
 ---
 
@@ -140,9 +141,9 @@ sequenceDiagram
     Resolver-->>VM: Validated ParcelFileDescriptor + ext
     VM->>IPC: openSessionWithPassword(pfd, ext, password)
     IPC-->>VM: sessionId / ProxyDocumentSession
-    VM-->>User: Emit @Immutable ReaderUiState(activeSession, savedPageIndex, savedSheetIndex)
-    User->>VM: dispatch(ReaderUiAction.UpdatePosition(page, sheet))
-    VM->>VM: Save page & sheet to SavedStateHandle (process-death safe)
+    VM-->>User: Emit @Stable ReaderUiState(activeSession, initialViewerState)
+    User->>VM: Settled / ON_STOP dispatch(ReaderUiAction.SyncViewerState(viewerState))
+    VM->>VM: Write diff keys to SavedStateHandle without re-emitting root ReaderUiState
 ```
 
 - **Constructor-Injected `AppContainer`:** `FullFileStudioApp` initializes a single `DefaultAppContainer` providing `AppSettingsManager`, `IsolatedRenderClient`, `DocumentIntentResolver`, `FirstLaunchEngineBootstrapper`, and flavor-specific `StandaloneUpdateManager`.
@@ -154,11 +155,14 @@ sequenceDiagram
 
 | Capability | `googlePlay` Flavor | `standalone` Flavor |
 | :--- | :--- | :--- |
-| `INTERNET` / `ACCESS_NETWORK_STATE` | Stripped via `tools:node="remove"` | `INTERNET` enabled for GitHub Releases check |
+| `INTERNET` / `ACCESS_NETWORK_STATE` | Stripped via `tools:node="remove"` | `INTERNET` & `ACCESS_NETWORK_STATE` enabled for GitHub Releases check |
 | `REQUEST_INSTALL_PACKAGES` | Stripped & absent from DEX | Declared for user-approved APK upgrade |
-| `StandaloneUpdateManager` | Offline no-op (`isSupported = false`) | TLS 1.3 + SHA-256 + signing-certificate pinning |
+| `StandaloneUpdateManager` | Offline no-op (`BuildConfig.ALLOW_CUSTOM_SERVER_DOWNLOADS == false`) | TLS 1.3 AEAD + Conscrypt 3-arg host-scoped SPKI CA pinning + mandatory APK SHA-256 + `GET_SIGNING_CERTIFICATES` key match |
 | `FileProvider` (`file_paths.xml`) | Absent | Scoped strictly to `updates/` cache subdir |
 | CI Binary Gate | Verified by `scripts/verify_play_isolation_and_alignment.py` | Built & signed alongside Play artifacts |
+
+- **Accessibility & Vector Iconography (`AppIcons` + `AppStrings`):** UI navigation, media HUD controls, and dialogs use Material Compose `ImageVector` assets (`ui/icons/AppIcons.kt`), 48 dp touch targets, non-decorative localized labels (`AppStrings`), and TalkBack semantics on document canvases and 3D viewports.
+- **Verification & CI Commands:** Because `:app` declares `googlePlay` and `standalone` product flavors, full test verification runs `./gradlew testDebugUnitTest :app:testGooglePlayDebugUnitTest :app:testStandaloneDebugUnitTest --no-daemon` alongside `verifyZeroSplitPackages` and `:module:verifyModuleArchitecture` across all 10 modules.
 
 ---
 

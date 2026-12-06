@@ -30,16 +30,26 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Rect
+import androidx.core.graphics.createBitmap
+import androidx.core.graphics.get
+import androidx.core.graphics.scale
 import java.io.BufferedReader
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStreamReader
 import java.nio.FloatBuffer
 import java.util.Collections
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.read
+import kotlin.concurrent.write
 import java.util.Locale
 import kotlin.coroutines.coroutineContext
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
@@ -49,13 +59,12 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 /**
- * Enterprise-grade 16KB-Page-Size Aligned PaddleOCR Dual-Rec Multilingual Manager.
+ * 16 KB page-size aligned PaddleOCR Dual-Rec multilingual OCR manager.
  *
  * Implements a 3-Tier Hybrid Architecture with zero MLKit dependencies:
  *   - Tier 1 (Column-Aware, Zoom-Aware & Ink-Verified Structural Aligner):
- *     Computes exact mathematical coordinates for Font Specimen Overview & 8x8 Glyph Grids at any zoom/pan,
- *     refines Android 15+ native `[PDF_BOX:...]` bounds against rendered ink pixels, and aligns PDF / Presentation /
- *     DjVu native text hints with visual ink clusters using 2D spatial row matching.
+ *     Computes exact mathematical coordinates for Font Specimen Overview & 8x8 Glyph Grids at any zoom/pan
+ *     and refines Android 15+ native `[PDF_BOX:...]` bounds against rendered ink pixels.
  *   - Tier 2 (Dual-Head PaddleOCR Multilingual + Cyrillic/ESlav ONNX Engine):
  *     Planar BGR/RGB NCHW (`[1, 3, H, W]`) DBNet detector with anisotropic unclipping and Dual SVTR/CRNN CTC
  *     recognizers with head-specific vocabulary binding, per-word time-interval arbitration, Script Purity scoring,
@@ -69,7 +78,12 @@ object PaddleOcrManager {
 
 
     private val initLock = Any()
-    private val ortRunLock = Any()
+    private val ortRunLock = ReentrantReadWriteLock()
+    private const val DET_MAX_SIDE = 960
+    private const val MIN_DET_LINE_HEIGHT_PX = 14f
+    private val recHeadExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "ocr-rec-head").apply { isDaemon = true }
+    }
 
     @Volatile
     private var ortEnv: OrtEnvironment? = null
@@ -113,8 +127,8 @@ object PaddleOcrManager {
     private val v1Dictionary = ArrayList<String>(8192)
     private val multilingualDictionary = ArrayList<String>(8192)
     private val v5Dictionary = ArrayList<String>(16384)
-    private val cyrillicAssetDict = ArrayList<String>(256)
-    private val latinAssetDict = ArrayList<String>(300)
+    private val cyrillicAssetDict = ArrayList<String>(600)
+    private val latinAssetDict = ArrayList<String>(900)
 
 
     private fun discoverOnnxAssetsInFolder(context: Context, folder: String, preferredNames: List<String>): List<String> {
@@ -174,16 +188,14 @@ object PaddleOcrManager {
                 ).filter { it.contains("latin", ignoreCase = true) }
                 val latinRecFile = copyFirstAvailableAssetToCache(context, latinRecCandidates)
 
-                synchronized(ortRunLock) {
+                ortRunLock.write {
                     val env = try { OrtEnvironment.getEnvironment() } catch (_: Throwable) { null }
                     try { env?.setTelemetry(false) } catch (_: Throwable) { }
                     ortEnv = env
                     if (env != null) {
-                        val sessionOptions = OrtSession.SessionOptions().apply {
-                            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                            setInterOpNumThreads(2)
-                            setIntraOpNumThreads(2)
-                        }
+                        val workerCores = (Runtime.getRuntime().availableProcessors() - 1).coerceAtLeast(1)
+                        val sessionOptions = ocrSessionOptions(intraOpThreads = workerCores.coerceAtMost(4))
+                        val recSessionOptions = ocrSessionOptions(intraOpThreads = (workerCores / 2).coerceIn(1, 2))
 
                         if (detModelFile != null && detModelFile.exists()) {
                             try {
@@ -195,7 +207,7 @@ object PaddleOcrManager {
 
                         if (primaryRecFile != null && primaryRecFile.exists()) {
                             try {
-                                val pRec = env.createSession(primaryRecFile.absolutePath, sessionOptions)
+                                val pRec = env.createSession(primaryRecFile.absolutePath, recSessionOptions)
                                 primaryRecSession = pRec
                                 val (dynW, inH) = inspectAndProbeRecInputSpec(env, pRec, defaultHeight = 48)
                                 primarySupportsDynamicWidth = dynW
@@ -210,7 +222,7 @@ object PaddleOcrManager {
                         ) {
                             try {
                                 val isV3Cyrillic = cyrillicRecFile.name.contains("cyrillic_rec", ignoreCase = true)
-                                val cRec = env.createSession(cyrillicRecFile.absolutePath, sessionOptions)
+                                val cRec = env.createSession(cyrillicRecFile.absolutePath, recSessionOptions)
                                 cyrillicRecSession = cRec
                                 val (dynW, inH) = inspectAndProbeRecInputSpec(
                                     env,
@@ -226,7 +238,7 @@ object PaddleOcrManager {
 
                         if (latinRecFile != null && latinRecFile.exists()) {
                             try {
-                                val lRec = env.createSession(latinRecFile.absolutePath, sessionOptions)
+                                val lRec = env.createSession(latinRecFile.absolutePath, recSessionOptions)
                                 latinRecSession = lRec
                                 val (dynW, inH) = inspectAndProbeRecInputSpec(env, lRec, defaultHeight = 48)
                                 latinSupportsDynamicWidth = dynW
@@ -371,10 +383,15 @@ object PaddleOcrManager {
             }
             return OFFICIAL_PADDLE_CYRILLIC_BASE_DICT
         }
+        if (headKind == RecHeadKind.LATIN && latinAssetDict.isNotEmpty() &&
+            vocabSize in latinAssetDict.size..(latinAssetDict.size + 4)
+        ) {
+            return latinAssetDict
+        }
         if (vocabSize in 201..235) {
             return OFFICIAL_PADDLE_CYRILLIC_EXTENDED_DICT
         }
-        if (vocabSize in 236..340) {
+        if (vocabSize in 236..1200) {
             return if (latinAssetDict.isNotEmpty()) latinAssetDict else OFFICIAL_PADDLE_LATIN_DICT
         }
 
@@ -466,7 +483,7 @@ object PaddleOcrManager {
     private fun flattenTransparentPixelsToWhite(src: Bitmap): Bitmap {
         if (!src.hasAlpha()) return src
         return try {
-            val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+            val out = createBitmap(src.width, src.height)
             val canvas = Canvas(out)
             canvas.drawColor(Color.WHITE)
             canvas.drawBitmap(src, 0f, 0f, null)
@@ -534,7 +551,7 @@ object PaddleOcrManager {
                                     bitmap = maskedBmp,
                                     boxes = rasterBoxes,
                                     startLineIndex = 0,
-                                    pageLexicon = pageLexicon,
+                                    pageLexicon = emptySet(),
                                     preferredLanguageCode = preferredLanguageCode
                                 )
                                 if (rasterPayload.chars.isNotEmpty()) {
@@ -557,41 +574,11 @@ object PaddleOcrManager {
         val detectedBoxes = detectTextLineBoxesHybrid(bitmap)
         coroutineContext.ensureActive()
 
-        var neuralPayload: OcrResultPayload? = null
-        if (detectedBoxes.isNotEmpty() && hasAnyRecSession()) {
-            neuralPayload = recognizeDetectedBoxesPureRaster(
-                bitmap = bitmap,
-                boxes = detectedBoxes,
-                startLineIndex = 0,
-                pageLexicon = pageLexicon,
-                preferredLanguageCode = preferredLanguageCode
-            )
-            if (neuralPayload.chars.isNotEmpty()) {
-                val contradictsNativeText = zoom <= 1.18f &&
-                        isRecognizedTextInconsistentWithLexicon(neuralPayload.lines, pageLexicon)
-                if (!contradictsNativeText) {
-                    return neuralPayload
-                }
-            }
+        if (detectedBoxes.isEmpty()) {
+            return OcrResultPayload(emptyList(), emptyList())
         }
 
-        if (cleanHint.isNotEmpty()) {
-            val alignedPayload = alignDetectedBoxesWithPageHint(
-                bitmap = bitmap,
-                detectedBoxes = detectedBoxes,
-                pageTextHint = cleanHint,
-                pageLexicon = pageLexicon,
-                zoom = zoom,
-                tileX = tileX,
-                tileY = tileY,
-                preferredLanguageCode = preferredLanguageCode
-            )
-            if (alignedPayload.chars.isNotEmpty()) {
-                return alignedPayload
-            }
-        }
-
-        return neuralPayload ?: recognizeDetectedBoxesPureRaster(
+        return recognizeDetectedBoxesPureRaster(
             bitmap = bitmap,
             boxes = detectedBoxes,
             startLineIndex = 0,
@@ -776,263 +763,163 @@ object PaddleOcrManager {
     }
 
     private fun runDbNetDetectionOnnx(bitmap: Bitmap): List<Rect> {
-        return synchronized(ortRunLock) {
-            val env = ortEnv ?: return@synchronized emptyList()
-            val det = detSession ?: return@synchronized emptyList()
-            try {
-                val origW = bitmap.width
-                val origH = bitmap.height
-                val maxSide = 960
-                val scale = minOf(1.0f, maxSide.toFloat() / maxOf(origW, origH).coerceAtLeast(1))
-                val targetW = (((origW * scale).roundToInt() + 31) / 32 * 32).coerceIn(32, maxSide)
-                val targetH = (((origH * scale).roundToInt() + 31) / 32 * 32).coerceIn(32, maxSide)
+        return ortRunLock.read {
+            val env = ortEnv ?: return@read emptyList()
+            val det = detSession ?: return@read emptyList()
+            val fullBoxes = runDbNetSinglePass(bitmap, env, det)
+            val origW = bitmap.width
+            val origH = bitmap.height
+            if (maxOf(origW, origH) < 1920 || origW < 256 || origH < 256) {
+                return@read fullBoxes
+            }
+            if (!needsTiledDetection(fullBoxes, maxOf(origW, origH))) {
+                return@read fullBoxes
+            }
 
-                val scaledDetBmp = if (targetW == origW && targetH == origH) {
-                    bitmap
-                } else {
-                    Bitmap.createScaledBitmap(bitmap, targetW, targetH, true)
-                }
+            val merged = ArrayList<Rect>(fullBoxes.size * 2)
+            merged.addAll(fullBoxes)
+            val tileW = (origW * 0.56f).roundToInt().coerceIn(256, origW)
+            val tileH = (origH * 0.56f).roundToInt().coerceIn(256, origH)
+            val xOffsets = intArrayOf(0, (origW - tileW).coerceAtLeast(0))
+            val yOffsets = intArrayOf(0, (origH - tileH).coerceAtLeast(0))
 
-                val planeSize = targetW * targetH
-                val detPixels = IntArray(planeSize)
-                scaledDetBmp.getPixels(detPixels, 0, targetW, 0, 0, targetW, targetH)
-                if (scaledDetBmp !== bitmap) {
-                    scaledDetBmp.recycle()
-                }
-
-                val nchwArray = FloatArray(3 * planeSize)
-                val gOffset = planeSize
-                val rOffset = planeSize * 2
-
-                for (i in 0 until planeSize) {
-                    val color = detPixels[i]
-                    val b = ((color and 0xFF) / 255.0f - 0.406f) / 0.225f
-                    val g = (((color ushr 8) and 0xFF) / 255.0f - 0.456f) / 0.224f
-                    val r = (((color ushr 16) and 0xFF) / 255.0f - 0.485f) / 0.229f
-                    nchwArray[i] = b
-                    nchwArray[gOffset + i] = g
-                    nchwArray[rOffset + i] = r
-                }
-
-                val detFloatBuf = FloatBuffer.wrap(nchwArray)
-                val detTensor = OnnxTensor.createTensor(
-                    env,
-                    detFloatBuf,
-                    longArrayOf(1L, 3L, targetH.toLong(), targetW.toLong())
-                )
-                val detected = ArrayList<Rect>()
-                detTensor.use {
-                    val inputName = det.inputNames.iterator().next()
-                    det.run(Collections.singletonMap(inputName, detTensor)).use { detResult ->
-                        val outputValue = detResult.get(0).value
-                        if (outputValue is Array<*>) {
-                            @Suppress("UNCHECKED_CAST")
-                            val probMap = outputValue[0] as? Array<Array<FloatArray>>
-                            if (probMap != null && probMap.isNotEmpty()) {
-                                detected.addAll(postProcessDbNet(probMap[0], targetW, targetH, origW, origH))
+            for (ty in yOffsets) {
+                for (tx in xOffsets) {
+                    val tileBmp = try { Bitmap.createBitmap(bitmap, tx, ty, tileW, tileH) } catch (_: Throwable) { null } ?: continue
+                    val tileBoxes = try {
+                        runDbNetSinglePass(tileBmp, env, det)
+                    } finally {
+                        if (tileBmp !== bitmap && !tileBmp.isRecycled) tileBmp.recycle()
+                    }
+                    for (tb in tileBoxes) {
+                        val globalBox = Rect(
+                            (tb.left + tx).coerceIn(0, origW),
+                            (tb.top + ty).coerceIn(0, origH),
+                            (tb.right + tx).coerceIn(1, origW),
+                            (tb.bottom + ty).coerceIn(1, origH)
+                        )
+                        if (globalBox.width() < 4 || globalBox.height() < 4) continue
+                        val overlapsIdx = merged.indexOfFirst { ex ->
+                            val iL = maxOf(ex.left, globalBox.left)
+                            val iT = maxOf(ex.top, globalBox.top)
+                            val iR = minOf(ex.right, globalBox.right)
+                            val iB = minOf(ex.bottom, globalBox.bottom)
+                            if (iR <= iL || iB <= iT) {
+                                false
+                            } else {
+                                val interArea = (iR - iL).toLong() * (iB - iT).toLong()
+                                val minArea = minOf(
+                                    ex.width().toLong() * ex.height().toLong(),
+                                    globalBox.width().toLong() * globalBox.height().toLong()
+                                ).coerceAtLeast(1L)
+                                interArea.toFloat() / minArea.toFloat() >= 0.45f
+                            }
+                        }
+                        val touchesInternalSeam =
+                            (tx > 0 && tb.left <= 6) ||
+                            (tx + tileW < origW && tb.right >= tileW - 6) ||
+                            (ty > 0 && tb.top <= 6) ||
+                            (ty + tileH < origH && tb.bottom >= tileH - 6)
+                        if (overlapsIdx < 0) {
+                            merged.add(globalBox)
+                        } else if (!touchesInternalSeam) {
+                            val existing = merged[overlapsIdx]
+                            val verticalSimilar = abs(existing.top - globalBox.top) <= maxOf(existing.height(), globalBox.height()) * 0.5f &&
+                                abs(existing.bottom - globalBox.bottom) <= maxOf(existing.height(), globalBox.height()) * 0.5f
+                            if (verticalSimilar && globalBox.width() > existing.width()) {
+                                merged[overlapsIdx] = Rect(
+                                    minOf(existing.left, globalBox.left),
+                                    minOf(existing.top, globalBox.top),
+                                    maxOf(existing.right, globalBox.right),
+                                    maxOf(existing.bottom, globalBox.bottom)
+                                )
                             }
                         }
                     }
                 }
-                detected
-            } catch (_: Throwable) {
-                emptyList()
             }
+            merged
         }
     }
 
+    private fun ocrSessionOptions(intraOpThreads: Int): OrtSession.SessionOptions = OrtSession.SessionOptions().apply {
+        setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+        setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL)
+        setInterOpNumThreads(1)
+        setIntraOpNumThreads(intraOpThreads)
+        addConfigEntry("session.intra_op.allow_spinning", "0")
+        addConfigEntry("session.inter_op.allow_spinning", "0")
+    }
 
-    private suspend fun alignDetectedBoxesWithPageHint(
-        bitmap: Bitmap,
-        detectedBoxes: List<Rect>,
-        pageTextHint: String,
-        pageLexicon: Set<String>,
-        zoom: Float,
-        tileX: Int,
-        tileY: Int,
-        preferredLanguageCode: String = ""
-    ): OcrResultPayload {
-        val hintParagraphs = pageTextHint.lines()
-            .map { line ->
-                val m = PDF_NATIVE_BOX_LINE_REGEX.matchEntire(line.trim())
-                (m?.groupValues?.get(5) ?: line).trim()
-            }
-            .filter { it.isNotEmpty() }
-        if (hintParagraphs.isEmpty()) {
-            return recognizeDetectedBoxesPureRaster(bitmap, detectedBoxes, 0, pageLexicon, preferredLanguageCode)
-        }
+    internal fun needsTiledDetection(fullPassBoxes: List<Rect>, longestSidePx: Int): Boolean {
+        if (fullPassBoxes.isEmpty()) return true
+        val detScale = DET_MAX_SIDE.toFloat() / longestSidePx.coerceAtLeast(1)
+        val smallestLineInDetPx = fullPassBoxes.minOf { it.height() } * detScale
+        return smallestLineInDetPx < MIN_DET_LINE_HEIGHT_PX
+    }
 
-        if (detectedBoxes.isEmpty()) {
-            val linesOut = ArrayList<OcrRecognizedLine>()
-            val charsOut = ArrayList<OcrRecognizedChar>()
-            val padX = (bitmap.width * 0.06f).roundToInt().coerceIn(8, 80)
-            val topStart = (bitmap.height * 0.08f).roundToInt()
-            val availH = (bitmap.height * 0.84f)
-            val stepH = (availH / hintParagraphs.size.coerceAtLeast(1)).coerceIn(20f, 88f)
-            for ((idx, para) in hintParagraphs.withIndex()) {
-                val top = (topStart + idx * stepH).roundToInt().coerceIn(0, bitmap.height - 8)
-                val bot = (top + stepH * 0.82f).roundToInt().clampTo(top + 4, bitmap.height)
-                val rect = Rect(padX, top, bitmap.width - padX, bot)
-                val lineIdx = linesOut.size
-                linesOut.add(OcrRecognizedLine(para, rect))
-                emitGraphemesIntoBox(para, rect, lineIdx, charsOut)
-            }
-            return OcrResultPayload(linesOut, charsOut)
-        }
+    private fun runDbNetSinglePass(bitmap: Bitmap, env: OrtEnvironment, det: OrtSession): List<Rect> {
+        return try {
+            val origW = bitmap.width
+            val origH = bitmap.height
+            val maxSide = DET_MAX_SIDE
+            val scale = minOf(1.0f, maxSide.toFloat() / maxOf(origW, origH).coerceAtLeast(1))
+            val targetW = (((origW * scale).roundToInt() + 31) / 32 * 32).coerceIn(32, maxSide)
+            val targetH = (((origH * scale).roundToInt() + 31) / 32 * 32).coerceIn(32, maxSide)
 
-        val linesOut = ArrayList<OcrRecognizedLine>()
-        val charsOut = ArrayList<OcrRecognizedChar>()
-
-        val structuralBoxes = detectedBoxes.withIndex().filter { (_, b) ->
-            b.height() >= 8 && b.width() >= maxOf(8, (b.height() * 0.65f).roundToInt())
-        }.ifEmpty { detectedBoxes.withIndex().toList() }
-
-        /* Group horizontally adjacent boxes on the same visual line into VisualRowGroups */
-        class VisualRowGroup(firstIdx: Int, firstBox: Rect) {
-            val itemIndices = ArrayList<Int>().apply { add(firstIdx) }
-            val boxes = ArrayList<Rect>().apply { add(firstBox) }
-            var minTop = firstBox.top
-            var maxBottom = firstBox.bottom
-            val centerY: Int get() = (minTop + maxBottom) / 2
-            val height: Int get() = (maxBottom - minTop).coerceAtLeast(1)
-            val totalWidth: Int get() = boxes.sumOf { it.width() }.coerceAtLeast(1)
-        }
-
-        val ySortedStructural = structuralBoxes.sortedWith(compareBy({ it.value.centerY() }, { it.value.left }))
-        val rowGroups = ArrayList<VisualRowGroup>()
-        for ((origIdx, box) in ySortedStructural) {
-            val matchingRow = rowGroups.lastOrNull { row ->
-                val vOverlap = minOf(row.maxBottom, box.bottom) - maxOf(row.minTop, box.top)
-                val minH = minOf(row.height, box.height()).coerceAtLeast(1)
-                vOverlap >= minH * 0.45f || abs(row.centerY - box.centerY()) <= minH * 0.45f
-            }
-            if (matchingRow != null) {
-                matchingRow.itemIndices.add(origIdx)
-                matchingRow.boxes.add(box)
-                if (box.top < matchingRow.minTop) matchingRow.minTop = box.top
-                if (box.bottom > matchingRow.maxBottom) matchingRow.maxBottom = box.bottom
+            val scaledDetBmp = if (targetW == origW && targetH == origH) {
+                bitmap
             } else {
-                rowGroups.add(VisualRowGroup(origIdx, box))
+                bitmap.scale(targetW, targetH)
             }
-        }
-        for (rg in rowGroups) {
-            val paired = rg.itemIndices.zip(rg.boxes).sortedBy { it.second.left }
-            rg.itemIndices.clear()
-            rg.boxes.clear()
-            for ((idx, b) in paired) {
-                rg.itemIndices.add(idx)
-                rg.boxes.add(b)
+
+            val planeSize = targetW * targetH
+            val detPixels = IntArray(planeSize)
+            scaledDetBmp.getPixels(detPixels, 0, targetW, 0, 0, targetW, targetH)
+            if (scaledDetBmp !== bitmap) {
+                scaledDetBmp.recycle()
             }
-        }
 
-        val visibleParagraphs: List<String> = if (zoom > 1.18f && hintParagraphs.size > 3) {
-            val totalDocH = bitmap.height * zoom
-            val centerShiftY = tileY.toFloat()
-            val viewTopInDoc = ((totalDocH - bitmap.height) / 2f + centerShiftY).coerceIn(0f, totalDocH)
-            val viewBotInDoc = (viewTopInDoc + bitmap.height).coerceIn(0f, totalDocH)
-            val startFrac = (viewTopInDoc / totalDocH.coerceAtLeast(1f) - 0.08f).coerceIn(0f, 0.9f)
-            val endFrac = (viewBotInDoc / totalDocH.coerceAtLeast(1f) + 0.08f).coerceIn(startFrac + 0.1f, 1.0f)
-            val startIdx = (hintParagraphs.size * startFrac).toInt().coerceIn(0, hintParagraphs.lastIndex)
-            val endIdx = (hintParagraphs.size * endFrac).roundToInt().clampTo(startIdx + 1, hintParagraphs.size)
-            hintParagraphs.subList(startIdx, endIdx)
-        } else {
-            hintParagraphs
-        }
+            val nchwArray = FloatArray(3 * planeSize)
+            val gOffset = planeSize
+            val rOffset = planeSize * 2
 
-        /* Expand long paragraphs to match the visual row count */
-        val avgRowChars = rowGroups.map { rg ->
-            ((rg.totalWidth.toFloat() / rg.height.coerceAtLeast(10)) * 1.85f).roundToInt().coerceIn(8, 110)
-        }.average().let { if (it.isFinite() && it > 8.0) it.roundToInt() else 52 }
-
-        val expandedHintLines = ArrayList<String>()
-        if (visibleParagraphs.size == rowGroups.size) {
-            expandedHintLines.addAll(visibleParagraphs)
-        } else {
-            for (para in visibleParagraphs) {
-                if (para.length <= avgRowChars * 1.25f || expandedHintLines.size + (visibleParagraphs.size - 1) >= rowGroups.size) {
-                    expandedHintLines.add(para)
-                } else {
-                    val words = para.split(Regex("\\s+")).filter { it.isNotEmpty() }
-                    val sb = StringBuilder()
-                    for (w in words) {
-                        if (sb.isNotEmpty() && sb.length + 1 + w.length > avgRowChars) {
-                            expandedHintLines.add(sb.toString())
-                            sb.setLength(0)
-                        }
-                        if (sb.isNotEmpty()) sb.append(' ')
-                        sb.append(w)
-                    }
-                    if (sb.isNotEmpty()) expandedHintLines.add(sb.toString())
-                }
+            for (i in 0 until planeSize) {
+                val color = detPixels[i]
+                val b = ((color and 0xFF) / 255.0f - 0.406f) / 0.225f
+                val g = (((color ushr 8) and 0xFF) / 255.0f - 0.456f) / 0.224f
+                val r = (((color ushr 16) and 0xFF) / 255.0f - 0.485f) / 0.229f
+                nchwArray[i] = b
+                nchwArray[gOffset + i] = g
+                nchwArray[rOffset + i] = r
             }
-        }
 
-        val usedBoxIndices = HashSet<Int>()
-        val countToAlign = minOf(expandedHintLines.size, rowGroups.size)
-
-        for (i in 0 until countToAlign) {
-            coroutineContext.ensureActive()
-            val rg = rowGroups[i]
-            val lineStr = expandedHintLines[i]
-            rg.itemIndices.forEach { usedBoxIndices.add(it) }
-
-            if (rg.boxes.size == 1) {
-                val lineIdx = linesOut.size
-                val tightBox = emitAlignedGraphemesWithSubComponents(bitmap, rg.boxes[0], lineStr, lineIdx, charsOut)
-                linesOut.add(OcrRecognizedLine(lineStr, tightBox))
-            } else {
-                /* Multi-column or multi-segment visual row: distribute words proportionally across rg.boxes */
-                val words = lineStr.split(Regex("\\s+")).filter { it.isNotEmpty() }
-                if (words.size >= rg.boxes.size) {
-                    val totalW = rg.totalWidth.toFloat().coerceAtLeast(1f)
-                    var wordCursor = 0
-                    for (bIdx in rg.boxes.indices) {
-                        val segBox = rg.boxes[bIdx]
-                        val remBoxes = rg.boxes.size - bIdx - 1
-                        val targetWords = if (bIdx == rg.boxes.lastIndex) {
-                            words.size - wordCursor
-                        } else {
-                            maxOf(1, ((segBox.width() / totalW) * words.size).roundToInt())
-                                .coerceAtMost((words.size - wordCursor - remBoxes).coerceAtLeast(1))
-                        }
-                        val subWords = words.subList(wordCursor, (wordCursor + targetWords).coerceAtMost(words.size))
-                        wordCursor += targetWords
-                        val segText = subWords.joinToString(" ")
-                        if (segText.isNotEmpty()) {
-                            val lineIdx = linesOut.size
-                            val tightBox = emitAlignedGraphemesWithSubComponents(bitmap, segBox, segText, lineIdx, charsOut)
-                            linesOut.add(OcrRecognizedLine(segText, tightBox))
-                        }
-                    }
-                } else {
-                    val unionBox = Rect(
-                        rg.boxes.minOf { it.left },
-                        rg.minTop,
-                        rg.boxes.maxOf { it.right },
-                        rg.maxBottom
-                    )
-                    val lineIdx = linesOut.size
-                    val tightBox = emitAlignedGraphemesWithSubComponents(bitmap, unionBox, lineStr, lineIdx, charsOut)
-                    linesOut.add(OcrRecognizedLine(lineStr, tightBox))
-                }
-            }
-        }
-
-        val unalignedBoxes = detectedBoxes.filterIndexed { index, _ -> index !in usedBoxIndices }
-        if (unalignedBoxes.isNotEmpty()) {
-            val extraRaster = recognizeDetectedBoxesPureRaster(
-                bitmap = bitmap,
-                boxes = unalignedBoxes,
-                startLineIndex = linesOut.size,
-                pageLexicon = pageLexicon,
-                preferredLanguageCode = preferredLanguageCode
+            val detFloatBuf = FloatBuffer.wrap(nchwArray)
+            val detTensor = OnnxTensor.createTensor(
+                env,
+                detFloatBuf,
+                longArrayOf(1L, 3L, targetH.toLong(), targetW.toLong())
             )
-            linesOut.addAll(extraRaster.lines)
-            charsOut.addAll(extraRaster.chars)
+            val detected = ArrayList<Rect>()
+            detTensor.use {
+                val inputName = det.inputNames.iterator().next()
+                det.run(Collections.singletonMap(inputName, detTensor)).use { detResult ->
+                    val outputValue = detResult.get(0).value
+                    if (outputValue is Array<*>) {
+                        @Suppress("UNCHECKED_CAST")
+                        val probMap = outputValue[0] as? Array<Array<FloatArray>>
+                        if (probMap != null && probMap.isNotEmpty()) {
+                            detected.addAll(postProcessDbNet(probMap[0], targetW, targetH, origW, origH))
+                        }
+                    }
+                }
+            }
+            detected
+        } catch (_: Throwable) {
+            emptyList()
         }
-
-        return OcrResultPayload(linesOut, charsOut)
     }
+
 
     /**
      * Aligns [lineStr] graphemes to the actual foreground ink sub-components (`subGlyphRects`)
@@ -1224,17 +1111,20 @@ object PaddleOcrManager {
             val paddedW = (cropLeft + cropW + padX - paddedLeft).coerceIn(1, bitmap.width - paddedLeft)
             val paddedH = (cropTop + cropH + padY - paddedTop).coerceIn(1, bitmap.height - paddedTop)
 
-            val croppedBmp = Bitmap.createBitmap(bitmap, paddedLeft, paddedTop, paddedW, paddedH)
+            val paddedBmp = Bitmap.createBitmap(bitmap, paddedLeft, paddedTop, paddedW, paddedH)
             try {
-                val ctcResult: CtcDecodeResult? = if (env != null && hasAnyRecSession()) {
-                    runRecHeadArbitration(croppedBmp, env, pageLexicon, preferredLanguageCode)
-                } else null
-
-                val useOnnxResult = ctcResult != null &&
-                        ctcResult.text.isNotBlank() &&
-                        ctcResult.arbitrationScore >= 0.40f
-
+                val orientedResult = recognizeOrientedCrop(
+                    croppedBmp = paddedBmp,
+                    cropW = cropW,
+                    cropH = cropH,
+                    env = env,
+                    pageLexicon = pageLexicon,
+                    preferredLanguageCode = preferredLanguageCode
+                )
+                val ctcResult = orientedResult.first
                 val globalTightBox = Rect(cropLeft, cropTop, cropLeft + cropW, cropTop + cropH)
+                val useOnnxResult = ctcResult != null &&
+                    isPlausibleRecognizedLine(ctcResult.text, ctcResult, globalTightBox, bitmap)
 
                 if (ctcResult != null && useOnnxResult) {
                     val snappedText = snapLineToPageLexicon(ctcResult.text, pageLexicon)
@@ -1242,7 +1132,7 @@ object PaddleOcrManager {
                     val subGlyphs = segmentLineIntoGlyphRects(bitmap, ctcSpanBox)
                     val nonSpaceCount = splitIntoGraphemes(snappedText).count { it.isNotBlank() }
 
-                    if (subGlyphs.size == nonSpaceCount || subGlyphs.isNotEmpty()) {
+                    if (!orientedResult.second && (subGlyphs.size == nonSpaceCount || subGlyphs.isNotEmpty())) {
                         val refinedBox = emitAlignedGraphemesWithSubComponents(
                             bitmap = bitmap,
                             box = ctcSpanBox,
@@ -1251,7 +1141,7 @@ object PaddleOcrManager {
                             outChars = chars
                         )
                         lines.add(OcrRecognizedLine(snappedText, refinedBox))
-                    } else if (snappedText == ctcResult.text && ctcResult.tokens.isNotEmpty()) {
+                    } else if (!orientedResult.second && snappedText == ctcResult.text && ctcResult.tokens.isNotEmpty()) {
                         emitCharsUsingCtcSteps(ctcResult, paddedLeft, paddedW, ctcSpanBox, lineIndex, chars)
                         lines.add(OcrRecognizedLine(snappedText, ctcSpanBox))
                     } else {
@@ -1271,7 +1161,7 @@ object PaddleOcrManager {
                         lines.add(tier3Line.first)
                         chars.addAll(tier3Line.second)
                         lineIndex++
-                    } else if (ctcResult != null && ctcResult.text.isNotBlank()) {
+                    } else if (ctcResult != null && isPlausibleRecognizedLine(ctcResult.text, ctcResult, globalTightBox, bitmap)) {
                         val snappedText = snapLineToPageLexicon(ctcResult.text, pageLexicon)
                         val ctcSpanBox = globalTightBox
                         val refinedBox = emitAlignedGraphemesWithSubComponents(
@@ -1286,8 +1176,8 @@ object PaddleOcrManager {
                     }
                 }
             } finally {
-                if (croppedBmp !== bitmap && !croppedBmp.isRecycled) {
-                    croppedBmp.recycle()
+                if (paddedBmp !== bitmap && !paddedBmp.isRecycled) {
+                    paddedBmp.recycle()
                 }
             }
         }
@@ -1295,6 +1185,184 @@ object PaddleOcrManager {
         return OcrResultPayload(lines, chars)
     }
 
+    internal fun isPlausibleRecognizedLine(
+        text: String,
+        res: CtcDecodeResult,
+        box: Rect,
+        bitmap: Bitmap
+    ): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return false
+        val minConf = if (trimmed.length <= 2) 0.58f else 0.45f
+        if (res.averageConfidence < minConf || res.arbitrationScore < 0.42f) return false
+        val nonSpace = trimmed.filter { !it.isWhitespace() }
+        if (nonSpace.length >= 4 && nonSpace.toSet().size == 1 && !nonSpace[0].isLetterOrDigit()) {
+            return false
+        }
+        return isPlausibleTextContrastBox(bitmap, box)
+    }
+
+    private fun rotateBitmapCopy(src: Bitmap, degrees: Float, bgColor: Int): Bitmap? {
+        return try {
+            val matrix = Matrix().apply { postRotate(degrees) }
+            val rotated = Bitmap.createBitmap(src, 0, 0, src.width, src.height, matrix, true)
+            if (!rotated.hasAlpha()) return rotated
+            val flat = createBitmap(rotated.width, rotated.height)
+            val canvas = Canvas(flat)
+            canvas.drawColor(bgColor)
+            canvas.drawBitmap(rotated, 0f, 0f, null)
+            if (rotated !== src) rotated.recycle()
+            flat
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun estimateInkSkewDegrees(crop: Bitmap): Float {
+        val w = crop.width
+        val h = crop.height
+        if (w < 24 || h < 16) return 0f
+        val pixels = IntArray(w * h)
+        crop.getPixels(pixels, 0, w, 0, 0, w, h)
+        var borderSum = 0L
+        var borderN = 0
+        for (x in 0 until w) {
+            val topC = pixels[x]
+            val botC = pixels[(h - 1) * w + x]
+            borderSum += ((topC ushr 16) and 0xFF) + ((topC ushr 8) and 0xFF) + (topC and 0xFF)
+            borderSum += ((botC ushr 16) and 0xFF) + ((botC ushr 8) and 0xFF) + (botC and 0xFF)
+            borderN += 6
+        }
+        val bgLuma = if (borderN > 0) (borderSum / borderN).toInt() else 255
+        val brightBg = bgLuma >= 128
+
+        var leftXSum = 0.0; var leftYSum = 0.0; var leftCount = 0
+        var rightXSum = 0.0; var rightYSum = 0.0; var rightCount = 0
+        val midX = w / 2
+        for (y in 0 until h) {
+            val rowOff = y * w
+            for (x in 0 until w) {
+                val c = pixels[rowOff + x]
+                val luma = (((c ushr 16) and 0xFF) * 77 + ((c ushr 8) and 0xFF) * 150 + (c and 0xFF) * 29) shr 8
+                val isInk = if (brightBg) bgLuma - luma >= 32 else luma - bgLuma >= 32
+                if (!isInk) continue
+                if (x < midX) {
+                    leftXSum += x; leftYSum += y; leftCount++
+                } else {
+                    rightXSum += x; rightYSum += y; rightCount++
+                }
+            }
+        }
+        if (leftCount < 12 || rightCount < 12) return 0f
+        val dx = (rightXSum / rightCount) - (leftXSum / leftCount)
+        val dy = (rightYSum / rightCount) - (leftYSum / leftCount)
+        if (dx < w * 0.2f) return 0f
+        return Math.toDegrees(atan2(dy, dx)).toFloat()
+    }
+
+    private fun recognizeOrientedCrop(
+        croppedBmp: Bitmap,
+        cropW: Int,
+        cropH: Int,
+        env: OrtEnvironment?,
+        pageLexicon: Set<String>,
+        preferredLanguageCode: String
+    ): Pair<CtcDecodeResult?, Boolean> {
+        if (env == null || !hasAnyRecSession()) return null to false
+        val bgMedian = sampleBorderMedianColor(croppedBmp)
+
+        /* Vertical text lines (height > 2.2 * width): evaluate 90° CW & CCW horizontal rotations */
+        if (cropH > cropW * 2.2f && cropH >= 36) {
+            val cw = rotateBitmapCopy(croppedBmp, 90f, bgMedian)
+            val ccw = rotateBitmapCopy(croppedBmp, -90f, bgMedian)
+            val cwRes = cw?.let { try { runRecHeadArbitration(it, env, pageLexicon, preferredLanguageCode) } finally { it.recycle() } }
+            val ccwRes = ccw?.let { try { runRecHeadArbitration(it, env, pageLexicon, preferredLanguageCode) } finally { it.recycle() } }
+            val bestVert = listOfNotNull(cwRes, ccwRes).maxByOrNull { it.arbitrationScore + it.averageConfidence * 0.25f }
+            if (bestVert != null) return bestVert to true
+        }
+
+        var res = runRecHeadArbitration(croppedBmp, env, pageLexicon, preferredLanguageCode)
+        var deskewed = false
+
+        /* Conditional deskew only when upright confidence is low and ink axis is clearly tilted (>= 5°) */
+        if ((res == null || res.averageConfidence < 0.85f) && cropW >= cropH * 2 && cropH >= 24) {
+            val skew = estimateInkSkewDegrees(croppedBmp)
+            if (abs(skew) in 5.0f..35f) {
+                val rot = rotateBitmapCopy(croppedBmp, -skew, bgMedian)
+                if (rot != null) {
+                    val rotRes = try {
+                        runRecHeadArbitration(rot, env, pageLexicon, preferredLanguageCode)
+                    } finally {
+                        rot.recycle()
+                    }
+                    if (rotRes != null && rotRes.text.isNotBlank() &&
+                        (res == null ||
+                            rotRes.arbitrationScore > res.arbitrationScore + 0.04f ||
+                            rotRes.averageConfidence > res.averageConfidence + 0.05f)
+                    ) {
+                        res = rotRes
+                        deskewed = true
+                    }
+                }
+            }
+        }
+
+        /* Upright 180° orientation check on low-confidence lines */
+        if (res == null || res.averageConfidence < 0.72f) {
+            val flipped = rotateBitmapCopy(croppedBmp, 180f, bgMedian)
+            if (flipped != null) {
+                val flipRes = try {
+                    runRecHeadArbitration(flipped, env, pageLexicon, preferredLanguageCode)
+                } finally {
+                    flipped.recycle()
+                }
+                if (flipRes != null && flipRes.text.isNotBlank() &&
+                    (res == null || flipRes.averageConfidence >= res.averageConfidence + 0.08f)
+                ) {
+                    res = flipRes
+                    deskewed = true
+                }
+            }
+        }
+        return res to deskewed
+    }
+
+
+    private fun runEslavAndLatinHeadsConcurrently(
+        cropBmp: Bitmap,
+        env: OrtEnvironment,
+        pageLexicon: Set<String>
+    ): Pair<CtcDecodeResult?, CtcDecodeResult?> {
+        val latinCrop = try { cropBmp.copy(Bitmap.Config.ARGB_8888, false) } catch (_: Throwable) { null }
+        if (latinCrop == null) {
+            return runRecHead(RecHeadKind.CYRILLIC_ESLAV, cropBmp, env, pageLexicon) to
+                runRecHead(RecHeadKind.LATIN, cropBmp, env, pageLexicon)
+        }
+        val latinFuture = try {
+            recHeadExecutor.submit<CtcDecodeResult?> {
+                try {
+                    runRecHead(RecHeadKind.LATIN, latinCrop, env, pageLexicon)
+                } finally {
+                    latinCrop.recycle()
+                }
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            latinCrop.recycle()
+            return runRecHead(RecHeadKind.CYRILLIC_ESLAV, cropBmp, env, pageLexicon) to
+                runRecHead(RecHeadKind.LATIN, cropBmp, env, pageLexicon)
+        }
+        val eslav = runRecHead(RecHeadKind.CYRILLIC_ESLAV, cropBmp, env, pageLexicon)
+        val latin = try {
+            latinFuture.get()
+        } catch (_: java.util.concurrent.ExecutionException) {
+            null
+        } catch (_: InterruptedException) {
+            latinFuture.cancel(true)
+            Thread.currentThread().interrupt()
+            null
+        }
+        return eslav to latin
+    }
 
     private fun hasAnyRecSession(): Boolean =
         primaryRecSession != null || cyrillicRecSession != null || latinRecSession != null
@@ -1383,15 +1451,27 @@ object PaddleOcrManager {
             }
         }
 
-        val eslavRes = runRecHead(RecHeadKind.CYRILLIC_ESLAV, cropBmp, env, pageLexicon)
-        var best: CtcDecodeResult? = eslavRes?.takeIf { it.text.isNotBlank() }
-        if (best == null || !isCyrillicDominant(best.text)) {
-            val latinRes = runRecHead(RecHeadKind.LATIN, cropBmp, env, pageLexicon)?.takeIf { it.text.isNotBlank() }
-            if (latinRes != null &&
-                (best == null || countNonBlankChars(latinRes.text) * 10 >= countNonBlankChars(best.text) * 7)
-            ) {
-                best = latinRes
+        val (eslavRes, latinRes) = runEslavAndLatinHeadsConcurrently(cropBmp, env, pageLexicon)
+
+        var best: CtcDecodeResult? = when {
+            eslavRes != null && eslavRes.text.isNotBlank() && latinRes != null && latinRes.text.isNotBlank() -> {
+                val esScore = computeScriptArbitrationScore(
+                    eslavRes.text, eslavRes.averageConfidence, RecHeadKind.CYRILLIC_ESLAV,
+                    pageLexicon, latinRes.text, latinRes.averageConfidence
+                )
+                val latScore = computeScriptArbitrationScore(
+                    latinRes.text, latinRes.averageConfidence, RecHeadKind.LATIN,
+                    pageLexicon, eslavRes.text, eslavRes.averageConfidence
+                )
+                if (latScore > esScore + 0.02f && countNonBlankChars(latinRes.text) * 10 >= countNonBlankChars(eslavRes.text) * 7) {
+                    latinRes.copy(arbitrationScore = latScore)
+                } else {
+                    eslavRes.copy(arbitrationScore = esScore)
+                }
             }
+            eslavRes != null && eslavRes.text.isNotBlank() -> eslavRes
+            latinRes != null && latinRes.text.isNotBlank() -> latinRes
+            else -> null
         }
 
         if (!primaryTried && (best == null || computeTimelineCoverage(best) < 0.70f)) {
@@ -1400,6 +1480,13 @@ object PaddleOcrManager {
         if (primaryRes != null && primaryRes.text.isNotBlank()) {
             if (best == null) return primaryRes
             if (containsHan(primaryRes.text) && primaryRes.averageConfidence >= 0.60f) return primaryRes
+            val priScore = computeScriptArbitrationScore(
+                primaryRes.text, primaryRes.averageConfidence, RecHeadKind.PRIMARY_MULTILINGUAL,
+                pageLexicon, best.text, best.averageConfidence
+            )
+            if (priScore > best.arbitrationScore + 0.06f) {
+                best = primaryRes.copy(arbitrationScore = priScore)
+            }
         }
         return best ?: primaryRes
     }
@@ -1407,7 +1494,7 @@ object PaddleOcrManager {
     /**
      * Computes a normalized script-coherence and lexicon-grounded arbitration score for a candidate recognition result.
      */
-    private fun computeScriptArbitrationScore(
+    internal fun computeScriptArbitrationScore(
         text: String,
         avgMarginalConfidence: Float,
         headKind: RecHeadKind,
@@ -1435,6 +1522,8 @@ object PaddleOcrManager {
         var totalCyr = 0
         var totalUniqueCyr = 0
         var totalLat = 0
+        var totalUniqueLat = 0
+        var totalUniqueAsciiLat = 0
         var totalHan = 0
         var totalDigitsAndPunct = 0
 
@@ -1454,6 +1543,12 @@ object PaddleOcrManager {
                     ch in 'A'..'Z' || ch in 'a'..'z' || ch in '\u00C0'..'\u024F' -> {
                         wordHasLat = true
                         totalLat++
+                        if (ch !in "ABCEHKMOPTXaceopxy") {
+                            totalUniqueLat++
+                            if (ch in 'A'..'Z' || ch in 'a'..'z') {
+                                totalUniqueAsciiLat++
+                            }
+                        }
                     }
                     Character.UnicodeScript.of(ch.code) == Character.UnicodeScript.HAN -> {
                         wordHasHan = true
@@ -1500,9 +1595,35 @@ object PaddleOcrManager {
             }
         }
 
+        val counterpartUniqueAsciiLatCount = counterpartText.count {
+            (it in 'A'..'Z' || it in 'a'..'z') && it !in "ABCEHKMOPTXaceopxy"
+        }
+
         /* Reward the Cyrillic head when it decodes genuine Cyrillic words with distinct Cyrillic characters */
-        if (headKind == RecHeadKind.CYRILLIC_ESLAV && totalUniqueCyr >= 1 && avgMarginalConfidence >= 0.72f) {
+        if (headKind == RecHeadKind.CYRILLIC_ESLAV && totalUniqueCyr >= 1 && avgMarginalConfidence >= 0.72f &&
+            (counterpartUniqueAsciiLatCount < 2 || counterpartConfidence < avgMarginalConfidence)
+        ) {
             bonus += 0.08f
+        }
+
+        /* Reward Latin / Primary heads when distinct non-homoglyph Latin characters dominate */
+        val counterpartHasDistinctLatin = counterpartText.any {
+            (it in 'A'..'Z' || it in 'a'..'z' || it in '\u00C0'..'\u024F') && it !in "ABCEHKMOPTXaceopxy"
+        }
+        if ((headKind == RecHeadKind.LATIN || headKind == RecHeadKind.PRIMARY_MULTILINGUAL) &&
+            totalUniqueLat >= 1 && avgMarginalConfidence >= 0.72f &&
+            (!counterpartHasDistinctCyrillic || totalUniqueAsciiLat >= 2)
+        ) {
+            bonus += 0.08f
+        }
+        if (headKind == RecHeadKind.CYRILLIC_ESLAV && totalUniqueCyr == 0 && counterpartHasDistinctLatin && counterpartConfidence >= 0.70f) {
+            penalty += 0.10f
+        }
+        if ((headKind == RecHeadKind.LATIN || headKind == RecHeadKind.PRIMARY_MULTILINGUAL) &&
+            totalUniqueAsciiLat == 0 && totalUniqueLat <= 1 &&
+            counterpartHasDistinctCyrillic && counterpartConfidence >= 0.70f
+        ) {
+            penalty += 0.12f
         }
 
         /* Reward the Primary head when both heads agree on pure Latin/digits or when Primary decodes high-confidence CJK */
@@ -1511,6 +1632,38 @@ object PaddleOcrManager {
         }
 
         return (calibratedBaseConf - penalty + bonus.coerceAtMost(0.26f)).coerceIn(0f, 1f)
+    }
+
+    private fun sampleBorderMedianColor(bmp: Bitmap): Int {
+        val w = bmp.width.coerceAtLeast(1)
+        val h = bmp.height.coerceAtLeast(1)
+        val reds = IntArray(16)
+        val greens = IntArray(16)
+        val blues = IntArray(16)
+        var n = 0
+        fun record(x: Int, y: Int) {
+            if (n >= 16) return
+            val c = bmp[x.coerceIn(0, w - 1), y.coerceIn(0, h - 1)]
+            reds[n] = (c ushr 16) and 0xFF
+            greens[n] = (c ushr 8) and 0xFF
+            blues[n] = c and 0xFF
+            n++
+        }
+        for (i in 0 until 6) {
+            val y = (i * (h - 1)) / 5
+            record(w - 1, y)
+            record(0, y)
+        }
+        for (i in 1..2) {
+            val x = (i * (w - 1)) / 3
+            record(x, 0)
+            record(x, h - 1)
+        }
+        reds.sort(0, n)
+        greens.sort(0, n)
+        blues.sort(0, n)
+        val mid = n / 2
+        return Color.rgb(reds[mid], greens[mid], blues[mid])
     }
 
     private fun runOnnxRecognitionWithDynamicSlicing(
@@ -1527,6 +1680,8 @@ object PaddleOcrManager {
 
         if (!supportsDynamicW && aspect > 6.8f) {
             val sliceWidthPx = (cropBmp.height * 5.8f).roundToInt().coerceIn(32, cropBmp.width)
+            val overlapPx = (cropBmp.height * 0.65f).roundToInt().coerceIn(16, 48).coerceAtMost(sliceWidthPx / 3)
+            val stepPx = (sliceWidthPx - overlapPx).coerceAtLeast(16)
             val combinedTokens = ArrayList<DecodedCtcToken>()
             val combinedText = StringBuilder()
             var confSum = 0f
@@ -1542,9 +1697,31 @@ object PaddleOcrManager {
                 if (sliceBmp !== cropBmp) sliceBmp.recycle()
 
                 if (subRes != null && subRes.text.isNotEmpty()) {
-                    combinedText.append(subRes.text)
+                    var appendStr = subRes.text
+                    var skipTokenCount = 0
+                    if (combinedText.isNotEmpty()) {
+                        val existing = combinedText.toString()
+                        val maxOverlap = minOf(3, minOf(existing.length, appendStr.length))
+                        var matchedK = 0
+                        for (k in maxOverlap downTo 1) {
+                            if (existing.endsWith(appendStr.substring(0, k))) {
+                                matchedK = k
+                                break
+                            }
+                        }
+                        if (matchedK > 0) {
+                            appendStr = appendStr.substring(matchedK)
+                            skipTokenCount = matchedK
+                        }
+                    }
+                    combinedText.append(appendStr)
                     val stepSpan = subRes.totalTimesteps.coerceAtLeast(1)
+                    var nonBlankSeen = 0
                     for (tok in subRes.tokens) {
+                        if (nonBlankSeen < skipTokenCount && tok.text.isNotBlank()) {
+                            nonBlankSeen++
+                            continue
+                        }
                         combinedTokens.add(
                             tok.copy(
                                 startStep = cumulativeSteps + tok.startStep,
@@ -1556,7 +1733,8 @@ object PaddleOcrManager {
                     confSum += subRes.averageConfidence
                     sliceCount++
                 }
-                curX += w
+                if (curX + w >= cropBmp.width) break
+                curX += stepPx
             }
             if (combinedText.isEmpty()) return null
             val finalStr = combinedText.toString().trim()
@@ -1588,17 +1766,17 @@ object PaddleOcrManager {
         headKind: RecHeadKind,
         pageLexicon: Set<String> = emptySet()
     ): CtcDecodeResult? {
-        return synchronized(ortRunLock) {
-            if (!isInitialized) return@synchronized null
+        return ortRunLock.read {
+            if (!isInitialized) return@read null
             try {
                 val aspect = cropBmp.width.toFloat() / cropBmp.height.coerceAtLeast(1)
                 val contentW = (targetH * aspect).roundToInt().coerceIn(1, tensorW)
 
-                val tempScaledBmp = Bitmap.createScaledBitmap(cropBmp, contentW, targetH, true)
+                val tempScaledBmp = cropBmp.scale(contentW, targetH)
                 val paddedBmp = if (contentW < tensorW) {
-                    val padded = Bitmap.createBitmap(tensorW, targetH, Bitmap.Config.ARGB_8888)
+                    val padded = createBitmap(tensorW, targetH)
                     val canvas = Canvas(padded)
-                    val edgeColor = tempScaledBmp.getPixel(contentW - 1, targetH / 2)
+                    val edgeColor = sampleBorderMedianColor(tempScaledBmp)
                     canvas.drawColor(edgeColor)
                     canvas.drawBitmap(tempScaledBmp, 0f, 0f, null)
                     if (tempScaledBmp !== cropBmp) tempScaledBmp.recycle()
@@ -1766,7 +1944,7 @@ object PaddleOcrManager {
 
     fun release() {
         synchronized(initLock) {
-            synchronized(ortRunLock) {
+            ortRunLock.write {
                 isInitialized = false
                 try {
                     detSession?.close()

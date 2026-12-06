@@ -32,10 +32,6 @@ import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
 
-internal const val LIGHT_THEME_PAGE_FLAG = 1 shl 30
-internal const val ILLUSTRATION_ONLY_PAGE_FLAG = 1 shl 29
-internal const val LANG_ORDINAL_SHIFT = 24
-internal const val ANIM_STEP_SHIFT = 20
 internal const val BASE_REFLOW_FONT_SIZE_SP = 17f
 internal const val MAX_SEARCH_MATCHES = 200
 
@@ -71,9 +67,15 @@ internal data class TileRenderRequest(
     val tileY: Int,
     val zoomPermille: Int,
     val is3D: Boolean,
-    val stateTrigger: Int,
-    val bufferWidth: Int,
-    val bufferHeight: Int,
+    val isLightTheme: Boolean,
+    val localeOrdinal: Int,
+    val slideAnimationStep: Int = 0,
+    val illustrationOnlyIndex: Int = -1,
+    val yawDeg: Float = 0f,
+    val pitchDeg: Float = 0f,
+    val stateTrigger: Int = 0,
+    val bufferWidth: Int = 1080,
+    val bufferHeight: Int = 1920,
     val animTimeMs: Int = -1,
     val animClip: Int = 0
 )
@@ -99,6 +101,14 @@ internal data class TableRowLayoutMeta(
     val charEndExclusive: Int,
     val isHeaderRow: Boolean,
     val separatorOffsets: List<Int>
+)
+
+@Immutable
+internal data class OcrCacheEntry(
+    val lines: List<RecognizedLineUi>,
+    val chars: List<RecognizedCharUi>,
+    val fullText: String,
+    val includesRasterOcr: Boolean
 )
 
 @Immutable
@@ -202,15 +212,17 @@ internal fun projectNormRectToScreen(
     normRect: RectF,
     livePageBoundsBuf: RectF,
     screenScaleX: Float,
-    screenScaleY: Float
+    screenScaleY: Float,
+    screenOffsetX: Float = 0f,
+    screenOffsetY: Float = 0f
 ): RectF {
     val pw = livePageBoundsBuf.width()
     val ph = livePageBoundsBuf.height()
     return RectF(
-        (livePageBoundsBuf.left + normRect.left * pw) * screenScaleX,
-        (livePageBoundsBuf.top + normRect.top * ph) * screenScaleY,
-        (livePageBoundsBuf.left + normRect.right * pw) * screenScaleX,
-        (livePageBoundsBuf.top + normRect.bottom * ph) * screenScaleY
+        screenOffsetX + (livePageBoundsBuf.left + normRect.left * pw) * screenScaleX,
+        screenOffsetY + (livePageBoundsBuf.top + normRect.top * ph) * screenScaleY,
+        screenOffsetX + (livePageBoundsBuf.left + normRect.right * pw) * screenScaleX,
+        screenOffsetY + (livePageBoundsBuf.top + normRect.bottom * ph) * screenScaleY
     )
 }
 
@@ -430,10 +442,29 @@ internal fun findCharIndexAt(
 ): Int {
     if (chars.isEmpty()) return -1
     val resolvedRects = Array(chars.size) { idx -> rectResolver(chars[idx]) }
-    val lineChars = chars.indices.filter { idx ->
+    val tolerantLineChars = chars.indices.filter { idx ->
         val r = resolvedRects[idx]
         val padY = (r.height() * 0.45f).coerceIn(8f, 28f)
         targetY >= r.top - padY && targetY <= r.bottom + padY
+    }
+    val lineDistance = HashMap<Int, Float>()
+    for (idx in tolerantLineChars) {
+        val r = resolvedRects[idx]
+        val dy = when {
+            targetY < r.top -> r.top - targetY
+            targetY > r.bottom -> targetY - r.bottom
+            else -> 0f
+        }
+        val line = chars[idx].lineIndex
+        val prev = lineDistance[line]
+        if (prev == null || dy < prev) lineDistance[line] = dy
+    }
+    val bestDistance = lineDistance.values.minOrNull()
+    val nearestLines = if (bestDistance == null) emptySet() else lineDistance.filterValues { it <= bestDistance + 0.5f }.keys
+    val lineChars = if (preferredLineIndex >= 0 && preferredLineIndex in lineDistance.keys && (lineDistance[preferredLineIndex] ?: Float.MAX_VALUE) <= (bestDistance ?: 0f) + 0.5f) {
+        tolerantLineChars.filter { chars[it].lineIndex == preferredLineIndex }
+    } else {
+        tolerantLineChars.filter { chars[it].lineIndex in nearestLines }
     }
     if (lineChars.isNotEmpty()) {
         val insideChar = lineChars.firstOrNull { idx ->

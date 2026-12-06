@@ -27,6 +27,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.runtime.Stable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusManager
 import androidx.compose.ui.geometry.Offset
@@ -37,10 +38,9 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.input.pointer.util.VelocityTracker
-import androidx.compose.ui.platform.TextToolbar
-import androidx.compose.ui.platform.ViewConfiguration
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
+import androidx.core.graphics.createBitmap
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CoroutineDispatcher
@@ -48,117 +48,262 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.flow.first
+import androidx.compose.runtime.snapshotFlow
 import me.hlebkukleuski.fullfilestudio.core.engine.DocumentSession
+import me.hlebkukleuski.fullfilestudio.core.engine.PackedTileKey
+import me.hlebkukleuski.fullfilestudio.core.engine.SessionRenderOptions
 import me.hlebkukleuski.fullfilestudio.core.engine.grid.SpreadsheetCoordinateUtils
 import me.hlebkukleuski.fullfilestudio.ocr.PaddleOcrManager
 
-internal class BitmapGestureCallbacks(
+@Stable
+internal class BitmapGestureContext(
     val session: DocumentSession,
     val flags: ViewerSessionFlags,
+    val controller: ViewerCanvasController,
     val coroutineScope: CoroutineScope,
     val ocrDispatcher: CoroutineDispatcher,
-    val viewConfig: ViewConfiguration,
+    val ocrCache: MutableMap<Long, OcrCacheEntry>,
     val haptic: HapticFeedback,
-    val textToolbar: TextToolbar,
+    val selectionMenu: SelectionActionMenu,
+    val rootOffset: () -> Offset,
     val focusManager: FocusManager,
     val flingAnimatable: Animatable<Offset, AnimationVector2D>,
+    val isDarkTheme: () -> Boolean,
     val activeLangCode: () -> String,
-    val currentPage: () -> Int,
-    val totalPages: () -> Int,
-    val scale: () -> Float,
-    val onScaleChange: (Float) -> Unit,
-    val offset: () -> Offset,
-    val onOffsetChange: (Offset) -> Unit,
-    val yaw: () -> Float,
-    val pitch: () -> Float,
-    val onUpdate3dAngles: (Float, Float) -> Unit,
-    val activeBitmap: () -> Bitmap?,
-    val bufferWidth: () -> Int,
-    val bufferHeight: () -> Int,
-    val docWidth: () -> Float,
-    val docHeight: () -> Float,
-    val colWidthsPx: () -> FloatArray?,
-    val rowHeightsPx: () -> FloatArray?,
-    val renderedPage: () -> Int,
-    val renderedZoomPermille: () -> Int,
-    val renderedTileX: () -> Int,
-    val renderedTileY: () -> Int,
+    val activeLangOrdinal: () -> Int,
     val rawNativePageText: () -> String,
-    val ocrLines: () -> List<RecognizedLineUi>,
-    val ocrChars: () -> List<RecognizedCharUi>,
-    val onUpdateOcr: (List<RecognizedLineUi>, List<RecognizedCharUi>) -> Unit,
-    val selStartChar: () -> Int,
-    val selEndChar: () -> Int,
-    val onUpdateCharSel: (Int, Int) -> Unit,
-    val sheetSelStartRow: () -> Int,
-    val sheetSelStartCol: () -> Int,
-    val sheetSelEndRow: () -> Int,
-    val sheetSelEndCol: () -> Int,
-    val onUpdateSheetSel: (Int, Int, Int, Int) -> Unit,
-    val onClearAllSelections: () -> Unit,
     val onCopySelection: () -> Unit,
-    val onSetGestureActive: (Boolean) -> Unit,
-    val onUpdateDragPoint: (Offset?, Offset?) -> Unit,
-    val lastTapTimeMs: () -> Long,
-    val lastTapPosition: () -> Offset,
-    val onUpdateLastTap: (Long, Offset) -> Unit,
-    val isSearchDropdownExpanded: () -> Boolean,
-    val onDismissSearchDropdown: () -> Unit,
+    val onFindInDocument: (String) -> Unit,
+    val onTextRecognized: (Int) -> Unit,
     val onNavigateToPage: (Int) -> Unit
 )
 
+private const val OCR_WAIT_TIMEOUT_MS = 20_000L
+
 internal fun Modifier.viewerBitmapGestureInput(
-    cb: BitmapGestureCallbacks
+    ctx: BitmapGestureContext
 ): Modifier = pointerInput(
-    cb.session,
-    cb.flags.is3D,
-    cb.flags.isHorizontalLayout,
-    cb.flags.isSpreadsheet,
-    cb.flags.isHexSession,
-    cb.flags.isPresentation
+    ctx.session,
+    ctx.flags.is3D,
+    ctx.flags.isHorizontalLayout,
+    ctx.flags.isSpreadsheet,
+    ctx.flags.isHexSession,
+    ctx.flags.isPresentation
 ) {
+    val ctrl = ctx.controller
     val decay = exponentialDecay<Offset>(frictionMultiplier = 1.8f)
+
+    fun setDragPoints(active: Offset?, last: Offset?) {
+        ctrl.updateSelection { sel ->
+            sel.copy(
+                activeDragPoint = active,
+                lastDragPoint = last ?: sel.lastDragPoint
+            )
+        }
+    }
+
+    fun updateSheetRange(r0: Int, c0: Int, r1: Int, c1: Int) {
+        ctrl.updateSelection {
+            it.copy(
+                sheetSelStartRow = r0,
+                sheetSelStartCol = c0,
+                sheetSelEndRow = r1,
+                sheetSelEndCol = c1
+            )
+        }
+    }
+
+    fun updateCharRange(start: Int, end: Int) {
+        ctrl.updateSelection { it.copy(selStartChar = start, selEndChar = end) }
+    }
+
+    suspend fun acquireCharsForLongPress(
+        curBmp: Bitmap,
+        fr: RenderedFrameSnapshot,
+        bmpX: Float,
+        bmpY: Float,
+        gestureDocW: Float,
+        gestureDocH: Float
+    ): List<RecognizedCharUi> {
+        var curChars = ctrl.selection.ocrChars
+        if (curChars.isNotEmpty()) return curChars
+        if (ctrl.selection.isRecognizingText) {
+            withTimeoutOrNull(OCR_WAIT_TIMEOUT_MS) {
+                snapshotFlow { ctrl.selection }.first { !it.isRecognizingText || it.ocrChars.isNotEmpty() }
+            }
+            curChars = ctrl.selection.ocrChars
+            if (curChars.isNotEmpty()) return curChars
+        }
+        val rawNative = ctx.rawNativePageText()
+        val isFontSpecimenOrGrid = (rawNative.startsWith("[U+", ignoreCase = true) && rawNative.contains("]")) ||
+            (rawNative.contains("UnitsPerEm:") && rawNative.contains("SFNT Tables"))
+        val preferOcrEngine = !ctx.flags.isHexSession && (
+            rawNative.isBlank() ||
+                isFontSpecimenOrGrid
+            )
+        if (rawNative.isNotBlank() && !preferOcrEngine) {
+            val (fbLines, fbChars) = buildFallbackCharsFromPageText(
+                rawPageText = rawNative,
+                bmpWidth = curBmp.width,
+                bmpHeight = curBmp.height,
+                isHexLayout = ctx.flags.isHexSession,
+                docWidth = gestureDocW,
+                docHeight = gestureDocH,
+                zoomPermille = fr.renderedZoomPermille,
+                tileX = fr.renderedTileX,
+                tileY = fr.renderedTileY
+            )
+            if (fbChars.isNotEmpty()) {
+                ctrl.updateSelection { it.copy(ocrLines = fbLines, ocrChars = fbChars) }
+                return fbChars
+            }
+        }
+        if (curBmp.isRecycled || ctx.flags.isHexSession) return emptyList()
+        val trSnap = ctrl.transform
+        val useZoomedRegion = trSnap.scale >= 1.35f &&
+            fr.renderedZoomPermille < 1200 &&
+            trSnap.currentPage == fr.renderedPage
+        var snapZ = fr.renderedZoomPermille
+        var snapTX = fr.renderedTileX
+        var snapTY = fr.renderedTileY
+        var isZoomedRegionOcr = false
+        val snapCopy = if (useZoomedRegion) {
+            val ovBounds = computeDocumentPageBoundsOnBuffer(
+                curBmp.width.toFloat(), curBmp.height.toFloat(),
+                gestureDocW, gestureDocH, 1000, 0, 0, false
+            )
+            val u = ((bmpX - ovBounds.left) / ovBounds.width().coerceAtLeast(1f)).coerceIn(0f, 1f)
+            val v = ((bmpY - ovBounds.top) / ovBounds.height().coerceAtLeast(1f)).coerceIn(0f, 1f)
+            val targetZ = (trSnap.scale * 1000f).roundToInt().coerceIn(1400, 4000)
+            val zFactor = targetZ / 1000f
+            val regTX = ((u - 0.5f) * ovBounds.width() * zFactor).roundToInt()
+            val regTY = ((v - 0.5f) * ovBounds.height() * zFactor).roundToInt()
+            val regionBmp = try { createBitmap(curBmp.width, curBmp.height) } catch (_: Throwable) { null }
+            if (regionBmp != null) {
+                val opts = SessionRenderOptions(
+                    isLightTheme = !ctx.isDarkTheme(),
+                    localeOrdinal = ctx.activeLangOrdinal(),
+                    slideAnimationStep = ctrl.slide.currentAnimStep
+                )
+                val rendered = withContext(ctx.ocrDispatcher) {
+                    try {
+                        renderSessionTileTyped(ctx.session, opts, PackedTileKey.create(fr.renderedPage, regTX, regTY, targetZ), regionBmp)
+                        true
+                    } catch (_: Throwable) {
+                        false
+                    }
+                }
+                if (rendered) {
+                    snapZ = targetZ
+                    snapTX = regTX
+                    snapTY = regTY
+                    isZoomedRegionOcr = true
+                    regionBmp
+                } else {
+                    if (!regionBmp.isRecycled) regionBmp.recycle()
+                    try { curBmp.copy(Bitmap.Config.ARGB_8888, false) } catch (_: Throwable) { null }
+                }
+            } else {
+                try { curBmp.copy(Bitmap.Config.ARGB_8888, false) } catch (_: Throwable) { null }
+            }
+        } else {
+            try { curBmp.copy(Bitmap.Config.ARGB_8888, false) } catch (_: Throwable) { null }
+        } ?: return emptyList()
+
+        ctrl.updateSelection { it.copy(isRecognizingText = true) }
+        val payload = try {
+            withContext(ctx.ocrDispatcher) {
+                try {
+                    PaddleOcrManager.recognize(
+                        bitmap = snapCopy,
+                        pageTextHint = rawNative,
+                        zoomPermille = snapZ,
+                        tileX = snapTX,
+                        tileY = snapTY,
+                        docWidth = gestureDocW,
+                        docHeight = gestureDocH,
+                        preferredLanguageCode = ctx.activeLangCode()
+                    )
+                } finally {
+                    if (!snapCopy.isRecycled) snapCopy.recycle()
+                }
+            }
+        } finally {
+            ctrl.updateSelection { it.copy(isRecognizingText = false) }
+        }
+        if (payload.chars.isEmpty() || ctrl.frame.renderedPage != fr.renderedPage) return emptyList()
+        val snapPageBounds = computeDocumentPageBoundsOnBuffer(
+            bufWidth = snapCopy.width.toFloat(),
+            bufHeight = snapCopy.height.toFloat(),
+            docWidth = gestureDocW,
+            docHeight = gestureDocH,
+            zoomPermille = snapZ,
+            tileX = snapTX,
+            tileY = snapTY,
+            isHexLayout = false
+        )
+        val lList = payload.lines.map { RecognizedLineUi(it.text, it.rect, normalizeRectToPage(RectF(it.rect), snapPageBounds)) }
+        val cList = payload.chars.map {
+            val rf = RectF(it.rect)
+            RecognizedCharUi(it.text, it.lineIndex, rf, normalizeRectToPage(rf, snapPageBounds))
+        }
+        if (!isZoomedRegionOcr) {
+            val cacheKey = buildOcrCacheKey(fr.renderedPage, trSnap.activeSheetIndex, ctx.isDarkTheme(), snapZ, snapTX, snapTY)
+            if (ctx.ocrCache.size > 24) ctx.ocrCache.clear()
+            ctx.ocrCache[cacheKey] = OcrCacheEntry(lList, cList, lList.joinToString(" ") { it.text }, includesRasterOcr = true)
+        }
+        ctrl.updateSelection { it.copy(ocrLines = lList, ocrChars = cList) }
+        ctx.onTextRecognized(cList.size)
+        return cList
+    }
+
     awaitEachGesture {
         val down = awaitFirstDown(requireUnconsumed = false)
-        cb.onSetGestureActive(true)
-        cb.coroutineScope.launch { cb.flingAnimatable.stop() }
+        ctrl.updateTransform { it.copy(isGestureActive = true) }
+        ctx.coroutineScope.launch { ctx.flingAnimatable.stop() }
         val velocityTracker = VelocityTracker()
         var accPanX = 0f
         var accPanY = 0f
         var panStarted = false
         var pinchStarted = false
-        val touchSlop = cb.viewConfig.touchSlop
-        val longPressTimeout = cb.viewConfig.longPressTimeoutMillis
+        val touchSlop = viewConfiguration.touchSlop
+        val longPressTimeout = viewConfiguration.longPressTimeoutMillis
 
         val downScreenPos = down.position
         val handleHitRadiusPx = 38.dp.toPx()
 
-        val bmp = cb.activeBitmap()
-        var charsNow = cb.ocrChars()
+        val initialFrame = ctrl.frame
+        val initialSel = ctrl.selection
+        val bmp = initialFrame.activeBitmap
+        var charsNow = initialSel.ocrChars
         val screenW = size.width.toFloat().coerceAtLeast(1f)
         val screenH = size.height.toFloat().coerceAtLeast(1f)
-        val bufW = (bmp?.width ?: cb.bufferWidth()).toFloat().coerceAtLeast(1f)
-        val bufH = (bmp?.height ?: cb.bufferHeight()).toFloat().coerceAtLeast(1f)
+        val bufW = (bmp?.width ?: initialFrame.activeBufferWidth).toFloat().coerceAtLeast(1f)
+        val bufH = (bmp?.height ?: initialFrame.activeBufferHeight).toFloat().coerceAtLeast(1f)
         val screenToBufX = bufW / screenW
         val screenToBufY = bufH / screenH
         val viewportCenterBuf = Offset(bufW / 2f, bufH / 2f)
 
-        val hadPreviousCharSelection = !cb.flags.isSpreadsheet && cb.selStartChar() >= 0 && cb.selEndChar() >= 0
-        val hadPreviousSheetSelection = cb.flags.isSpreadsheet && cb.sheetSelStartRow() >= 0 && cb.sheetSelStartCol() >= 0
+        val hadPreviousCharSelection = !ctx.flags.isSpreadsheet && initialSel.selStartChar >= 0 && initialSel.selEndChar >= 0
+        val hadPreviousSheetSelection = ctx.flags.isSpreadsheet && initialSel.sheetSelStartRow >= 0 && initialSel.sheetSelStartCol >= 0
         var isDraggingLeftHandle = false
         var isDraggingRightHandle = false
         var isLongPressActive = false
 
-        val gestureDocW = cb.docWidth()
-        val gestureDocH = cb.docHeight()
-        val gestureColWidths = cb.colWidthsPx()
-        val gestureRowHeights = cb.rowHeightsPx()
+        val gestureDocW = initialFrame.cachedDocWidth
+        val gestureDocH = initialFrame.cachedDocHeight
+        val gestureColWidths = initialFrame.cachedColWidthsPx
+        val gestureRowHeights = initialFrame.cachedRowHeightsPx
 
         fun computeBitmapPlacement(curBmp: Bitmap): FloatArray {
-            val curScale = cb.scale()
-            val curOff = cb.offset()
-            val isLiveMatch = (cb.renderedPage() == cb.currentPage() && !cb.flags.is3D && !cb.flags.isTableBoundedLayout)
-            val rScale = (cb.renderedZoomPermille() / 1000f).coerceAtLeast(0.25f)
+            val tr = ctrl.transform
+            val fr = ctrl.frame
+            val curScale = tr.scale
+            val curOff = tr.offset
+            val isLiveMatch = (fr.renderedPage == tr.currentPage && !ctx.flags.is3D && !ctx.flags.isTableBoundedLayout)
+            val rScale = (fr.renderedZoomPermille / 1000f).coerceAtLeast(0.25f)
             val liveRatio = if (isLiveMatch && abs(curScale - rScale) > 0.005f) {
                 (curScale / rScale).coerceIn(0.125f, 8.0f)
             } else {
@@ -166,8 +311,8 @@ internal fun Modifier.viewerBitmapGestureInput(
             }
             val baseScaleX = screenW / curBmp.width.toFloat().coerceAtLeast(1f)
             val baseScaleY = screenH / curBmp.height.toFloat().coerceAtLeast(1f)
-            val panDeltaX = if (isLiveMatch) (curOff.x + cb.renderedTileX() * liveRatio) * baseScaleX else 0f
-            val panDeltaY = if (isLiveMatch) (curOff.y + cb.renderedTileY() * liveRatio) * baseScaleY else 0f
+            val panDeltaX = if (isLiveMatch) (curOff.x + fr.renderedTileX * liveRatio) * baseScaleX else 0f
+            val panDeltaY = if (isLiveMatch) (curOff.y + fr.renderedTileY * liveRatio) * baseScaleY else 0f
             val dstW = (screenW * liveRatio).coerceAtLeast(1f)
             val dstH = (screenH * liveRatio).coerceAtLeast(1f)
             val dstX = (screenW - dstW) / 2f + panDeltaX
@@ -176,35 +321,32 @@ internal fun Modifier.viewerBitmapGestureInput(
         }
 
         fun resolveCharScreenRect(ch: RecognizedCharUi, curBufW: Float, curBufH: Float): RectF {
-            if (cb.flags.isGraphicSession) {
-                val curBmp = cb.activeBitmap()
-                if (curBmp != null && !curBmp.isRecycled) {
-                    val placement = computeBitmapPlacement(curBmp)
-                    val left = placement[0] + ch.rect.left * placement[4]
-                    val top = placement[1] + ch.rect.top * placement[5]
-                    val right = placement[0] + ch.rect.right * placement[4]
-                    val bottom = placement[1] + ch.rect.bottom * placement[5]
-                    return RectF(left, top, right, bottom)
-                }
-            }
-            val curScale = cb.scale()
-            val curOff = cb.offset()
+            val tr = ctrl.transform
+            val fr = ctrl.frame
             val livePageBoundsBuf = computeDocumentPageBoundsOnBuffer(
                 bufWidth = curBufW,
                 bufHeight = curBufH,
-                docWidth = cb.docWidth(),
-                docHeight = cb.docHeight(),
-                zoomPermille = (curScale * 1000f).roundToInt(),
-                tileX = (-curOff.x).roundToInt(),
-                tileY = (-curOff.y).roundToInt(),
-                isHexLayout = cb.flags.isHexSession,
-                hexLineCount = cb.ocrLines().size.coerceAtLeast(1)
+                docWidth = fr.cachedDocWidth,
+                docHeight = fr.cachedDocHeight,
+                zoomPermille = (tr.scale * 1000f).roundToInt(),
+                tileX = (-tr.offset.x).roundToInt(),
+                tileY = (-tr.offset.y).roundToInt(),
+                isHexLayout = ctx.flags.isHexSession,
+                hexLineCount = ctrl.selection.ocrLines.size.coerceAtLeast(1)
             )
+            val curBmp = fr.activeBitmap
+            val placement = if (curBmp != null && !curBmp.isRecycled) computeBitmapPlacement(curBmp) else null
+            val effScaleX = placement?.get(4) ?: (screenW / curBufW.coerceAtLeast(1f))
+            val effScaleY = placement?.get(5) ?: (screenH / curBufH.coerceAtLeast(1f))
+            val effOffsetX = placement?.get(0) ?: 0f
+            val effOffsetY = placement?.get(1) ?: 0f
             return projectNormRectToScreen(
                 normRect = ch.normRect,
                 livePageBoundsBuf = livePageBoundsBuf,
-                screenScaleX = screenW / curBufW.coerceAtLeast(1f),
-                screenScaleY = screenH / curBufH.coerceAtLeast(1f)
+                screenScaleX = effScaleX,
+                screenScaleY = effScaleY,
+                screenOffsetX = effOffsetX,
+                screenOffsetY = effOffsetY
             )
         }
 
@@ -215,11 +357,12 @@ internal fun Modifier.viewerBitmapGestureInput(
             val scaleX = placement[4]
             val scaleY = placement[5]
 
-            val zoom = cb.scale().coerceIn(0.5f, 4.0f)
-            val sr0 = cb.sheetSelStartRow()
-            val sc0 = cb.sheetSelStartCol()
-            val sr1 = cb.sheetSelEndRow()
-            val sc1 = cb.sheetSelEndCol()
+            val tr = ctrl.transform
+            val zoom = tr.scale.coerceIn(0.5f, 4.0f)
+            val sr0 = initialSel.sheetSelStartRow
+            val sc0 = initialSel.sheetSelStartCol
+            val sr1 = initialSel.sheetSelEndRow
+            val sc1 = initialSel.sheetSelEndCol
             val colCount = SpreadsheetCoordinateUtils.resolveColumnCount(
                 docWidth = gestureDocW,
                 customColWidthsPx = gestureColWidths,
@@ -236,12 +379,11 @@ internal fun Modifier.viewerBitmapGestureInput(
             val r1 = maxOf(sr0, sr1).coerceAtLeast(r0)
             val c1 = maxOf(sc0, sc1).coerceAtLeast(c0)
 
-            val curOff = cb.offset()
             val rectBmp = SpreadsheetCoordinateUtils.computeCellRectOnBitmap(
                 startRow = r0, startCol = c0, endRow = r1, endCol = c1,
                 colOffsets = colOffsets, zoom = zoom,
-                effScrollX = (-curOff.x).coerceAtLeast(0f),
-                effScrollY = (-curOff.y).coerceAtLeast(0f),
+                effScrollX = (-tr.offset.x).coerceAtLeast(0f),
+                effScrollY = (-tr.offset.y).coerceAtLeast(0f),
                 customRowHeightsPx = gestureRowHeights
             )
             val leftHandlePos = Offset(originX + rectBmp.left * scaleX, originY + rectBmp.bottom * scaleY)
@@ -250,18 +392,18 @@ internal fun Modifier.viewerBitmapGestureInput(
             val distLeft = (downScreenPos - leftHandlePos).getDistance()
             val distRight = (downScreenPos - rightHandlePos).getDistance()
             if (distLeft <= handleHitRadiusPx || distRight <= handleHitRadiusPx) {
-                cb.onUpdateSheetSel(r0, c0, r1, c1)
+                updateSheetRange(r0, c0, r1, c1)
                 if (distLeft <= distRight) {
                     isDraggingLeftHandle = true
                 } else {
                     isDraggingRightHandle = true
                 }
-                cb.textToolbar.hide()
-                cb.onUpdateDragPoint(downScreenPos, downScreenPos)
+                ctx.selectionMenu.hide()
+                setDragPoints(downScreenPos, downScreenPos)
             }
         } else if (bmp != null && !bmp.isRecycled && hadPreviousCharSelection && charsNow.isNotEmpty()) {
-            val minC = minOf(cb.selStartChar(), cb.selEndChar()).coerceIn(0, charsNow.size - 1)
-            val maxC = maxOf(cb.selStartChar(), cb.selEndChar()).coerceIn(0, charsNow.size - 1)
+            val minC = minOf(initialSel.selStartChar, initialSel.selEndChar).coerceIn(0, charsNow.size - 1)
+            val maxC = maxOf(initialSel.selStartChar, initialSel.selEndChar).coerceIn(0, charsNow.size - 1)
 
             val startScreenRect = resolveCharScreenRect(charsNow[minC], bmp.width.toFloat(), bmp.height.toFloat())
             val endScreenRect = resolveCharScreenRect(charsNow[maxC], bmp.width.toFloat(), bmp.height.toFloat())
@@ -272,151 +414,138 @@ internal fun Modifier.viewerBitmapGestureInput(
             val distLeft = (downScreenPos - leftHandlePos).getDistance()
             val distRight = (downScreenPos - rightHandlePos).getDistance()
             if (distLeft <= handleHitRadiusPx || distRight <= handleHitRadiusPx) {
-                cb.onUpdateCharSel(minC, maxC)
+                updateCharRange(minC, maxC)
                 if (distLeft <= distRight) {
                     isDraggingLeftHandle = true
                 } else {
                     isDraggingRightHandle = true
                 }
-                cb.textToolbar.hide()
-                cb.onUpdateDragPoint(downScreenPos, downScreenPos)
+                ctx.selectionMenu.hide()
+                setDragPoints(downScreenPos, downScreenPos)
             }
         }
 
-        val longPressJob = cb.coroutineScope.launch {
+        var anchorRange: IntRange? = null
+        var latestScreenPos = downScreenPos
+        var gestureEnded = false
+
+        fun showCharSelectionMenu() {
+            val sel = ctrl.selection
+            val chars = sel.ocrChars
+            val curBmp = ctrl.frame.activeBitmap ?: return
+            if (curBmp.isRecycled || chars.isEmpty() || sel.selStartChar < 0 || sel.selEndChar < 0) return
+            val minC = minOf(sel.selStartChar, sel.selEndChar).coerceIn(0, chars.lastIndex)
+            val maxC = maxOf(sel.selStartChar, sel.selEndChar).coerceIn(0, chars.lastIndex)
+            val rects = (minC..maxC).map { resolveCharScreenRect(chars[it], curBmp.width.toFloat(), curBmp.height.toFloat()) }
+            val local = Rect(
+                rects.minOf { it.left }.coerceIn(0f, screenW),
+                rects.minOf { it.top }.coerceIn(0f, screenH),
+                rects.maxOf { it.right }.coerceIn(0f, screenW),
+                rects.maxOf { it.bottom }.coerceIn(0f, screenH)
+            )
+            ctx.selectionMenu.show(
+                rectInRoot = local.translate(ctx.rootOffset()),
+                menuActions = SelectionMenuActions(
+                    selectedText = {
+                        val now = ctrl.selection
+                        buildOcrSelectionText(now.ocrChars, now.selStartChar, now.selEndChar)
+                    },
+                    onCopy = ctx.onCopySelection,
+                    onSelectAll = {
+                        val all = ctrl.selection.ocrChars
+                        if (all.isNotEmpty()) {
+                            updateCharRange(0, all.lastIndex)
+                            showCharSelectionMenu()
+                        }
+                    },
+                    onFindInDocument = ctx.onFindInDocument
+                )
+            )
+        }
+
+        fun extendSelectionTo(screenPos: Offset): Boolean {
+            val anchor = anchorRange ?: return false
+            val chars = ctrl.selection.ocrChars
+            val curBmp = ctrl.frame.activeBitmap
+            if (chars.isEmpty() || curBmp == null || curBmp.isRecycled) return false
+            val sel = ctrl.selection
+            val prefLine = chars.getOrNull(if (sel.selEndChar > anchor.last) sel.selEndChar else sel.selStartChar)?.lineIndex ?: -1
+            val idx = findCharIndexAt(
+                targetX = screenPos.x,
+                targetY = screenPos.y,
+                chars = chars,
+                rectResolver = { ch -> resolveCharScreenRect(ch, curBmp.width.toFloat(), curBmp.height.toFloat()) },
+                preferredLineIndex = prefLine
+            )
+            if (idx < 0) return false
+            val (newStart, newEnd) = if (idx < anchor.first) idx to anchor.last else anchor.first to maxOf(idx, anchor.last)
+            if (newStart == sel.selStartChar && newEnd == sel.selEndChar) return false
+            updateCharRange(newStart, newEnd)
+            return true
+        }
+
+        val longPressJob = ctx.coroutineScope.launch {
             delay(longPressTimeout)
-            val curBmp = cb.activeBitmap()
-            if (!panStarted && !pinchStarted && !isDraggingLeftHandle && !isDraggingRightHandle &&
-                !cb.flags.is3D && curBmp != null && !curBmp.isRecycled
+            val fr = ctrl.frame
+            val curBmp = fr.activeBitmap
+            if (panStarted || pinchStarted || isDraggingLeftHandle || isDraggingRightHandle ||
+                ctx.flags.is3D || curBmp == null || curBmp.isRecycled
             ) {
-                val placement = computeBitmapPlacement(curBmp)
-                val bmpX = (downScreenPos.x - placement[0]) / placement[4]
-                val bmpY = (downScreenPos.y - placement[1]) / placement[5]
+                return@launch
+            }
+            val placement = computeBitmapPlacement(curBmp)
+            val bmpX = (downScreenPos.x - placement[0]) / placement[4]
+            val bmpY = (downScreenPos.y - placement[1]) / placement[5]
 
-                if (cb.flags.isSpreadsheet) {
-                    val curOff = cb.offset()
-                    val cellRange = SpreadsheetCoordinateUtils.calculateCellRange(
-                        minX = bmpX, maxX = bmpX,
-                        minY = bmpY, maxY = bmpY,
-                        scale = cb.scale(), fontScaleMultiplier = 1f,
-                        offsetX = curOff.x, offsetY = curOff.y,
-                        viewportWidth = bufW, docWidth = gestureDocW,
-                        viewportHeight = bufH, docHeight = gestureDocH,
-                        customColWidthsPx = gestureColWidths,
-                        customRowHeightsPx = gestureRowHeights
-                    )
-                    cb.textToolbar.hide()
-                    cb.onUpdateSheetSel(cellRange.startRow, cellRange.startCol, cellRange.endRow, cellRange.endCol)
-                    cb.onUpdateDragPoint(downScreenPos, downScreenPos)
-                    isLongPressActive = true
-                    cb.haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                } else if (!cb.session.isCopyRestricted) {
-                    var curChars = cb.ocrChars()
-                    val rawNative = cb.rawNativePageText()
-                    if (curChars.isEmpty() && rawNative.isNotBlank()) {
-                        val (fbLines, fbChars) = buildFallbackCharsFromPageText(
-                            rawPageText = rawNative,
-                            bmpWidth = curBmp.width,
-                            bmpHeight = curBmp.height,
-                            isHexLayout = cb.flags.isHexSession,
-                            docWidth = gestureDocW,
-                            docHeight = gestureDocH,
-                            zoomPermille = cb.renderedZoomPermille(),
-                            tileX = cb.renderedTileX(),
-                            tileY = cb.renderedTileY()
-                        )
-                        cb.onUpdateOcr(fbLines, fbChars)
-                        curChars = fbChars
-                    }
-                    if (curChars.isEmpty() && !curBmp.isRecycled) {
-                        val snapCopy = try { curBmp.copy(Bitmap.Config.ARGB_8888, false) } catch (_: Throwable) { null }
-                        if (snapCopy != null) {
-                            val snapZ = cb.renderedZoomPermille()
-                            val snapTX = cb.renderedTileX()
-                            val snapTY = cb.renderedTileY()
-                            val payload = withContext(cb.ocrDispatcher) {
-                                try {
-                                    PaddleOcrManager.recognize(
-                                        bitmap = snapCopy,
-                                        pageTextHint = rawNative,
-                                        zoomPermille = snapZ,
-                                        tileX = snapTX,
-                                        tileY = snapTY,
-                                        docWidth = gestureDocW,
-                                        docHeight = gestureDocH,
-                                        preferredLanguageCode = cb.activeLangCode()
-                                    )
-                                } finally {
-                                    if (!snapCopy.isRecycled) snapCopy.recycle()
-                                }
-                            }
-                            if (payload.chars.isNotEmpty()) {
-                                val snapPageBounds = computeDocumentPageBoundsOnBuffer(
-                                    bufWidth = curBmp.width.toFloat(),
-                                    bufHeight = curBmp.height.toFloat(),
-                                    docWidth = gestureDocW,
-                                    docHeight = gestureDocH,
-                                    zoomPermille = snapZ,
-                                    tileX = snapTX,
-                                    tileY = snapTY,
-                                    isHexLayout = false
-                                )
-                                val lList = payload.lines.map {
-                                    val rf = RectF(it.rect)
-                                    RecognizedLineUi(it.text, it.rect, normalizeRectToPage(rf, snapPageBounds))
-                                }
-                                val cList = payload.chars.map {
-                                    val rf = RectF(it.rect)
-                                    RecognizedCharUi(it.text, it.lineIndex, rf, normalizeRectToPage(rf, snapPageBounds))
-                                }
-                                cb.onUpdateOcr(lList, cList)
-                                curChars = cList
-                            }
-                        }
-                    }
-                    if (curChars.isNotEmpty()) {
-                        val maxHitDist = maxOf(screenW, screenH) * 0.25f
-                        val startIdx = findCharIndexAt(
-                            targetX = downScreenPos.x,
-                            targetY = downScreenPos.y,
-                            chars = curChars,
-                            rectResolver = { ch -> resolveCharScreenRect(ch, curBmp.width.toFloat(), curBmp.height.toFloat()) },
-                            maxDistance = maxHitDist
-                        )
-                        if (startIdx >= 0) {
-                            val wordRange = findWordRangeAt(startIdx, curChars)
-                            cb.textToolbar.hide()
-                            cb.onUpdateCharSel(wordRange.first, wordRange.last)
-                            cb.onUpdateDragPoint(downScreenPos, downScreenPos)
-                            isLongPressActive = true
-                            cb.haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+            if (ctx.flags.isSpreadsheet) {
+                val tr = ctrl.transform
+                val cellRange = SpreadsheetCoordinateUtils.calculateCellRange(
+                    minX = bmpX, maxX = bmpX,
+                    minY = bmpY, maxY = bmpY,
+                    scale = tr.scale, fontScaleMultiplier = 1f,
+                    offsetX = tr.offset.x, offsetY = tr.offset.y,
+                    viewportWidth = bufW, docWidth = gestureDocW,
+                    viewportHeight = bufH, docHeight = gestureDocH,
+                    customColWidthsPx = gestureColWidths,
+                    customRowHeightsPx = gestureRowHeights
+                )
+                ctx.selectionMenu.hide()
+                updateSheetRange(cellRange.startRow, cellRange.startCol, cellRange.endRow, cellRange.endCol)
+                setDragPoints(downScreenPos, downScreenPos)
+                isLongPressActive = true
+                ctx.haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                return@launch
+            }
+            if (ctx.session.isCopyRestricted) return@launch
 
-                            val selectedChars = curChars.subList(wordRange.first, wordRange.last + 1)
-                            val screenRects = selectedChars.map {
-                                resolveCharScreenRect(it, curBmp.width.toFloat(), curBmp.height.toFloat())
-                            }
-                            val selectionRectOnScreen = Rect(
-                                screenRects.minOf { it.left }.coerceIn(0f, screenW),
-                                (screenRects.minOf { it.top } - 40f).coerceIn(10f, screenH),
-                                screenRects.maxOf { it.right }.coerceIn(0f, screenW),
-                                screenRects.maxOf { it.bottom }.coerceIn(10f, screenH)
-                            )
+            isLongPressActive = true
+            ctx.selectionMenu.hide()
+            ctx.haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+            setDragPoints(downScreenPos, downScreenPos)
 
-                            cb.textToolbar.showMenu(
-                                rect = selectionRectOnScreen,
-                                onCopyRequested = cb.onCopySelection,
-                                onSelectAllRequested = {
-                                    val cChars = cb.ocrChars()
-                                    if (cChars.isNotEmpty()) {
-                                        cb.onUpdateCharSel(0, cChars.lastIndex)
-                                    }
-                                },
-                                onCutRequested = null,
-                                onPasteRequested = null
-                            )
-                        }
-                    }
-                }
+            val chars = acquireCharsForLongPress(curBmp, fr, bmpX, bmpY, gestureDocW, gestureDocH)
+            val liveBmp = ctrl.frame.activeBitmap
+            if (chars.isEmpty() || liveBmp == null || liveBmp.isRecycled) {
+                if (gestureEnded) setDragPoints(null, null)
+                return@launch
+            }
+            val maxHitDist = maxOf(screenW, screenH) * 0.25f
+            val startIdx = findCharIndexAt(
+                targetX = downScreenPos.x,
+                targetY = downScreenPos.y,
+                chars = chars,
+                rectResolver = { ch -> resolveCharScreenRect(ch, liveBmp.width.toFloat(), liveBmp.height.toFloat()) },
+                maxDistance = maxHitDist
+            )
+            if (startIdx < 0) return@launch
+            val wordRange = findWordRangeAt(startIdx, chars)
+            anchorRange = wordRange
+            updateCharRange(wordRange.first, wordRange.last)
+            if ((latestScreenPos - downScreenPos).getDistance() > touchSlop) {
+                extendSelectionTo(latestScreenPos)
+            }
+            if (gestureEnded) {
+                showCharSelectionMenu()
             }
         }
 
@@ -435,46 +564,47 @@ internal fun Modifier.viewerBitmapGestureInput(
                 isLongPressActive = false
                 isDraggingLeftHandle = false
                 isDraggingRightHandle = false
-                cb.onUpdateDragPoint(null, null)
+                setDragPoints(null, null)
             }
 
-            val curBmp = cb.activeBitmap()
-            charsNow = cb.ocrChars()
+            val curBmp = ctrl.frame.activeBitmap
+            val selSnap = ctrl.selection
+            charsNow = selSnap.ocrChars
 
             if (isDraggingLeftHandle || isDraggingRightHandle) {
                 curChange.consume()
-                cb.onUpdateDragPoint(curScreenPos, curScreenPos)
+                setDragPoints(curScreenPos, curScreenPos)
                 if (curBmp != null && !curBmp.isRecycled) {
                     val placement = computeBitmapPlacement(curBmp)
                     val bmpX = (curScreenPos.x - placement[0]) / placement[4]
                     val bmpY = (curScreenPos.y - placement[1]) / placement[5]
 
-                    if (cb.flags.isSpreadsheet) {
-                        val curOff = cb.offset()
+                    if (ctx.flags.isSpreadsheet) {
+                        val tr = ctrl.transform
                         val cellRange = SpreadsheetCoordinateUtils.calculateCellRange(
                             minX = bmpX, maxX = bmpX,
                             minY = bmpY, maxY = bmpY,
-                            scale = cb.scale(), fontScaleMultiplier = 1f,
-                            offsetX = curOff.x, offsetY = curOff.y,
+                            scale = tr.scale, fontScaleMultiplier = 1f,
+                            offsetX = tr.offset.x, offsetY = tr.offset.y,
                             viewportWidth = bufW, docWidth = gestureDocW,
                             viewportHeight = bufH, docHeight = gestureDocH,
                             customColWidthsPx = gestureColWidths,
                             customRowHeightsPx = gestureRowHeights
                         )
                         if (isDraggingLeftHandle) {
-                            if (cellRange.startRow != cb.sheetSelStartRow() || cellRange.startCol != cb.sheetSelStartCol()) {
-                                cb.onUpdateSheetSel(cellRange.startRow, cellRange.startCol, cb.sheetSelEndRow(), cb.sheetSelEndCol())
-                                cb.haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            if (cellRange.startRow != selSnap.sheetSelStartRow || cellRange.startCol != selSnap.sheetSelStartCol) {
+                                updateSheetRange(cellRange.startRow, cellRange.startCol, selSnap.sheetSelEndRow, selSnap.sheetSelEndCol)
+                                ctx.haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             }
                         } else {
-                            if (cellRange.endRow != cb.sheetSelEndRow() || cellRange.endCol != cb.sheetSelEndCol()) {
-                                cb.onUpdateSheetSel(cb.sheetSelStartRow(), cb.sheetSelStartCol(), cellRange.endRow, cellRange.endCol)
-                                cb.haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            if (cellRange.endRow != selSnap.sheetSelEndRow || cellRange.endCol != selSnap.sheetSelEndCol) {
+                                updateSheetRange(selSnap.sheetSelStartRow, selSnap.sheetSelStartCol, cellRange.endRow, cellRange.endCol)
+                                ctx.haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             }
                         }
                     } else if (charsNow.isNotEmpty()) {
-                        val sNow = cb.selStartChar()
-                        val eNow = cb.selEndChar()
+                        val sNow = selSnap.selStartChar
+                        val eNow = selSnap.selEndChar
                         val activeIdx = if (isDraggingLeftHandle) sNow else eNow
                         val prefLine = charsNow.getOrNull(activeIdx)?.lineIndex ?: -1
                         val newCharIdx = findCharIndexAt(
@@ -488,21 +618,21 @@ internal fun Modifier.viewerBitmapGestureInput(
                         if (newCharIdx >= 0) {
                             if (isDraggingLeftHandle) {
                                 if (newCharIdx > eNow) {
-                                    cb.onUpdateCharSel(eNow, newCharIdx)
+                                    updateCharRange(eNow, newCharIdx)
                                     isDraggingLeftHandle = false
                                     isDraggingRightHandle = true
                                 } else if (newCharIdx != sNow) {
-                                    cb.onUpdateCharSel(newCharIdx, eNow)
-                                    cb.haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    updateCharRange(newCharIdx, eNow)
+                                    ctx.haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 }
                             } else {
                                 if (newCharIdx < sNow) {
-                                    cb.onUpdateCharSel(newCharIdx, sNow)
+                                    updateCharRange(newCharIdx, sNow)
                                     isDraggingRightHandle = false
                                     isDraggingLeftHandle = true
                                 } else if (newCharIdx != eNow) {
-                                    cb.onUpdateCharSel(sNow, newCharIdx)
-                                    cb.haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    updateCharRange(sNow, newCharIdx)
+                                    ctx.haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 }
                             }
                         }
@@ -510,43 +640,34 @@ internal fun Modifier.viewerBitmapGestureInput(
                 }
             } else if (isLongPressActive) {
                 curChange.consume()
-                cb.onUpdateDragPoint(curScreenPos, curScreenPos)
-                if ((curScreenPos - downScreenPos).getDistance() > touchSlop &&
+                latestScreenPos = curScreenPos
+                setDragPoints(curScreenPos, curScreenPos)
+                if (!ctx.flags.isSpreadsheet) {
+                    if ((curScreenPos - downScreenPos).getDistance() > touchSlop && extendSelectionTo(curScreenPos)) {
+                        ctx.haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    }
+                } else if ((curScreenPos - downScreenPos).getDistance() > touchSlop &&
                     curBmp != null && !curBmp.isRecycled
                 ) {
                     val placement = computeBitmapPlacement(curBmp)
                     val bmpX = (curScreenPos.x - placement[0]) / placement[4]
                     val bmpY = (curScreenPos.y - placement[1]) / placement[5]
 
-                    if (cb.flags.isSpreadsheet) {
-                        val curOff = cb.offset()
+                    if (ctx.flags.isSpreadsheet) {
+                        val tr = ctrl.transform
                         val cellRange = SpreadsheetCoordinateUtils.calculateCellRange(
                             minX = bmpX, maxX = bmpX,
                             minY = bmpY, maxY = bmpY,
-                            scale = cb.scale(), fontScaleMultiplier = 1f,
-                            offsetX = curOff.x, offsetY = curOff.y,
+                            scale = tr.scale, fontScaleMultiplier = 1f,
+                            offsetX = tr.offset.x, offsetY = tr.offset.y,
                             viewportWidth = bufW, docWidth = gestureDocW,
                             viewportHeight = bufH, docHeight = gestureDocH,
                             customColWidthsPx = gestureColWidths,
                             customRowHeightsPx = gestureRowHeights
                         )
-                        if (cellRange.endRow != cb.sheetSelEndRow() || cellRange.endCol != cb.sheetSelEndCol()) {
-                            cb.onUpdateSheetSel(cb.sheetSelStartRow(), cb.sheetSelStartCol(), cellRange.endRow, cellRange.endCol)
-                            cb.haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        }
-                    } else if (charsNow.isNotEmpty()) {
-                        val eNow = cb.selEndChar()
-                        val prefLine = charsNow.getOrNull(eNow)?.lineIndex ?: -1
-                        val curIdx = findCharIndexAt(
-                            targetX = curScreenPos.x,
-                            targetY = curScreenPos.y,
-                            chars = charsNow,
-                            rectResolver = { ch -> resolveCharScreenRect(ch, curBmp.width.toFloat(), curBmp.height.toFloat()) },
-                            preferredLineIndex = prefLine
-                        )
-                        if (curIdx >= 0 && curIdx != eNow) {
-                            cb.onUpdateCharSel(cb.selStartChar(), curIdx)
-                            cb.haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        if (cellRange.endRow != selSnap.sheetSelEndRow || cellRange.endCol != selSnap.sheetSelEndCol) {
+                            updateSheetRange(selSnap.sheetSelStartRow, selSnap.sheetSelStartCol, cellRange.endRow, cellRange.endCol)
+                            ctx.haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         }
                     }
                 }
@@ -560,21 +681,24 @@ internal fun Modifier.viewerBitmapGestureInput(
                 if (zoomChange != 1f || totalPanDist > touchSlop) {
                     panStarted = true
                     longPressJob.cancel()
-                    cb.textToolbar.hide()
+                    ctx.selectionMenu.hide()
                 }
 
                 if (panStarted) {
-                    if (cb.flags.is3D) {
-                        val newYaw = (cb.yaw() + panChange.x * 0.45f) % 360f
-                        val newPitch = (cb.pitch() - panChange.y * 0.45f).coerceIn(-89f, 89f)
-                        cb.onUpdate3dAngles(newYaw, newPitch)
-                        cb.onScaleChange((cb.scale() * zoomChange).coerceIn(0.2f, 8f))
+                    if (ctx.flags.is3D) {
+                        ctrl.updateOrbit3d { orb ->
+                            orb.copy(
+                                yaw = (orb.yaw + panChange.x * 0.45f) % 360f,
+                                pitch = (orb.pitch - panChange.y * 0.45f).coerceIn(-89f, 89f)
+                            )
+                        }
+                        ctrl.updateTransform { tr -> tr.copy(scale = (tr.scale * zoomChange).coerceIn(0.2f, 8f)) }
                     } else {
-                        val oldScale = cb.scale()
-                        val minAllowedScale = if (cb.flags.isGraphicSession) 0.78f else 1f
-                        val maxAllowedScale = if (cb.flags.isSpreadsheet) 4f else 8f
+                        val tr = ctrl.transform
+                        val oldScale = tr.scale
+                        val minAllowedScale = if (ctx.flags.isGraphicSession) 0.78f else 1f
+                        val maxAllowedScale = if (ctx.flags.isSpreadsheet) 4f else 8f
                         val nextScale = (oldScale * zoomChange).coerceIn(minAllowedScale, maxAllowedScale)
-                        cb.onScaleChange(nextScale)
                         val centroidScreen = event.calculateCentroid(useCurrent = false)
                         val centroidBuf = if (centroidScreen != Offset.Unspecified) {
                             Offset(centroidScreen.x * screenToBufX, centroidScreen.y * screenToBufY)
@@ -583,26 +707,25 @@ internal fun Modifier.viewerBitmapGestureInput(
                         }
                         val panChangeBuf = Offset(panChange.x * screenToBufX, panChange.y * screenToBufY)
                         val anchoredRawOffset = calculateCentroidAnchoredOffset(
-                            currentOffset = cb.offset(),
+                            currentOffset = tr.offset,
                             panChange = panChangeBuf,
                             oldScale = oldScale,
                             newScale = nextScale,
                             centroid = centroidBuf,
                             viewportCenter = viewportCenterBuf,
-                            isSpreadsheet = cb.flags.isTableBoundedLayout
+                            isSpreadsheet = ctx.flags.isTableBoundedLayout
                         )
-                        cb.onOffsetChange(
-                            clampCanvasOffset(
-                                rawOffset = anchoredRawOffset,
-                                scale = nextScale,
-                                isSpreadsheet = cb.flags.isTableBoundedLayout,
-                                isHorizontalLayout = cb.flags.isHorizontalLayout,
-                                docWidth = gestureDocW,
-                                docHeight = gestureDocH,
-                                viewportWidth = bufW,
-                                viewportHeight = bufH
-                            )
+                        val clampedOffset = clampCanvasOffset(
+                            rawOffset = anchoredRawOffset,
+                            scale = nextScale,
+                            isSpreadsheet = ctx.flags.isTableBoundedLayout,
+                            isHorizontalLayout = ctx.flags.isHorizontalLayout,
+                            docWidth = gestureDocW,
+                            docHeight = gestureDocH,
+                            viewportWidth = bufW,
+                            viewportHeight = bufH
                         )
+                        ctrl.updateTransform { it.copy(scale = nextScale, offset = clampedOffset) }
                     }
 
                     event.changes.forEach { change ->
@@ -615,148 +738,135 @@ internal fun Modifier.viewerBitmapGestureInput(
             }
         } while (event.changes.any { it.pressed })
 
-        cb.onSetGestureActive(false)
-        longPressJob.cancel()
-        cb.onUpdateDragPoint(null, null)
-        if (!cb.flags.is3D && cb.scale() < 1.0f) {
-            cb.onScaleChange(1.0f)
-            cb.onOffsetChange(Offset.Zero)
+        gestureEnded = true
+        if (!isLongPressActive || ctx.flags.isSpreadsheet) {
+            longPressJob.cancel()
+        }
+        setDragPoints(null, null)
+        ctrl.updateTransform { tr ->
+            if (!ctx.flags.is3D && tr.scale < 1.0f) {
+                tr.copy(isGestureActive = false, scale = 1.0f, offset = Offset.Zero)
+            } else {
+                tr.copy(isGestureActive = false)
+            }
         }
 
-        val curBmp = cb.activeBitmap()
-        val curChars = cb.ocrChars()
+        val endBmp = ctrl.frame.activeBitmap
+        val endSel = ctrl.selection
+        val curChars = endSel.ocrChars
 
         if (isDraggingLeftHandle || isDraggingRightHandle || isLongPressActive) {
-            if (cb.flags.isSpreadsheet && cb.sheetSelStartRow() >= 0 && cb.sheetSelStartCol() >= 0) {
-                val r0 = minOf(cb.sheetSelStartRow(), cb.sheetSelEndRow()).coerceAtLeast(0)
-                val c0 = minOf(cb.sheetSelStartCol(), cb.sheetSelEndCol()).coerceAtLeast(0)
-                val r1 = maxOf(cb.sheetSelStartRow(), cb.sheetSelEndRow()).coerceAtLeast(r0)
-                val c1 = maxOf(cb.sheetSelStartCol(), cb.sheetSelEndCol()).coerceAtLeast(c0)
-                cb.onUpdateSheetSel(r0, c0, r1, c1)
-                cb.textToolbar.hide()
-            } else if (!cb.session.isCopyRestricted && cb.selStartChar() >= 0 && cb.selEndChar() >= 0 &&
-                curChars.isNotEmpty() && curBmp != null && !curBmp.isRecycled
+            if (ctx.flags.isSpreadsheet && endSel.sheetSelStartRow >= 0 && endSel.sheetSelStartCol >= 0) {
+                val r0 = minOf(endSel.sheetSelStartRow, endSel.sheetSelEndRow).coerceAtLeast(0)
+                val c0 = minOf(endSel.sheetSelStartCol, endSel.sheetSelEndCol).coerceAtLeast(0)
+                val r1 = maxOf(endSel.sheetSelStartRow, endSel.sheetSelEndRow).coerceAtLeast(r0)
+                val c1 = maxOf(endSel.sheetSelStartCol, endSel.sheetSelEndCol).coerceAtLeast(c0)
+                updateSheetRange(r0, c0, r1, c1)
+                ctx.selectionMenu.hide()
+            } else if (!ctx.session.isCopyRestricted && endSel.selStartChar >= 0 && endSel.selEndChar >= 0 &&
+                curChars.isNotEmpty() && endBmp != null && !endBmp.isRecycled
             ) {
-                val minC = minOf(cb.selStartChar(), cb.selEndChar()).coerceIn(0, curChars.size - 1)
-                val maxC = maxOf(cb.selStartChar(), cb.selEndChar()).coerceIn(0, curChars.size - 1)
-                cb.onUpdateCharSel(minC, maxC)
-                val selectedChars = curChars.subList(minC, maxC + 1)
-                val screenRects = selectedChars.map {
-                    resolveCharScreenRect(it, curBmp.width.toFloat(), curBmp.height.toFloat())
-                }
-                val selectionRectOnScreen = Rect(
-                    screenRects.minOf { it.left }.coerceIn(0f, screenW),
-                    (screenRects.minOf { it.top } - 40f).coerceIn(10f, screenH),
-                    screenRects.maxOf { it.right }.coerceIn(0f, screenW),
-                    screenRects.maxOf { it.bottom }.coerceIn(10f, screenH)
-                )
-
-                cb.textToolbar.showMenu(
-                    rect = selectionRectOnScreen,
-                    onCopyRequested = cb.onCopySelection,
-                    onSelectAllRequested = {
-                        val cChars = cb.ocrChars()
-                        if (cChars.isNotEmpty()) {
-                            cb.onUpdateCharSel(0, cChars.lastIndex)
-                        }
-                    },
-                    onCutRequested = null,
-                    onPasteRequested = null
-                )
+                val minC = minOf(endSel.selStartChar, endSel.selEndChar).coerceIn(0, curChars.size - 1)
+                val maxC = maxOf(endSel.selStartChar, endSel.selEndChar).coerceIn(0, curChars.size - 1)
+                updateCharRange(minC, maxC)
+                showCharSelectionMenu()
             }
         } else if (!panStarted && !pinchStarted) {
-            cb.focusManager.clearFocus()
+            ctx.focusManager.clearFocus()
             val nowMs = System.currentTimeMillis()
             if (!hadPreviousCharSelection && !hadPreviousSheetSelection &&
-                nowMs - cb.lastTapTimeMs() in 40L..320L &&
-                (downScreenPos - cb.lastTapPosition()).getDistance() < 48.dp.toPx()
+                nowMs - endSel.lastTapTimeMs in 40L..320L &&
+                (downScreenPos - endSel.lastTapPosition).getDistance() < 48.dp.toPx()
             ) {
-                val oldScale = cb.scale()
-                val targetScale = if (oldScale > 1.15f) 1.0f else if (cb.flags.isTableBoundedLayout) 2.0f else 2.5f
-                cb.onScaleChange(targetScale)
-                if (targetScale <= 1.02f && !cb.flags.isTableBoundedLayout) {
-                    cb.onOffsetChange(Offset.Zero)
+                val tr = ctrl.transform
+                val oldScale = tr.scale
+                val targetScale = if (oldScale > 1.15f) 1.0f else if (ctx.flags.isTableBoundedLayout) 2.0f else 2.5f
+                val targetOffset = if (targetScale <= 1.02f && !ctx.flags.isTableBoundedLayout) {
+                    Offset.Zero
                 } else {
                     val tapBuf = Offset(downScreenPos.x * screenToBufX, downScreenPos.y * screenToBufY)
                     val rawAnchored = calculateCentroidAnchoredOffset(
-                        currentOffset = cb.offset(),
+                        currentOffset = tr.offset,
                         panChange = Offset.Zero,
                         oldScale = oldScale,
                         newScale = targetScale,
                         centroid = tapBuf,
                         viewportCenter = viewportCenterBuf,
-                        isSpreadsheet = cb.flags.isTableBoundedLayout
+                        isSpreadsheet = ctx.flags.isTableBoundedLayout
                     )
-                    cb.onOffsetChange(
-                        clampCanvasOffset(
-                            rawOffset = rawAnchored,
-                            scale = targetScale,
-                            isSpreadsheet = cb.flags.isTableBoundedLayout,
-                            isHorizontalLayout = cb.flags.isHorizontalLayout,
-                            docWidth = gestureDocW,
-                            docHeight = gestureDocH,
-                            viewportWidth = bufW,
-                            viewportHeight = bufH
-                        )
+                    clampCanvasOffset(
+                        rawOffset = rawAnchored,
+                        scale = targetScale,
+                        isSpreadsheet = ctx.flags.isTableBoundedLayout,
+                        isHorizontalLayout = ctx.flags.isHorizontalLayout,
+                        docWidth = gestureDocW,
+                        docHeight = gestureDocH,
+                        viewportWidth = bufW,
+                        viewportHeight = bufH
                     )
                 }
-                cb.onUpdateLastTap(0L, downScreenPos)
+                ctrl.updateTransform { it.copy(scale = targetScale, offset = targetOffset) }
+                ctrl.updateSelection { it.copy(lastTapTimeMs = 0L, lastTapPosition = downScreenPos) }
             } else {
-                cb.onUpdateLastTap(nowMs, downScreenPos)
-                if (hadPreviousCharSelection || hadPreviousSheetSelection || cb.selStartChar() >= 0 || cb.sheetSelStartRow() >= 0) {
-                    cb.onClearAllSelections()
+                ctrl.updateSelection { it.copy(lastTapTimeMs = nowMs, lastTapPosition = downScreenPos) }
+                if (hadPreviousCharSelection || hadPreviousSheetSelection || endSel.selStartChar >= 0 || endSel.sheetSelStartRow >= 0) {
+                    ctrl.clearSelectionFields()
+                    ctx.selectionMenu.hide()
                 }
-                if (cb.isSearchDropdownExpanded()) {
-                    cb.onDismissSearchDropdown()
+                if (ctrl.search.isDropdownExpanded) {
+                    ctrl.updateSearch { it.copy(isDropdownExpanded = false) }
                 }
             }
-        } else if (panStarted && !cb.flags.is3D) {
+        } else if (panStarted && !ctx.flags.is3D) {
             val swipeThreshold = 85f
-            val curPage = cb.currentPage()
-            val totPages = cb.totalPages()
-            if (!pinchStarted && totPages > 1 && cb.scale() <= 1.02f && !cb.flags.isTableBoundedLayout) {
+            val tr = ctrl.transform
+            val curPage = tr.currentPage
+            val totPages = tr.totalPages
+            if (!pinchStarted && totPages > 1 && tr.scale <= 1.02f && !ctx.flags.isTableBoundedLayout) {
                 when {
-                    cb.flags.isPresentation -> {
+                    ctx.flags.isPresentation -> {
                         if (accPanX < -swipeThreshold && curPage < totPages - 1) {
-                            cb.onNavigateToPage(curPage + 1)
+                            ctx.onNavigateToPage(curPage + 1)
                         } else if (accPanX > swipeThreshold && curPage > 0) {
-                            cb.onNavigateToPage(curPage - 1)
+                            ctx.onNavigateToPage(curPage - 1)
                         }
                     }
                     else -> {
                         if ((accPanY < -swipeThreshold || accPanX < -swipeThreshold * 1.15f) && curPage < totPages - 1) {
-                            cb.onNavigateToPage(curPage + 1)
+                            ctx.onNavigateToPage(curPage + 1)
                         } else if ((accPanY > swipeThreshold || accPanX > swipeThreshold * 1.15f) && curPage > 0) {
-                            cb.onNavigateToPage(curPage - 1)
+                            ctx.onNavigateToPage(curPage - 1)
                         }
                     }
                 }
             }
 
-            if (cb.scale() > 1.02f || cb.flags.isTableBoundedLayout) {
+            if (tr.scale > 1.02f || ctx.flags.isTableBoundedLayout) {
                 val v: Velocity = velocityTracker.calculateVelocity()
                 val initialVel = Offset(v.x * screenToBufX, v.y * screenToBufY)
                 if (initialVel.getDistance() > 250f) {
-                    cb.coroutineScope.launch {
-                        cb.flingAnimatable.snapTo(cb.offset())
-                        cb.flingAnimatable.animateDecay(initialVel, decay) {
-                            cb.onOffsetChange(
-                                clampCanvasOffset(
-                                    rawOffset = value,
-                                    scale = cb.scale(),
-                                    isSpreadsheet = cb.flags.isTableBoundedLayout,
-                                    isHorizontalLayout = cb.flags.isHorizontalLayout,
-                                    docWidth = gestureDocW,
-                                    docHeight = gestureDocH,
-                                    viewportWidth = bufW,
-                                    viewportHeight = bufH
+                    ctx.coroutineScope.launch {
+                        ctx.flingAnimatable.snapTo(ctrl.transform.offset)
+                        ctx.flingAnimatable.animateDecay(initialVel, decay) {
+                            ctrl.updateTransform { curTr ->
+                                curTr.copy(
+                                    offset = clampCanvasOffset(
+                                        rawOffset = value,
+                                        scale = curTr.scale,
+                                        isSpreadsheet = ctx.flags.isTableBoundedLayout,
+                                        isHorizontalLayout = ctx.flags.isHorizontalLayout,
+                                        docWidth = gestureDocW,
+                                        docHeight = gestureDocH,
+                                        viewportWidth = bufW,
+                                        viewportHeight = bufH
+                                    )
                                 )
-                            )
+                            }
                         }
                     }
                 }
             } else {
-                cb.onOffsetChange(Offset.Zero)
+                ctrl.updateTransform { it.copy(offset = Offset.Zero) }
             }
         }
     }

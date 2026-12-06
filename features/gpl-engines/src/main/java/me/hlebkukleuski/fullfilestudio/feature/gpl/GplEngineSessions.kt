@@ -38,7 +38,6 @@ import me.hlebkukleuski.fullfilestudio.core.document.EmbeddedImageScanner
 import me.hlebkukleuski.fullfilestudio.core.document.resolveStreamDescriptorSize
 import me.hlebkukleuski.fullfilestudio.core.document.stripMobiHtmlToRichText
 import me.hlebkukleuski.fullfilestudio.core.engine.DocumentSession
-import me.hlebkukleuski.fullfilestudio.core.engine.PackedTileKey
 import me.hlebkukleuski.fullfilestudio.core.security.CorruptedDataException
 import me.hlebkukleuski.fullfilestudio.core.security.ZeroCacheReadableSource
 import me.hlebkukleuski.fullfilestudio.feature.gpl.access.AccessByteSource
@@ -202,6 +201,39 @@ class DjvuDocumentSession(private val pfd: ParcelFileDescriptor) : DocumentSessi
 
     @Synchronized
     override fun renderTile(pageIndex: Int, tileX: Int, tileY: Int, zoomPermille: Int, bitmap: Bitmap) {
+        renderDjvuRegionInternal(pageIndex, tileX, tileY, bitmap.width.toFloat(), bitmap.height.toFloat(), zoomPermille, bitmap)
+    }
+
+    @Synchronized
+    override fun renderRegionTile(
+        pageIndex: Int,
+        tileCenterX: Int,
+        tileCenterY: Int,
+        referenceWidth: Int,
+        referenceHeight: Int,
+        zoomPermille: Int,
+        tileBitmap: Bitmap
+    ) {
+        renderDjvuRegionInternal(
+            pageIndex,
+            tileCenterX,
+            tileCenterY,
+            referenceWidth.toFloat(),
+            referenceHeight.toFloat(),
+            zoomPermille,
+            tileBitmap
+        )
+    }
+
+    private fun renderDjvuRegionInternal(
+        pageIndex: Int,
+        tileX: Int,
+        tileY: Int,
+        refWidth: Float,
+        refHeight: Float,
+        zoomPermille: Int,
+        bitmap: Bitmap
+    ) {
         if (isClosed) return
         bitmap.eraseColor(Color.TRANSPARENT)
         if (document == null) return
@@ -209,8 +241,8 @@ class DjvuDocumentSession(private val pfd: ParcelFileDescriptor) : DocumentSessi
         activeRenderedPageIdx = idx
         val i = info(idx) ?: return
         val (dw, dh) = displaySize(i)
-        val zoom = (zoomPermille / 1000f).coerceAtLeast(0.5f)
-        val total = minOf(bitmap.width.toFloat() / dw, bitmap.height.toFloat() / dh) * zoom
+        val zoom = (zoomPermille / 1000f).coerceIn(0.5f, 8.0f)
+        val total = minOf(refWidth.coerceAtLeast(1f) / dw, refHeight.coerceAtLeast(1f) / dh) * zoom
         val dx = (bitmap.width - dw * total) / 2f - tileX
         val dy = (bitmap.height - dh * total) / 2f - tileY
         val toBitmap = pageToDisplay(i).apply {
@@ -253,9 +285,6 @@ class DjvuDocumentSession(private val pfd: ParcelFileDescriptor) : DocumentSessi
         Canvas(bitmap).drawBitmap(composed, draw, bitmapPaint)
     }
 
-    override fun renderTile(key: PackedTileKey, bitmap: Bitmap) {
-        renderTile(key.zoom, key.x, key.y, 1000, bitmap)
-    }
 
     @Synchronized
     override fun search(query: String, startPage: Int): Long {
@@ -385,7 +414,7 @@ class PalmDocMobiSession(
         } else {
             cleanIdx
         }
-        val zoom = (zoomPermille / 1000f).coerceIn(0.5f, 5f)
+        val zoom = (zoomPermille / 1000f).coerceIn(0.5f, 8.0f)
         val canvas = Canvas(bitmap)
 
         EbookTextSession.renderRichDocumentPageToCanvas(
@@ -403,9 +432,6 @@ class PalmDocMobiSession(
         )
     }
 
-    override fun renderTile(key: PackedTileKey, bitmap: Bitmap) {
-        renderTile(key.zoom, key.x, key.y, 1000, bitmap)
-    }
 
     @Synchronized
     override fun search(query: String, startPage: Int): Long {

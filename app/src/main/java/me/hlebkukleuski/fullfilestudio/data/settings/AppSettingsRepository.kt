@@ -19,6 +19,7 @@ package me.hlebkukleuski.fullfilestudio.data.settings
 
 import android.content.Context
 import androidx.compose.runtime.Stable
+import androidx.core.content.edit
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -108,27 +109,27 @@ class AppSettingsManager(context: Context) {
     val isInitialLanguageChosen: StateFlow<Boolean> = _isInitialLanguageChosen.asStateFlow()
 
     fun setLanguage(lang: AppLanguage) {
-        prefs.edit().putString("app_language", lang.code).apply()
+        prefs.edit { putString("app_language", lang.code) }
         _language.value = lang
     }
 
     fun confirmInitialLanguageSelection() {
-        prefs.edit().putBoolean("initial_language_chosen", true).apply()
+        prefs.edit { putBoolean("initial_language_chosen", true) }
         _isInitialLanguageChosen.value = true
     }
 
     fun setThemeMode(mode: AppThemeMode) {
-        prefs.edit().putString("app_theme_mode", mode.id).apply()
+        prefs.edit { putString("app_theme_mode", mode.id) }
         _themeMode.value = mode
     }
 
     fun setFrameRateMode(mode: AppFrameRateMode) {
-        prefs.edit().putString("app_frame_rate_mode", mode.id).apply()
+        prefs.edit { putString("app_frame_rate_mode", mode.id) }
         _frameRateMode.value = mode
     }
 
     fun setAudioQualityMode(mode: AppAudioQualityMode) {
-        prefs.edit().putString("app_audio_quality_mode", mode.id).apply()
+        prefs.edit { putString("app_audio_quality_mode", mode.id) }
         _audioQualityMode.value = mode
     }
 }

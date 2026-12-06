@@ -33,7 +33,7 @@ import javax.crypto.Cipher
 import javax.crypto.Mac
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
-import javax.xml.parsers.DocumentBuilderFactory
+import me.hlebkukleuski.fullfilestudio.core.security.XmlSecurity
 import org.w3c.dom.Document
 import org.w3c.dom.Element
 
@@ -218,20 +218,7 @@ object OfficeCrypto {
 
     private fun parseSafeXml(xmlBytes: ByteArray): Document? {
         return try {
-            val preview = String(xmlBytes, 0, minOf(xmlBytes.size, 65536), Charsets.UTF_8).lowercase(java.util.Locale.ROOT)
-            if (preview.contains("<!doctype") || preview.contains("<!entity")) {
-                return null
-            }
-            val dbf = DocumentBuilderFactory.newInstance()
-            dbf.isNamespaceAware = true
-            try { dbf.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) } catch (_: Throwable) {}
-            try { dbf.setFeature("http://xml.org/sax/features/external-general-entities", false) } catch (_: Throwable) {}
-            try { dbf.setFeature("http://xml.org/sax/features/external-parameter-entities", false) } catch (_: Throwable) {}
-            try { dbf.isXIncludeAware = false } catch (_: Throwable) {}
-            try { dbf.isExpandEntityReferences = false } catch (_: Throwable) {}
-            val builder = dbf.newDocumentBuilder()
-            builder.setEntityResolver { _, _ -> org.xml.sax.InputSource(java.io.StringReader("")) }
-            builder.parse(ByteArrayInputStream(xmlBytes))
+            XmlSecurity.parseSecureDom(xmlBytes, namespaceAware = true)
         } catch (_: Throwable) {
             null
         }

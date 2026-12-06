@@ -17,6 +17,12 @@
 
 package me.hlebkukleuski.fullfilestudio.ui.settings
 
+import me.hlebkukleuski.fullfilestudio.data.support.SupportStateRepository
+import me.hlebkukleuski.fullfilestudio.ui.support.EliteHatBadge
+import me.hlebkukleuski.fullfilestudio.ui.support.SupportColorsToggleRow
+import me.hlebkukleuski.fullfilestudio.ui.components.AdaptiveButtonLabel
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -27,13 +33,18 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -45,7 +56,9 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalDrawerSheet
+import me.hlebkukleuski.fullfilestudio.ui.icons.AppIcons
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -53,6 +66,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -65,6 +79,7 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -76,6 +91,8 @@ import me.hlebkukleuski.fullfilestudio.data.settings.AppFrameRateMode
 import me.hlebkukleuski.fullfilestudio.data.settings.AppLanguage
 import me.hlebkukleuski.fullfilestudio.data.settings.AppSettingsManager
 import me.hlebkukleuski.fullfilestudio.data.settings.AppThemeMode
+import me.hlebkukleuski.fullfilestudio.support.AppSupportGateway
+import me.hlebkukleuski.fullfilestudio.ui.support.DrawerSupportSection
 import me.hlebkukleuski.fullfilestudio.ui.theme.LocalAppPalette
 import me.hlebkukleuski.fullfilestudio.ui.theme.LocalAppStrings
 
@@ -109,20 +126,25 @@ fun ThemeDropdownSelector(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                    .height(52.dp)
+                    .padding(horizontal = 14.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
+                AdaptiveButtonLabel(
                     text = modeLabel(currentMode),
                     color = palette.primaryText,
+                    maxFontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold,
-                    fontSize = 15.sp
+                    textAlign = TextAlign.Start,
+                    modifier = Modifier.weight(1f)
                 )
-                Text(
-                    text = "▼",
-                    color = palette.accent,
-                    fontSize = 12.sp
+                Spacer(Modifier.width(8.dp))
+                Icon(
+                    imageVector = AppIcons.ArrowDropDown,
+                    contentDescription = null,
+                    tint = palette.accent,
+                    modifier = Modifier.size(20.dp)
                 )
             }
         }
@@ -157,11 +179,11 @@ fun ThemeDropdownSelector(
                                         .background(palette.accent.copy(alpha = 0.2f), CircleShape),
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    Text(
-                                        text = "✓",
-                                        color = palette.accent,
-                                        fontWeight = FontWeight.ExtraBold,
-                                        fontSize = 14.sp
+                                    Icon(
+                                        imageVector = AppIcons.Check,
+                                        contentDescription = null,
+                                        tint = palette.accent,
+                                        modifier = Modifier.size(16.dp)
                                     )
                                 }
                             }
@@ -219,7 +241,7 @@ fun ThirdPartyLicensesDialog(
         )
     }
 
-    var selectedTab by remember { mutableStateOf(0) }
+    var selectedTab by remember { mutableIntStateOf(0) }
     var chunks by remember { mutableStateOf<List<String>>(emptyList()) }
     val listState = rememberLazyListState()
     LaunchedEffect(selectedTab) {
@@ -360,6 +382,7 @@ fun FrameRateDropdownSelector(
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
+                .height(52.dp)
                 .clickable { expanded = true },
             shape = RoundedCornerShape(12.dp),
             color = palette.surfaceElevated,
@@ -368,17 +391,25 @@ fun FrameRateDropdownSelector(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                    .fillMaxHeight()
+                    .padding(horizontal = 14.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text(
+                AdaptiveButtonLabel(
                     text = localizedModeName(currentMode),
                     color = palette.primaryText,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Medium
+                    maxFontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    textAlign = TextAlign.Start,
+                    modifier = Modifier.weight(1f)
                 )
-                Text(text = "▼", color = palette.secondaryText, fontSize = 11.sp)
+                Icon(
+                    imageVector = AppIcons.ArrowDropDown,
+                    contentDescription = null,
+                    tint = palette.secondaryText,
+                    modifier = Modifier.size(18.dp)
+                )
             }
         }
 
@@ -433,6 +464,7 @@ fun AudioQualityDropdownSelector(
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
+                .height(52.dp)
                 .clickable { expanded = true },
             shape = RoundedCornerShape(12.dp),
             color = palette.surfaceElevated,
@@ -441,19 +473,26 @@ fun AudioQualityDropdownSelector(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                    .fillMaxHeight()
+                    .padding(horizontal = 14.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text(
+                AdaptiveButtonLabel(
                     text = localizedAudioName(currentMode),
                     color = palette.primaryText,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Medium,
+                    maxFontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    textAlign = TextAlign.Start,
                     modifier = Modifier.weight(1f)
                 )
                 Spacer(Modifier.width(8.dp))
-                Text(text = "▼", color = palette.secondaryText, fontSize = 11.sp)
+                Icon(
+                    imageVector = AppIcons.ArrowDropDown,
+                    contentDescription = null,
+                    tint = palette.secondaryText,
+                    modifier = Modifier.size(18.dp)
+                )
             }
         }
 
@@ -484,6 +523,8 @@ fun AudioQualityDropdownSelector(
 @Composable
 fun AppSettingsDrawerSheet(
     settingsManager: AppSettingsManager,
+    supportGateway: AppSupportGateway,
+    supportState: SupportStateRepository,
     onCloseDrawer: () -> Unit,
     onCheckForUpdates: (() -> Unit)? = null,
     isCheckingUpdates: Boolean = false,
@@ -510,16 +551,27 @@ fun AppSettingsDrawerSheet(
         Column(
             modifier = Modifier
                 .fillMaxHeight()
-                .width(310.dp)
+                .widthIn(max = 310.dp)
+                .fillMaxWidth(0.86f)
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .displayCutoutPadding()
                 .verticalScroll(rememberScrollState())
                 .padding(20.dp)
         ) {
-            Text(
-                text = strings.settingsMenuTitle,
-                color = palette.primaryText,
-                fontSize = 20.sp,
-                fontWeight = FontWeight.Bold
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                AdaptiveButtonLabel(
+                    text = strings.settingsMenuTitle,
+                    color = palette.primaryText,
+                    maxFontSize = 20.sp,
+                    minFontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.Start,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                Spacer(Modifier.width(10.dp))
+                EliteHatBadge()
+            }
             Spacer(Modifier.height(16.dp))
             HorizontalDivider(color = palette.border)
             Spacer(Modifier.height(16.dp))
@@ -552,12 +604,29 @@ fun AppSettingsDrawerSheet(
 
             Spacer(Modifier.height(16.dp))
 
-            Text(
-                text = "${activeAudioDevice.deviceTypeIcon} ${strings.audioQualityLabel}",
-                color = palette.secondaryText,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Medium
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                val deviceIcon = when (activeAudioDevice.category) {
+                    me.hlebkukleuski.fullfilestudio.ui.settings.AudioDeviceCategory.BLUETOOTH,
+                    me.hlebkukleuski.fullfilestudio.ui.settings.AudioDeviceCategory.WIRED -> AppIcons.Headphones
+                    me.hlebkukleuski.fullfilestudio.ui.settings.AudioDeviceCategory.USB_DAC -> AppIcons.UsbAudio
+                    else -> AppIcons.VolumeUp
+                }
+                Icon(
+                    imageVector = deviceIcon,
+                    contentDescription = activeAudioDevice.getLocalizedDeviceName(strings),
+                    tint = palette.secondaryText,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = strings.audioQualityLabel,
+                    color = palette.secondaryText,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium
+                )
+            }
             Spacer(Modifier.height(8.dp))
             AudioQualityDropdownSelector(
                 currentMode = currentAudioQualityMode,
@@ -566,6 +635,19 @@ fun AppSettingsDrawerSheet(
             )
 
             Spacer(Modifier.height(24.dp))
+
+            DrawerSupportSection(gateway = supportGateway, supportState = supportState)
+
+            OutlinedButton(
+                onClick = onCloseDrawer,
+                modifier = Modifier.fillMaxWidth().height(52.dp),
+                shape = RoundedCornerShape(12.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+            ) {
+                AdaptiveButtonLabel(strings.closeDrawerButton, color = palette.primaryText)
+            }
+
+            Spacer(Modifier.height(16.dp))
 
             Text(
                 text = strings.languageLabel,
@@ -604,45 +686,57 @@ fun AppSettingsDrawerSheet(
                         )
                     }
                     if (isSelected) {
-                        Text(
-                            text = "✓",
-                            color = palette.accent,
-                            fontWeight = FontWeight.ExtraBold,
-                            fontSize = 16.sp
+                        Icon(
+                            imageVector = AppIcons.Check,
+                            contentDescription = null,
+                            tint = palette.accent,
+                            modifier = Modifier.size(18.dp)
                         )
                     }
                 }
             }
 
-            Spacer(Modifier.height(20.dp))
+            Spacer(Modifier.height(12.dp))
+            SupportColorsToggleRow(supportState = supportState)
+            Spacer(Modifier.height(12.dp))
 
             if (onCheckForUpdates != null) {
                 OutlinedButton(
                     onClick = onCheckForUpdates,
                     enabled = !isCheckingUpdates,
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp)
+                    modifier = Modifier.fillMaxWidth().height(52.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
                 ) {
+                    if (!isCheckingUpdates && !isUpToDate) {
+                        Icon(
+                            imageVector = AppIcons.Refresh,
+                            contentDescription = null,
+                            tint = palette.primaryText,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                    } else if (!isCheckingUpdates && isUpToDate) {
+                        Icon(
+                            imageVector = AppIcons.Check,
+                            contentDescription = null,
+                            tint = palette.accent,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                    }
                     val label = when {
                         isCheckingUpdates -> strings.checkingUpdatesStatus
                         isUpToDate -> strings.appUpToDateStatus
-                        else -> "⟳ ${strings.checkForUpdatesButton}"
+                        else -> strings.checkForUpdatesButton
                     }
-                    Text(
+                    AdaptiveButtonLabel(
                         text = label,
                         color = if (isUpToDate) palette.accent else palette.primaryText,
-                        fontWeight = FontWeight.SemiBold
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f, fill = false)
                     )
                 }
-                Spacer(Modifier.height(10.dp))
-            }
-
-            OutlinedButton(
-                onClick = onCloseDrawer,
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp)
-            ) {
-                Text(strings.closeDrawerButton, color = palette.primaryText)
             }
 
             Spacer(Modifier.weight(1f, fill = false))

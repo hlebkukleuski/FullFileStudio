@@ -21,13 +21,29 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.charset.StandardCharsets
 import java.util.Locale
+import java.util.zip.Inflater
 import java.util.zip.ZipInputStream
 import me.hlebkukleuski.fullfilestudio.core.document.EmbeddedImageScanner
+import me.hlebkukleuski.fullfilestudio.core.security.XmlSecurity
+import me.hlebkukleuski.fullfilestudio.core.security.ZeroCacheReadableSource
 import org.xmlpull.v1.XmlPullParser
-import org.xmlpull.v1.XmlPullParserFactory
 
-internal class DocxReader(private val entries: Map<String, ByteArray>, private val maxImageDim: Int = 1600) {
+internal class DocxReader(
+    private val entryProvider: (String) -> ByteArray?,
+    private val maxImageDim: Int = 1600
+) {
+    constructor(entries: Map<String, ByteArray>, maxImageDim: Int = 1600) : this(
+        entryProvider = { normalizedLower ->
+            entries.entries.firstOrNull {
+                it.key.trimStart('/').lowercase(Locale.ROOT) == normalizedLower
+            }?.value
+        },
+        maxImageDim = maxImageDim
+    )
     private class Node(val name: String, val attrs: Map<String, String>, val children: ArrayList<Node> = ArrayList(), var text: String = "") {
         fun attr(key: String): String? = attrs[key]
         fun child(name: String): Node? = children.firstOrNull { it.name == name }
@@ -128,7 +144,6 @@ internal class DocxReader(private val entries: Map<String, ByteArray>, private v
 
     private class SectionBuild(val blocks: ArrayList<WBlock>, var sectNode: Node?)
 
-    private val lowerMap: Map<String, ByteArray> = entries.entries.associate { it.key.trimStart('/').lowercase(Locale.ROOT) to it.value }
     private val fonts = ArrayList<String>()
     private val fontIndex = HashMap<String, Int>()
     private val theme = Theme()
@@ -165,7 +180,7 @@ internal class DocxReader(private val entries: Map<String, ByteArray>, private v
     private var mainRels: Map<String, String> = emptyMap()
     private var parseDepth = 0
 
-    private fun entry(path: String): ByteArray? = lowerMap[normalizePath(path).lowercase(Locale.ROOT)]
+    private fun entry(path: String): ByteArray? = entryProvider(normalizePath(path).lowercase(Locale.ROOT))
 
     private fun internFont(name: String?): Int {
         val clean = name?.trim()?.takeIf { it.isNotEmpty() } ?: return 0
@@ -179,9 +194,7 @@ internal class DocxReader(private val entries: Map<String, ByteArray>, private v
     private fun parseXml(bytes: ByteArray?): Node? {
         if (bytes == null || bytes.isEmpty()) return null
         return try {
-            val factory = XmlPullParserFactory.newInstance().apply { isNamespaceAware = true }
-            val xpp = factory.newPullParser()
-            xpp.setInput(ByteArrayInputStream(bytes), null)
+            val xpp = XmlSecurity.openSecurePullParser(bytes, namespaceAware = true)
             val stack = ArrayList<Node>()
             var root: Node? = null
             var ev = xpp.eventType
@@ -1882,6 +1895,168 @@ internal class DocxReader(private val entries: Map<String, ByteArray>, private v
     }
 
     companion object {
+        private class ZipCdSlice(
+            val localHeaderOff: Long,
+            val compSize: Long,
+            val uncompSize: Long,
+            val method: Int,
+            val flags: Int
+        )
+
+        /**
+         * Builds an on-demand Central Directory entry loader over [source] without reading the
+         * entire `.docx` file into heap or decompressing unreferenced media/OLE parts.
+         */
+        fun openLazyZipEntryProvider(
+            source: ZeroCacheReadableSource,
+            maxEntryBytes: Long = 32L * 1024L * 1024L
+        ): ((String) -> ByteArray?)? {
+            val fileSize = source.size
+            if (fileSize < 22L) return null
+            val tailLen = minOf(fileSize, 65_557L).toInt()
+            val tailDirect = ByteBuffer.allocateDirect(tailLen)
+            val tailRead = source.readAt(fileSize - tailLen, tailDirect)
+            if (tailRead < 22) return null
+            tailDirect.flip()
+            val tail = ByteArray(tailRead).also { tailDirect.get(it) }
+            val tailBb = ByteBuffer.wrap(tail).order(ByteOrder.LITTLE_ENDIAN)
+
+            var eocdIdx = -1
+            for (i in (tailRead - 22) downTo 0) {
+                if (tail[i] == 0x50.toByte() && tail[i + 1] == 0x4B.toByte() &&
+                    tail[i + 2] == 0x05.toByte() && tail[i + 3] == 0x06.toByte()
+                ) {
+                    eocdIdx = i
+                    break
+                }
+            }
+            if (eocdIdx < 0) return null
+
+            val cdSize = tailBb.getInt(eocdIdx + 12).toLong() and 0xFFFFFFFFL
+            val cdOffset = tailBb.getInt(eocdIdx + 16).toLong() and 0xFFFFFFFFL
+            if (cdSize <= 0L || cdSize > 32L * 1024L * 1024L || cdOffset < 0L || cdOffset + cdSize > fileSize) {
+                return null
+            }
+
+            val cdDirect = ByteBuffer.allocateDirect(cdSize.toInt())
+            val cdGot = source.readAt(cdOffset, cdDirect)
+            if (cdGot < 46) return null
+            cdDirect.flip()
+            val cdBytes = ByteArray(cdGot).also { cdDirect.get(it) }
+            val cdBb = ByteBuffer.wrap(cdBytes).order(ByteOrder.LITTLE_ENDIAN)
+
+            val index = HashMap<String, ZipCdSlice>()
+            var pos = 0
+            while (pos + 46 <= cdGot && index.size < 65_536) {
+                if (cdBb.getInt(pos) != 0x02014B50) break
+                val flags = cdBb.getShort(pos + 8).toInt() and 0xFFFF
+                val method = cdBb.getShort(pos + 10).toInt() and 0xFFFF
+                val compSize = cdBb.getInt(pos + 20).toLong() and 0xFFFFFFFFL
+                val uncompSize = cdBb.getInt(pos + 24).toLong() and 0xFFFFFFFFL
+                val nameLen = cdBb.getShort(pos + 28).toInt() and 0xFFFF
+                val extraLen = cdBb.getShort(pos + 30).toInt() and 0xFFFF
+                val commentLen = cdBb.getShort(pos + 32).toInt() and 0xFFFF
+                val localOff = cdBb.getInt(pos + 42).toLong() and 0xFFFFFFFFL
+                val nextPos = pos + 46 + nameLen + extraLen + commentLen
+                if (nextPos > cdGot) break
+                if (nameLen > 0) {
+                    val rawName = String(cdBytes, pos + 46, nameLen, StandardCharsets.UTF_8)
+                        .replace('\\', '/')
+                        .trimStart('/')
+                    if (rawName.isNotEmpty() && !rawName.endsWith("/") && !rawName.contains("..")) {
+                        index[rawName.lowercase(Locale.ROOT)] = ZipCdSlice(localOff, compSize, uncompSize, method, flags)
+                    }
+                }
+                pos = nextPos
+            }
+            if (index.isEmpty()) return null
+
+            val lruCache = object : LinkedHashMap<String, ByteArray>(8, 0.75f, true) {
+                override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>?): Boolean = size > 8
+            }
+
+            return provider@{ normalizedLower ->
+                synchronized(lruCache) { lruCache[normalizedLower] }?.let { return@provider it }
+                val slice = index[normalizedLower] ?: return@provider null
+                if ((slice.flags and 0x01) != 0) {
+                    throw SecurityException("UNSUPPORTED_ENCRYPTION: ZIP-container password encryption is not supported.")
+                }
+                if (slice.uncompSize > maxEntryBytes || slice.compSize > maxEntryBytes) return@provider null
+                if (slice.localHeaderOff + 30L > fileSize) return@provider null
+
+                val lfhDirect = ByteBuffer.allocateDirect(30)
+                if (source.readAt(slice.localHeaderOff, lfhDirect) < 30) return@provider null
+                lfhDirect.flip()
+                val lfh = ByteArray(30).also { lfhDirect.get(it) }
+                val lfhBb = ByteBuffer.wrap(lfh).order(ByteOrder.LITTLE_ENDIAN)
+                if (lfhBb.getInt(0) != 0x04034B50) return@provider null
+                val lfhNameLen = lfhBb.getShort(26).toInt() and 0xFFFF
+                val lfhExtraLen = lfhBb.getShort(28).toInt() and 0xFFFF
+                val dataOff = slice.localHeaderOff + 30L + lfhNameLen.toLong() + lfhExtraLen.toLong()
+                if (dataOff < 0L || dataOff + slice.compSize > fileSize) return@provider null
+
+                val decoded: ByteArray? = when (slice.method) {
+                    0 -> {
+                        val len = slice.compSize.toInt()
+                        val rawBuf = ByteBuffer.allocateDirect(len)
+                        val got = source.readAt(dataOff, rawBuf)
+                        if (got != len) null else ByteArray(len).also { rawBuf.flip(); rawBuf.get(it) }
+                    }
+                    8 -> {
+                        val inflater = Inflater(true)
+                        try {
+                            val inDirect = ByteBuffer.allocateDirect(16384)
+                            val inArr = ByteArray(16384)
+                            val outArr = ByteArray(16384)
+                            val baos = ByteArrayOutputStream(minOf(slice.uncompSize.coerceAtLeast(256L), 262_144L).toInt())
+                            var compPos = 0L
+                            var totalOut = 0L
+                            var ok = true
+                            while (!inflater.finished()) {
+                                if (inflater.needsInput()) {
+                                    if (compPos >= slice.compSize) break
+                                    val step = minOf(inArr.size.toLong(), slice.compSize - compPos).toInt()
+                                    inDirect.clear()
+                                    inDirect.limit(step)
+                                    val got = source.readAt(dataOff + compPos, inDirect)
+                                    if (got <= 0) break
+                                    inDirect.flip()
+                                    inDirect.get(inArr, 0, got)
+                                    inflater.setInput(inArr, 0, got)
+                                    compPos += got
+                                }
+                                val n = inflater.inflate(outArr)
+                                if (n > 0) {
+                                    totalOut += n
+                                    if (totalOut > maxEntryBytes) {
+                                        ok = false
+                                        break
+                                    }
+                                    baos.write(outArr, 0, n)
+                                } else if (inflater.needsDictionary()) {
+                                    ok = false
+                                    break
+                                } else if (inflater.needsInput() && compPos >= slice.compSize) {
+                                    break
+                                }
+                            }
+                            if (ok) baos.toByteArray() else null
+                        } catch (_: Throwable) {
+                            null
+                        } finally {
+                            inflater.end()
+                        }
+                    }
+                    else -> null
+                }
+
+                if (decoded != null) {
+                    synchronized(lruCache) { lruCache[normalizedLower] = decoded }
+                }
+                decoded
+            }
+        }
+
         fun unzipEntries(zipBytes: ByteArray, maxTotalBytes: Long = 96L * 1024L * 1024L, maxEntryBytes: Long = 32L * 1024L * 1024L): Map<String, ByteArray> {
             val out = LinkedHashMap<String, ByteArray>()
             var total = 0L

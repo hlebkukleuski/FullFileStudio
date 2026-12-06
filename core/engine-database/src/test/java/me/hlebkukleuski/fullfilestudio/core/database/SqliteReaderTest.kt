@@ -195,6 +195,108 @@ class SqliteReaderTest {
         }
     }
 
+    @Test(timeout = 30_000L)
+    fun seeksBeyond250kRowsOnGappedTableInLogarithmicPageReads() {
+        var pageReads = 0L
+        val db = newDb(pageSize = 4096) { c ->
+            exec(c, "CREATE TABLE sparse_events(id INTEGER PRIMARY KEY, label TEXT NOT NULL)")
+            c.prepareStatement("INSERT INTO sparse_events(id, label) VALUES(?, ?)").use { ps ->
+                /* Insert 260,000 rows with non-contiguous gapped rowids (stride 3 -> gaps of 2 between every row) */
+                for (i in 0 until 260_000) {
+                    ps.setLong(1, 100L + i.toLong() * 3L)
+                    ps.setString(2, "ev_$i")
+                    ps.addBatch()
+                    if ((i + 1) % 10_000 == 0) ps.executeBatch()
+                }
+                ps.executeBatch()
+            }
+        }
+        val raf = RandomAccessFile(db, "r")
+        try {
+            val reader = SqliteReader(SqlitePageSource { offset, dst, length ->
+                pageReads++
+                raf.seek(offset)
+                raf.read(dst, 0, length)
+            }, raf.length())
+
+            assertEquals(260_000L, reader.countRows("sparse_events"))
+
+            /* Reset page-read counter and clear internal page cache effect by seeking to deep uncached leaf at row 245,123 */
+            val readsBeforeSeek = pageReads
+            val exactRowId = reader.rowIdAtOffset("sparse_events", 245_123L)
+            assertEquals(100L + 245_123L * 3L, exactRowId)
+
+            val conn = SqliteConnection(reader)
+            conn.query("SELECT * FROM \"sparse_events\" WHERE _rowid_ >= 100 LIMIT 5 OFFSET 245123;").use { cur ->
+                assertTrue("Must return rows past 200,000 offset without truncation", cur.moveToNext())
+                assertEquals(100L + 245_123L * 3L, cur.getLong(0))
+                assertEquals("ev_245123", cur.getString(1))
+            }
+
+            val directSlice = reader.scanRows("sparse_events", 259_995L, 5)
+            assertEquals(5, directSlice.size)
+            assertEquals("ev_259999", directSlice.last().values[1])
+            val seekReads = pageReads - readsBeforeSeek
+            assertTrue("Sparse leaf-milestone seek must touch bounded pages (<= 64), got $seekReads", seekReads <= 64L)
+        } finally {
+            raf.close()
+        }
+    }
+
+    @Test
+    fun readsUncheckpointedWalFramesAndIgnoresCorruptedTailFrame() {
+        val dbFile = File.createTempFile("sqlite_wal_test_", ".db")
+        dbFile.delete()
+        val walFile = File(dbFile.path + "-wal")
+        val shmFile = File(dbFile.path + "-shm")
+        try {
+            /* Keep JDBC connection open while inspecting so SQLite does NOT auto-checkpoint -wal on close */
+            DriverManager.getConnection("jdbc:sqlite:${dbFile.absolutePath}").use { c ->
+                c.createStatement().use { st ->
+                    st.execute("PRAGMA page_size = 4096;")
+                    st.execute("PRAGMA journal_mode = WAL;")
+                    st.execute("PRAGMA wal_autocheckpoint = 0;")
+                    st.execute("CREATE TABLE accounts(id INTEGER PRIMARY KEY, holder TEXT NOT NULL, balance INTEGER NOT NULL);")
+                    st.execute("INSERT INTO accounts VALUES(10, 'Alice', 500);")
+                    st.execute("INSERT INTO accounts VALUES(20, 'Bob', 900);")
+                    st.execute("UPDATE accounts SET balance = 1250 WHERE id = 10;")
+                }
+                assertTrue("Expected non-empty -wal file before checkpoint", walFile.isFile && walFile.length() > 32L)
+
+                /* Append a torn/corrupted uncommitted tail frame copy and verify SqliteReader ignores it cleanly */
+                val snapshotDb = File.createTempFile("sqlite_wal_snap_", ".db")
+                val snapshotWal = File(snapshotDb.path + "-wal")
+                try {
+                    dbFile.copyTo(snapshotDb, overwrite = true)
+                    walFile.copyTo(snapshotWal, overwrite = true)
+                    java.io.FileOutputStream(snapshotWal, true).use { fos ->
+                        fos.write(ByteArray(24 + 4096) { 0x5A })
+                    }
+
+                    val (reader, closer) = SqliteReader.openFile(snapshotDb)
+                    closer.use {
+                        assertEquals(2L, reader.countRows("accounts"))
+                        val rows = reader.scanRows("accounts", 0L, 10)
+                        assertEquals(2, rows.size)
+                        assertEquals(10L, rows[0].values[0])
+                        assertEquals("Alice", rows[0].values[1])
+                        assertEquals(1250L, rows[0].values[2])
+                        assertEquals(20L, rows[1].values[0])
+                        assertEquals("Bob", rows[1].values[1])
+                        assertEquals(900L, rows[1].values[2])
+                    }
+                } finally {
+                    snapshotDb.delete()
+                    snapshotWal.delete()
+                }
+            }
+        } finally {
+            dbFile.delete()
+            walFile.delete()
+            shmFile.delete()
+        }
+    }
+
     @Test
     fun rejectsCorruptedFilesWithoutHanging() {
         val db = newDb { c ->

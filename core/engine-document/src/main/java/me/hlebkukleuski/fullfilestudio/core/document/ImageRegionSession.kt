@@ -15,6 +15,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ImageDecoder
 import android.graphics.Matrix
+import android.graphics.Movie
 import android.graphics.Paint
 import android.graphics.Rect
 import android.media.ExifInterface
@@ -31,7 +32,6 @@ import kotlin.math.ceil
 import kotlin.math.roundToInt
 import me.hlebkukleuski.fullfilestudio.core.engine.DetectedFormat
 import me.hlebkukleuski.fullfilestudio.core.engine.DocumentSession
-import me.hlebkukleuski.fullfilestudio.core.engine.PackedTileKey
 import me.hlebkukleuski.fullfilestudio.core.security.ZeroCacheReadableSource
 
 class ImageRegionSession(
@@ -50,6 +50,9 @@ class ImageRegionSession(
     private var activeBitmapPageIndex = 0
     private var totalPagesCount = 1
     private var isMultiPageTiff = false
+    @Suppress("DEPRECATION")
+    private var animatedGifMovie: Movie? = null
+    private var animatedGifDurationMs = 0
     private val readableSource = ZeroCacheReadableSource(pfd.fileDescriptor)
     private var docW: Float = 0f
     private var docH: Float = 0f
@@ -104,6 +107,10 @@ class ImageRegionSession(
                     orientedBitmap?.setHasMipMap(true)
                     docW = orientedBitmap?.width?.toFloat()?.times(baseSampleSize) ?: 0f
                     docH = orientedBitmap?.height?.toFloat()?.times(baseSampleSize) ?: 0f
+
+                    if (format == DetectedFormat.GIF || cleanExt == "gif") {
+                        tryInitAnimatedGifMovie(fileSize)
+                    }
 
                     if (baseSampleSize > 1) {
                         regionDecoder = try {
@@ -409,6 +416,39 @@ class ImageRegionSession(
      */
     @Synchronized
     override fun renderTile(pageIndex: Int, tileX: Int, tileY: Int, zoomPermille: Int, bitmap: Bitmap) {
+        renderImageRegionInternal(pageIndex, tileX, tileY, bitmap.width.toFloat(), bitmap.height.toFloat(), zoomPermille, bitmap)
+    }
+
+    @Synchronized
+    override fun renderRegionTile(
+        pageIndex: Int,
+        tileCenterX: Int,
+        tileCenterY: Int,
+        referenceWidth: Int,
+        referenceHeight: Int,
+        zoomPermille: Int,
+        tileBitmap: Bitmap
+    ) {
+        renderImageRegionInternal(
+            pageIndex,
+            tileCenterX,
+            tileCenterY,
+            referenceWidth.toFloat(),
+            referenceHeight.toFloat(),
+            zoomPermille,
+            tileBitmap
+        )
+    }
+
+    private fun renderImageRegionInternal(
+        pageIndex: Int,
+        tileX: Int,
+        tileY: Int,
+        refWidth: Float,
+        refHeight: Float,
+        zoomPermille: Int,
+        bitmap: Bitmap
+    ) {
         if (isClosed) return
         val isLight = (pageIndex and LIGHT_THEME_PAGE_FLAG) != 0
         val cleanIdx = pageIndex and PAGE_INDEX_MASK
@@ -423,6 +463,8 @@ class ImageRegionSession(
                 docW = newBmp.width.toFloat()
                 docH = newBmp.height.toFloat()
             }
+        } else if (animatedGifMovie != null && targetPage != activeBitmapPageIndex) {
+            renderAnimatedGifFrame(targetPage)
         }
 
         bitmap.eraseColor(Color.TRANSPARENT)
@@ -430,19 +472,21 @@ class ImageRegionSession(
         val fb = orientedBitmap ?: return
         if (fb.isRecycled) return
 
-        val zoom = (zoomPermille / 1000f).coerceIn(0.25f, 10.0f)
+        val zoom = (zoomPermille / 1000f).coerceIn(0.25f, 8.0f)
         val canvas = Canvas(bitmap)
         val aspect = fb.width.toFloat() / fb.height.toFloat().coerceAtLeast(1f)
-        val targetAspect = bitmap.width.toFloat() / bitmap.height.toFloat().coerceAtLeast(1f)
+        val safeRefW = refWidth.coerceAtLeast(1f)
+        val safeRefH = refHeight.coerceAtLeast(1f)
+        val targetAspect = safeRefW / safeRefH
 
         val baseW: Float
         val baseH: Float
         if (aspect > targetAspect) {
-            baseW = bitmap.width.toFloat()
-            baseH = bitmap.width / aspect
+            baseW = safeRefW
+            baseH = safeRefW / aspect
         } else {
-            baseH = bitmap.height.toFloat()
-            baseW = bitmap.height * aspect
+            baseH = safeRefH
+            baseW = safeRefH * aspect
         }
 
         val finalWidth = (baseW * zoom).coerceAtLeast(1f)
@@ -605,8 +649,41 @@ class ImageRegionSession(
         canvas.restore()
     }
 
-    override fun renderTile(key: PackedTileKey, bitmap: Bitmap) {
-        renderTile(key.zoom, key.x, key.y, 1000, bitmap)
+
+    @Suppress("DEPRECATION")
+    private fun tryInitAnimatedGifMovie(fileSize: Long) {
+        try {
+            val mov = BufferedInputStream(PositionalPreadInputStream(pfd.fileDescriptor, fileSize), 32 * 1024).use { s ->
+                Movie.decodeStream(s)
+            }
+            if (mov != null && mov.duration() > 0 && mov.width() > 0 && mov.height() > 0) {
+                animatedGifMovie = mov
+                animatedGifDurationMs = mov.duration()
+                totalPagesCount = (mov.duration() / 250).coerceIn(2, 12)
+            }
+        } catch (_: Throwable) {}
+    }
+
+    @Suppress("DEPRECATION")
+    private fun renderAnimatedGifFrame(targetPage: Int) {
+        val mov = animatedGifMovie ?: return
+        if (animatedGifDurationMs <= 0) return
+        val frameTimeMs = ((targetPage.toLong() * animatedGifDurationMs) / totalPagesCount.coerceAtLeast(1)).toInt()
+            .coerceIn(0, animatedGifDurationMs)
+        try {
+            val fw = mov.width().coerceIn(1, 2560)
+            val fh = mov.height().coerceIn(1, 2560)
+            val frameBmp = Bitmap.createBitmap(fw, fh, Bitmap.Config.ARGB_8888)
+            val fc = Canvas(frameBmp)
+            mov.setTime(frameTimeMs)
+            mov.draw(fc, 0f, 0f)
+            frameBmp.setHasMipMap(true)
+            orientedBitmap?.recycle()
+            orientedBitmap = frameBmp
+            activeBitmapPageIndex = targetPage
+            docW = fw.toFloat()
+            docH = fh.toFloat()
+        } catch (_: Throwable) {}
     }
 
     @Synchronized
@@ -619,6 +696,7 @@ class ImageRegionSession(
         cachedRegionBitmap = null
         orientedBitmap?.recycle()
         orientedBitmap = null
+        animatedGifMovie = null
         readableSource.close()
         try { pfd.close() } catch (_: Exception) {}
     }

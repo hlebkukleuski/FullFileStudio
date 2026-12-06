@@ -25,7 +25,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 @Stable
-internal class StandaloneUpdateManager(
+class StandaloneUpdateManager(
     @Suppress("UNUSED_PARAMETER") appContext: Context,
     @Suppress("UNUSED_PARAMETER") scope: CoroutineScope
 ) {
@@ -36,5 +36,5 @@ internal class StandaloneUpdateManager(
 
     fun dismissDialog() {}
 
-    fun downloadAndInstall(@Suppress("UNUSED_PARAMETER") activityContext: Context) {}
+    fun downloadAndInstall() {}
 }

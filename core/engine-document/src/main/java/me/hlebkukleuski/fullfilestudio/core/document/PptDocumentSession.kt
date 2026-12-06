@@ -203,7 +203,7 @@ class PptDocumentSession(
                     while (zis.read(buf).also { r = it } > 0) {
                         total += r
                         if (total > 16L * 1024L * 1024L && (total / compContainerLen) > 150L) {
-                            throw SecurityException("Превышен безопасный лимит распаковки презентации (защита от Zip-бомб).")
+                            throw SecurityException("Presentation decompression limit exceeded (Zip-Bomb protection).")
                         }
                         if (total > 64L * 1024L * 1024L) break
                         bos.write(buf, 0, r)
@@ -290,7 +290,8 @@ class PptDocumentSession(
         val pres = presentation
         if (pres != null) {
             if (pageIndex == -1) return pres.slides.indices.joinToString("\n\n") { pres.slideText(it) }
-            return pres.slideText(pageIndex and PAGE_INDEX_MASK)
+            val idx = pageIndex and PAGE_INDEX_MASK
+            return pres.slideTextWithBoxes(idx).ifEmpty { pres.slideText(idx) }
         }
         if (pageIndex == -1) return slides.joinToString("\n\n") { it.texts.joinToString("\n") }
         val cleanIdx = pageIndex and PAGE_INDEX_MASK
@@ -307,23 +308,59 @@ class PptDocumentSession(
 
     @Synchronized
     override fun renderTile(pageIndex: Int, tileX: Int, tileY: Int, zoomPermille: Int, bitmap: Bitmap) {
+        renderPptRegionInternal(pageIndex, tileX, tileY, bitmap.width.toFloat(), bitmap.height.toFloat(), zoomPermille, bitmap)
+    }
+
+    @Synchronized
+    override fun renderRegionTile(
+        pageIndex: Int,
+        tileCenterX: Int,
+        tileCenterY: Int,
+        referenceWidth: Int,
+        referenceHeight: Int,
+        zoomPermille: Int,
+        tileBitmap: Bitmap
+    ) {
+        renderPptRegionInternal(
+            pageIndex,
+            tileCenterX,
+            tileCenterY,
+            referenceWidth.toFloat(),
+            referenceHeight.toFloat(),
+            zoomPermille,
+            tileBitmap
+        )
+    }
+
+    private fun renderPptRegionInternal(
+        pageIndex: Int,
+        tileX: Int,
+        tileY: Int,
+        refWidth: Float,
+        refHeight: Float,
+        zoomPermille: Int,
+        bitmap: Bitmap
+    ) {
         if (isClosed) return
-        lastCanvasWidth = bitmap.width.toFloat()
-        lastCanvasHeight = bitmap.height.toFloat()
+        lastCanvasWidth = refWidth
+        lastCanvasHeight = refHeight
 
         val isLightTheme = (pageIndex and LIGHT_THEME_PAGE_FLAG) != 0
         val cleanPageIndex = (pageIndex and PAGE_INDEX_MASK).coerceAtLeast(0)
 
         val canvas = Canvas(bitmap)
         canvas.drawColor(if (isLightTheme) LIGHT_PRESENTATION_BG_COLOR else DARK_PRESENTATION_BG_COLOR)
-        val zoom = (zoomPermille / 1000f).coerceIn(0.2f, 10.0f)
-        val (cardW, cardH) = computeSlideCardSize(bitmap.width.toFloat(), bitmap.height.toFloat())
-        val left = (bitmap.width - cardW) / 2f
-        val top = (bitmap.height - cardH) / 2f
+        val zoom = (zoomPermille / 1000f).coerceIn(0.25f, 8.0f)
+        val (cardW, cardH) = computeSlideCardSize(refWidth, refHeight)
+        val left = (refWidth - cardW) / 2f
+        val top = (refHeight - cardH) / 2f
 
         canvas.save()
-        canvas.translate(-tileX.toFloat(), -tileY.toFloat())
-        canvas.scale(zoom, zoom, bitmap.width / 2f, bitmap.height / 2f)
+        canvas.translate(
+            (bitmap.width - refWidth) * 0.5f - tileX.toFloat(),
+            (bitmap.height - refHeight) * 0.5f - tileY.toFloat()
+        )
+        canvas.scale(zoom, zoom, refWidth * 0.5f, refHeight * 0.5f)
 
         val pres = presentation
         val r = renderer

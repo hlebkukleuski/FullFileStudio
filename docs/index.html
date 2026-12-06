@@ -17,53 +17,860 @@
 -->
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>FullFileStudio — Universal Android Reader</title>
-    <link rel="icon" type="image/png" href="favicon.png">
-    <link rel="apple-touch-icon" href="favicon.png">
-    <meta property="og:title" content="FullFileStudio — Universal Android Reader">
-    <meta property="og:description" content="High-performance, multi-process secure offline file reader and inspector for Android">
-    <meta property="og:image" content="https://fullfile.studio/og-image.png">
-    <meta property="og:type" content="website">
-    <meta name="twitter:card" content="summary">
-    <meta name="twitter:image" content="https://fullfile.studio/og-image.png">
-    <style>
-        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; background: #101014; color: #f5f7fa; margin: 0; padding: 0; line-height: 1.6; }
-        .container { max-width: 800px; margin: 0 auto; padding: 40px 20px; text-align: center; }
-        h1 { font-size: 2.8rem; color: #00E676; margin-bottom: 10px; }
-        p.subtitle { font-size: 1.2rem; color: #a6adc8; margin-bottom: 30px; }
-        .buttons { display: flex; justify-content: center; gap: 15px; margin-bottom: 40px; flex-wrap: wrap; }
-        .btn { display: inline-block; padding: 14px 28px; border-radius: 12px; font-weight: bold; text-decoration: none; font-size: 1rem; transition: all 0.2s ease; }
-        .btn-primary { background: #00E676; color: #101014; }
-        .btn-primary:hover { background: #00C853; transform: translateY(-2px); box-shadow: 0 4px 16px rgba(0, 230, 118, 0.3); }
-        .btn-secondary { background: #1e1e2e; color: #cdd6f4; border: 1px solid #313244; }
-        .btn-secondary:hover { border-color: #00E676; color: #00E676; transform: translateY(-2px); }
-        .legal-footer { margin-top: 60px; font-size: 0.9rem; color: #6c7086; border-top: 1px solid #313244; padding-top: 20px; }
-        .legal-footer a { color: #00E676; text-decoration: none; margin: 0 10px; transition: color 0.2s; }
-        .legal-footer a:hover { color: #00C853; text-decoration: underline; }
-    </style>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>FullFileStudio — Offline Multi-Process File Reader for Android</title>
+  <meta name="description" content="Open documents, spreadsheets, 3D/CAD models, archives, SQLite and DuckDB databases, media, and raw hex inside an isolated Android sandbox process with zero cloud dependencies.">
+  <link rel="canonical" href="https://fullfile.studio/">
+  <link rel="icon" type="image/png" href="favicon.png">
+  <link rel="apple-touch-icon" href="favicon.png">
+  <meta property="og:title" content="FullFileStudio — Offline Multi-Process File Reader for Android">
+  <meta property="og:description" content="Multi-process seccomp sandbox file reader, local PaddleOCR search, 3D/CAD viewport, and database inspector for Android 11+.">
+  <meta property="og:image" content="https://fullfile.studio/og-image.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:url" content="https://fullfile.studio/">
+  <meta property="og:type" content="website">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:image" content="https://fullfile.studio/og-image.png">
+  <link rel="stylesheet" href="styles.css">
+  <script src="site.js" defer></script>
 </head>
 <body>
-    <div class="container">
-        <h1>FullFileStudio</h1>
-        <p class="subtitle">High-performance, multi-process secure offline file reader and inspector for Android</p>
+  <a href="#main-content" class="skip-link">Skip to main content</a>
 
-        <div class="buttons">
-            <a href="https://github.com/hlebkukleuski/FullFileStudio/releases/download/v0.9.9/fullfilestudio-v0.9.9-imp-release.apk" class="btn btn-primary">⬇ Download APK (Full Version from Github)</a>
-            <a href="https://play.google.com/store/apps/details?id=me.hlebkukleuski.fullfilestudio" class="btn btn-secondary">Google Play Store (Module Version)</a>
-        </div>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="site-logo" href="index.html">
+        <img src="favicon.png" width="28" height="28" alt="">
+        <span>FullFileStudio</span>
+      </a>
 
-        <div class="legal-footer">
-            <p><a href="https://github.com/hlebkukleuski/FullFileStudio" target="_blank" rel="noopener">GitHub Repository</a></p>
-            <p>Developed by Hleb Kukleuski &bull; Licensed under GNU GPL v3.0</p>
-            <p>
-                <a href="privacy.html">Privacy Policy</a> |
-                <a href="terms.html">Terms &amp; License Notice</a> |
-                <a href="changelog.html">Release Changelog</a> |
-                <a href="licenses.html">Open Source Notices</a>
-            </p>
-        </div>
+      <nav class="site-nav" aria-label="Primary">
+        <button
+          type="button"
+          class="menu-button"
+          popovertarget="site-menu"
+          popovertargetaction="toggle"
+          aria-controls="site-menu"
+          aria-expanded="false"
+        >
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="4" y1="7" x2="20" y2="7"></line>
+            <line x1="4" y1="12" x2="20" y2="12"></line>
+            <line x1="4" y1="17" x2="20" y2="17"></line>
+          </svg>
+          <span>Menu</span>
+        </button>
+
+        <ul id="site-menu" class="site-menu" popover="auto">
+          <li><a href="index.html" aria-current="page">Overview</a></li>
+          <li><a href="#formats">Formats</a></li>
+          <li><a href="#security">Security</a></li>
+          <li><a href="#support">Support</a></li>
+          <li><a href="#ratings">Ratings</a></li>
+          <li><a href="#sponsors">Sponsors</a></li>
+          <li><a href="changelog.html">Changelog</a></li>
+          <li><a href="privacy.html">Privacy</a></li>
+          <li><a href="terms.html">Terms</a></li>
+          <li><a href="licenses.html">Licenses</a></li>
+          <li><a href="https://github.com/hlebkukleuski/FullFileStudio" target="_blank" rel="noopener noreferrer">GitHub</a></li>
+        </ul>
+      </nav>
     </div>
+  </header>
+
+  <main id="main-content" tabindex="-1">
+    <section class="hero">
+      <div class="container hero-grid">
+        <div class="hero-copy">
+          <p class="hero-meta-line">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span class="mono" data-release-version>v1.0.0</span>
+            <span>Android 11+ (API 30–37)</span>
+            <span>GNU GPL v3.0</span>
+          </p>
+
+          <h1>Open any file on Android without trusting it</h1>
+
+          <p class="hero-subhead">
+            FullFileStudio isolates document, CAD, archive, database, and media parsers inside an unprivileged Linux process with seccomp filtering, while local neural OCR and 16 KB SharedMemory keep the interface fast offline.
+          </p>
+
+          <div class="btn-row">
+            <a
+              href="https://github.com/hlebkukleuski/FullFileStudio/releases/download/v1.0.0/fullfilestudio-v1.0.0-imp-release.apk"
+              class="btn btn-primary"
+              data-apk-download
+            >
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 4v11"></path>
+                <polyline points="7 11 12 16 17 11"></polyline>
+                <path d="M5 20h14"></path>
+              </svg>
+              <span>Download APK (GitHub Full)</span>
+            </a>
+            <a
+              href="https://play.google.com/store/apps/details?id=me.hlebkukleuski.fullfilestudio"
+              class="btn btn-secondary"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              <span>Google Play (Zero Network)</span>
+            </a>
+          </div>
+
+          <ul class="hero-facts">
+            <li><span class="mono">0</span> analytics or trackers</li>
+            <li><span class="mono">:render</span> isolated sandbox</li>
+            <li><span class="mono">60+</span> file formats offline</li>
+          </ul>
+        </div>
+
+        <div class="preview-stage" data-tabs>
+          <div class="preview-topbar">
+            <span class="preview-process">
+              <span class="preview-process-badge">seccomp-bpf</span>
+              <span>:render &rarr; PROT_READ SharedMemory</span>
+            </span>
+            <span class="mono">Local Sandbox</span>
+          </div>
+
+          <div class="preview-tablist" role="tablist" aria-label="Viewer modes preview">
+            <button type="button" class="preview-tab" role="tab" id="pv-tab-ocr" data-panel="pv-panel-ocr" aria-selected="true" tabindex="0">PDF + OCR</button>
+            <button type="button" class="preview-tab" role="tab" id="pv-tab-cad" data-panel="pv-panel-cad" aria-selected="false" tabindex="-1">3D / CAD</button>
+            <button type="button" class="preview-tab" role="tab" id="pv-tab-db" data-panel="pv-panel-db" aria-selected="false" tabindex="-1">DuckDB</button>
+            <button type="button" class="preview-tab" role="tab" id="pv-tab-hex" data-panel="pv-panel-hex" aria-selected="false" tabindex="-1">HEX</button>
+          </div>
+
+          <div class="preview-panel" role="tabpanel" id="pv-panel-ocr" aria-labelledby="pv-tab-ocr" tabindex="0">
+            <div class="preview-body">
+              <div class="preview-filebar">
+                <span class="preview-filename">contract_scan_p2.pdf</span>
+                <span class="preview-stat">Page 2 / 14 &middot; Hybrid PDF + PP-OCRv5</span>
+              </div>
+              <div class="ocr-page">
+                <div class="ocr-search-bar">
+                  <span class="mono">Find: <span class="ocr-hit">Invoice</span></span>
+                  <span class="preview-stat">2 matches (text + raster stamp)</span>
+                </div>
+                <div class="ocr-line">
+                  <span>1. Native heading: Vendor Services Agreement</span>
+                  <span class="ocr-tag">PDF Layer</span>
+                </div>
+                <div class="ocr-line">
+                  <span>2. Scanned stamp: <span class="ocr-hit">Invoice</span> #FFS-2041 verified</span>
+                  <span class="ocr-tag">OCR &bull; Raster</span>
+                </div>
+                <div class="ocr-line">
+                  <span>3. Alignment: Read-only descriptor via <span class="mono">Os.pread</span></span>
+                  <span class="ocr-tag">16 KB Ring</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="preview-panel" role="tabpanel" id="pv-panel-cad" aria-labelledby="pv-tab-cad" hidden="until-found">
+            <div class="preview-body">
+              <div class="preview-filebar">
+                <span class="preview-filename">turbine_housing.stp</span>
+                <span class="preview-stat">STEP AP214 &middot; GLES 3.0 TextureView</span>
+              </div>
+              <div class="cad-viewport">
+                <svg viewBox="0 0 360 156" width="100%" height="156" role="img" aria-label="Isometric CAD housing wireframe inside 3D viewport">
+                  <g stroke="#2a313d" stroke-width="1">
+                    <line x1="20" y1="130" x2="340" y2="130" />
+                    <line x1="60" y1="146" x2="300" y2="106" />
+                    <line x1="80" y1="106" x2="290" y2="146" />
+                  </g>
+                  <g fill="none" stroke="#4ade80" stroke-width="1.5" stroke-linejoin="round">
+                    <polygon points="180,22 264,54 180,86 96,54" />
+                    <polygon points="96,54 180,86 180,132 96,100" />
+                    <polygon points="264,54 180,86 180,132 264,100" />
+                    <ellipse cx="180" cy="54" rx="34" ry="13" stroke="#93c5fd" />
+                    <ellipse cx="180" cy="72" rx="34" ry="13" stroke="#93c5fd" stroke-dasharray="4 3" />
+                  </g>
+                </svg>
+                <div class="cad-hud">
+                  <span>Triangles: 48,120</span>
+                  <span>VBO: reuseTopology</span>
+                  <span>Camera: Orbit + Pan</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="preview-panel" role="tabpanel" id="pv-panel-db" aria-labelledby="pv-tab-db" hidden="until-found">
+            <div class="preview-body">
+              <div class="preview-filebar">
+                <span class="preview-filename">telemetry_archive.duckdb</span>
+                <span class="preview-stat">Windowed Rows &middot; Read-Only Inspector</span>
+              </div>
+              <table class="db-table-preview">
+                <thead>
+                  <tr>
+                    <th scope="col">id</th>
+                    <th scope="col">table</th>
+                    <th scope="col">rows</th>
+                    <th scope="col">storage</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td>01</td>
+                    <td>events_2026_q4</td>
+                    <td>1,482,910</td>
+                    <td>ZSTD column</td>
+                  </tr>
+                  <tr>
+                    <td>02</td>
+                    <td>device_profiles</td>
+                    <td>4,218</td>
+                    <td>Fixed struct</td>
+                  </tr>
+                  <tr>
+                    <td>03</td>
+                    <td>format_signatures</td>
+                    <td>94</td>
+                    <td>Indexed map</td>
+                  </tr>
+                  <tr>
+                    <td>04</td>
+                    <td>audit_checksums</td>
+                    <td>12,640</td>
+                    <td>SHA-256 hex</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="preview-panel" role="tabpanel" id="pv-panel-hex" aria-labelledby="pv-tab-hex" hidden="until-found">
+            <div class="preview-body">
+              <div class="preview-filebar">
+                <span class="preview-filename">libnative_security_arena.so</span>
+                <span class="preview-stat">ELF64 ARM64 &middot; 16 KB LOAD Align</span>
+              </div>
+              <pre class="hex-dump"><span class="hex-offset">00000000:</span> 7f 45 4c 46 02 01 01 00  00 00 00 00 00 00 00 00  <span class="hex-ascii">|.ELF............|</span>
+<span class="hex-offset">00000010:</span> 03 00 b7 00 01 00 00 00  00 00 00 00 00 00 00 00  <span class="hex-ascii">|................|</span>
+<span class="hex-offset">00000020:</span> 40 00 00 00 00 00 00 00  98 7e 01 00 00 00 00 00  <span class="hex-ascii">|@........~......|</span>
+<span class="hex-offset">00000030:</span> 00 00 00 00 40 00 38 00  09 00 40 00 1c 00 1b 00  <span class="hex-ascii">|....@.8...@.....|</span></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="formats">
+      <div class="container">
+        <div class="section-header">
+          <h2 class="section-title">Supported formats</h2>
+          <p class="section-lead">
+            Every engine is compiled into the application cleanly under GPL-3.0-compatible licenses, requiring zero internet downloads to open documents, CAD models, databases, archives, or media.
+          </p>
+        </div>
+
+        <div class="format-toolbar">
+          <div class="search-field">
+            <label for="format-search">Filter by extension or format</label>
+            <div class="search-input-wrap">
+              <input
+                id="format-search"
+                class="search-input"
+                type="search"
+                placeholder="Try pdf, dwg, duckdb, heic, 7z"
+                autocomplete="off"
+                spellcheck="false"
+              >
+            </div>
+          </div>
+          <p id="format-search-status" class="search-status" aria-live="polite">
+            84 format entries across 7 categories
+          </p>
+        </div>
+
+        <div id="formats-tabs" data-tabs>
+          <div class="tablist" role="tablist" aria-label="Format categories">
+            <button type="button" class="tab-btn" role="tab" id="fmt-tab-all" data-panel="panel-fmt-all" aria-selected="true" tabindex="0">All categories</button>
+            <button type="button" class="tab-btn" role="tab" id="fmt-tab-docs" data-panel="panel-fmt-docs" aria-selected="false" tabindex="-1">Documents &amp; E-books</button>
+            <button type="button" class="tab-btn" role="tab" id="fmt-tab-office" data-panel="panel-fmt-office" aria-selected="false" tabindex="-1">Spreadsheets &amp; Slides</button>
+            <button type="button" class="tab-btn" role="tab" id="fmt-tab-cad" data-panel="panel-fmt-cad" aria-selected="false" tabindex="-1">Graphics &amp; 3D / CAD</button>
+            <button type="button" class="tab-btn" role="tab" id="fmt-tab-db" data-panel="panel-fmt-db" aria-selected="false" tabindex="-1">Databases &amp; Data</button>
+            <button type="button" class="tab-btn" role="tab" id="fmt-tab-arch" data-panel="panel-fmt-arch" aria-selected="false" tabindex="-1">Archives &amp; Disk Images</button>
+            <button type="button" class="tab-btn" role="tab" id="fmt-tab-media" data-panel="panel-fmt-media" aria-selected="false" tabindex="-1">Audio &amp; Video</button>
+            <button type="button" class="tab-btn" role="tab" id="fmt-tab-eng" data-panel="panel-fmt-eng" aria-selected="false" tabindex="-1">Engineering &amp; Fonts</button>
+          </div>
+
+          <div role="tabpanel" id="panel-fmt-all" aria-labelledby="fmt-tab-all" tabindex="0">
+            <div class="tabpanel-body format-grid">
+              <article class="format-card">
+                <div class="format-card-head">
+                  <h3>Documents &amp; E-books</h3>
+                  <span class="format-count">14 entries</span>
+                </div>
+                <p class="format-summary">Bundled with 16 open-source metric-compatible font families, reflow mode, and password prompts for encrypted PDF/Office/MOBI files.</p>
+                <ul class="ext-list">
+                  <li class="ext-chip" data-keywords="ocr hybrid pdf">PDF</li>
+                  <li class="ext-chip">DjVu</li>
+                  <li class="ext-chip">EPUB</li>
+                  <li class="ext-chip">FB2</li>
+                  <li class="ext-chip">AZW3</li>
+                  <li class="ext-chip">MOBI</li>
+                  <li class="ext-chip">DOC</li>
+                  <li class="ext-chip">DOCX</li>
+                  <li class="ext-chip">ODT</li>
+                  <li class="ext-chip">RTF</li>
+                  <li class="ext-chip" data-keywords="onenote">ONE</li>
+                  <li class="ext-chip" data-keywords="web sandbox">MHTML</li>
+                  <li class="ext-chip" data-keywords="web sandbox ocr">HTML</li>
+                  <li class="ext-chip">TXT</li>
+                </ul>
+              </article>
+
+              <article class="format-card">
+                <div class="format-card-head">
+                  <h3>Spreadsheets &amp; Presentations</h3>
+                  <span class="format-count">9 entries</span>
+                </div>
+                <p class="format-summary">Dedicated OOXML/ODF spreadsheet grid and streaming RFC 4180 CSV/TSV paging with workbook sheet switching and slide rendering.</p>
+                <ul class="ext-list">
+                  <li class="ext-chip" data-keywords="excel workbook">XLSX</li>
+                  <li class="ext-chip" data-keywords="excel binary">XLSB</li>
+                  <li class="ext-chip" data-keywords="excel">XLS</li>
+                  <li class="ext-chip" data-keywords="calc">ODS</li>
+                  <li class="ext-chip">CSV</li>
+                  <li class="ext-chip">TSV</li>
+                  <li class="ext-chip" data-keywords="powerpoint">PPTX</li>
+                  <li class="ext-chip" data-keywords="powerpoint">PPT</li>
+                  <li class="ext-chip" data-keywords="impress">ODP</li>
+                </ul>
+              </article>
+
+              <article class="format-card">
+                <div class="format-card-head">
+                  <h3>Graphics, Vector &amp; 3D / CAD</h3>
+                  <span class="format-count">23 entries</span>
+                </div>
+                <p class="format-summary">Hardware OpenGL ES 3.0 mesh rendering with Draco/meshopt decoding alongside vector SVG and modern HEIC/AVIF raster viewing.</p>
+                <ul class="ext-list">
+                  <li class="ext-chip">SVG / SVGZ</li>
+                  <li class="ext-chip">STL</li>
+                  <li class="ext-chip">OBJ</li>
+                  <li class="ext-chip">DXF</li>
+                  <li class="ext-chip" data-keywords="autocad">DWG</li>
+                  <li class="ext-chip" data-keywords="sat sab">ACIS</li>
+                  <li class="ext-chip" data-keywords="blender">BLEND</li>
+                  <li class="ext-chip" data-keywords="usda usdc usdz pixar">USD / USDZ</li>
+                  <li class="ext-chip" data-keywords="draco">GLTF / GLB</li>
+                  <li class="ext-chip">FBX</li>
+                  <li class="ext-chip">3MF</li>
+                  <li class="ext-chip" data-keywords="collada">DAE / ZAE</li>
+                  <li class="ext-chip" data-keywords="stp">STEP / STP</li>
+                  <li class="ext-chip" data-keywords="igs">IGES / IGS</li>
+                  <li class="ext-chip">PLY</li>
+                  <li class="ext-chip">OFF</li>
+                  <li class="ext-chip">3DS</li>
+                  <li class="ext-chip">PNG / JPG</li>
+                  <li class="ext-chip">WEBP / GIF</li>
+                  <li class="ext-chip">BMP / ICO</li>
+                  <li class="ext-chip">TIFF</li>
+                  <li class="ext-chip">HEIC</li>
+                  <li class="ext-chip">AVIF</li>
+                </ul>
+              </article>
+
+              <article class="format-card">
+                <div class="format-card-head">
+                  <h3>Databases &amp; Structured Data</h3>
+                  <span class="format-count">11 entries</span>
+                </div>
+                <p class="format-summary">Windowed table inspection for analytical columnar files, embedded relational stores, WAL journals, and syntax-highlighted code.</p>
+                <ul class="ext-list">
+                  <li class="ext-chip" data-keywords="wal shm">SQLite</li>
+                  <li class="ext-chip" data-keywords="mdb accdb">MS Access</li>
+                  <li class="ext-chip" data-keywords="apache">Parquet</li>
+                  <li class="ext-chip">DuckDB</li>
+                  <li class="ext-chip">Realm</li>
+                  <li class="ext-chip" data-keywords="dbase">DBF</li>
+                  <li class="ext-chip">BSON</li>
+                  <li class="ext-chip">JSON / JSONL</li>
+                  <li class="ext-chip">XML</li>
+                  <li class="ext-chip" data-keywords="markdown">MD</li>
+                  <li class="ext-chip" data-keywords="source code">Code</li>
+                </ul>
+              </article>
+
+              <article class="format-card">
+                <div class="format-card-head">
+                  <h3>Archives &amp; Disk Images</h3>
+                  <span class="format-count">10 entries</span>
+                </div>
+                <p class="format-summary">Browse directory trees with path-traversal protection and open nested files directly inside the isolated session without extracting to disk.</p>
+                <ul class="ext-list">
+                  <li class="ext-chip">ZIP</li>
+                  <li class="ext-chip">JAR</li>
+                  <li class="ext-chip" data-keywords="password">7Z</li>
+                  <li class="ext-chip" data-keywords="rar4 rar5">RAR (v4/v5)</li>
+                  <li class="ext-chip">TAR</li>
+                  <li class="ext-chip">GZ</li>
+                  <li class="ext-chip">BZ2</li>
+                  <li class="ext-chip">XZ</li>
+                  <li class="ext-chip">TGZ</li>
+                  <li class="ext-chip" data-keywords="rock ridge">ISO</li>
+                </ul>
+              </article>
+
+              <article class="format-card">
+                <div class="format-card-head">
+                  <h3>Audio &amp; Video Media</h3>
+                  <span class="format-count">11 entries</span>
+                </div>
+                <p class="format-summary">Includes SRT/VTT/SSA/ASS/PGS/VobSub/DVB subtitles, track switching, variable playback speed, Picture-in-Picture, and AudioTrack quality modes.</p>
+                <ul class="ext-list">
+                  <li class="ext-chip">MP3</li>
+                  <li class="ext-chip" data-keywords="adpcm">WAV</li>
+                  <li class="ext-chip">AAC</li>
+                  <li class="ext-chip">FLAC</li>
+                  <li class="ext-chip">OGG</li>
+                  <li class="ext-chip">M4A</li>
+                  <li class="ext-chip">MP4</li>
+                  <li class="ext-chip">MKV</li>
+                  <li class="ext-chip">WEBM</li>
+                  <li class="ext-chip">AVI</li>
+                  <li class="ext-chip" data-keywords="subtitles">SRT / VTT / SSA</li>
+                </ul>
+              </article>
+
+              <article class="format-card">
+                <div class="format-card-head">
+                  <h3>Engineering &amp; Typography</h3>
+                  <span class="format-count">6 entries</span>
+                </div>
+                <p class="format-summary">Built-in HEX inspector streams raw bytes of any non-DRM, unencrypted file via stateless positional reads, plus standalone font specimen preview.</p>
+                <ul class="ext-list">
+                  <li class="ext-chip" data-keywords="binary raw bytes">HEX Inspector</li>
+                  <li class="ext-chip" data-keywords="font">TTF</li>
+                  <li class="ext-chip" data-keywords="font">OTF</li>
+                  <li class="ext-chip" data-keywords="font">TTC</li>
+                  <li class="ext-chip" data-keywords="font">WOFF</li>
+                  <li class="ext-chip" data-keywords="font">WOFF2</li>
+                </ul>
+              </article>
+            </div>
+
+            <div id="format-empty" class="empty-state" hidden>
+              <span>No built-in engine matched that extension. Unencrypted non-DRM files can still be inspected in raw HEX mode.</span>
+              <button type="button" id="format-reset" class="btn btn-secondary btn-small">Reset filter</button>
+            </div>
+          </div>
+
+          <div role="tabpanel" id="panel-fmt-docs" aria-labelledby="fmt-tab-docs" hidden="until-found">
+            <div class="tabpanel-body">
+              <article class="format-card">
+                <div class="format-card-head">
+                  <h3>Documents, E-books &amp; Font Rendering</h3>
+                  <span class="format-count">PDF &bull; DjVu &bull; Word &bull; E-books</span>
+                </div>
+                <p class="format-summary">Supports native PDF glyph indexing paired with on-demand PaddleOCR scan recognition, reflow text layout, and safe HTML/MHTML WebView sandboxing with network requests blocked.</p>
+                <ul class="ext-list">
+                  <li class="ext-chip">PDF</li>
+                  <li class="ext-chip">DjVu</li>
+                  <li class="ext-chip">EPUB</li>
+                  <li class="ext-chip">FB2</li>
+                  <li class="ext-chip">AZW3</li>
+                  <li class="ext-chip">MOBI</li>
+                  <li class="ext-chip">DOC</li>
+                  <li class="ext-chip">DOCX</li>
+                  <li class="ext-chip">ODT</li>
+                  <li class="ext-chip">RTF</li>
+                  <li class="ext-chip">ONE</li>
+                  <li class="ext-chip">MHTML</li>
+                  <li class="ext-chip">HTML</li>
+                  <li class="ext-chip">TXT</li>
+                </ul>
+              </article>
+            </div>
+          </div>
+
+          <div role="tabpanel" id="panel-fmt-office" aria-labelledby="fmt-tab-office" hidden="until-found">
+            <div class="tabpanel-body">
+              <article class="format-card">
+                <div class="format-card-head">
+                  <h3>Spreadsheets &amp; Presentations</h3>
+                  <span class="format-count">OOXML &bull; ODF &bull; Delimited</span>
+                </div>
+                <p class="format-summary">Parses shared strings and formula results across multi-sheet workbooks without loading huge CSV/TSV files eagerly into memory, plus slide layouts for PPTX, PPT, and ODP.</p>
+                <ul class="ext-list">
+                  <li class="ext-chip">XLSX</li>
+                  <li class="ext-chip">XLSB</li>
+                  <li class="ext-chip">XLS</li>
+                  <li class="ext-chip">ODS</li>
+                  <li class="ext-chip">CSV</li>
+                  <li class="ext-chip">TSV</li>
+                  <li class="ext-chip">PPTX</li>
+                  <li class="ext-chip">PPT</li>
+                  <li class="ext-chip">ODP</li>
+                </ul>
+              </article>
+            </div>
+          </div>
+
+          <div role="tabpanel" id="panel-fmt-cad" aria-labelledby="fmt-tab-cad" hidden="until-found">
+            <div class="tabpanel-body">
+              <article class="format-card">
+                <div class="format-card-head">
+                  <h3>Graphics, Vector &amp; 3D / CAD Engines</h3>
+                  <span class="format-count">GLES 3.0 &bull; Vector &bull; Raster</span>
+                </div>
+                <p class="format-summary">Mesh buffers copy out of SharedMemory before scene decoding to prevent TOCTOU tampering, reuse VBO topology during playback, and render smoothly on TextureView.</p>
+                <ul class="ext-list">
+                  <li class="ext-chip">SVG</li>
+                  <li class="ext-chip">SVGZ</li>
+                  <li class="ext-chip">STL</li>
+                  <li class="ext-chip">OBJ</li>
+                  <li class="ext-chip">DXF</li>
+                  <li class="ext-chip">DWG</li>
+                  <li class="ext-chip">ACIS (SAT/SAB)</li>
+                  <li class="ext-chip">BLEND</li>
+                  <li class="ext-chip">USD / USDA / USDC / USDZ</li>
+                  <li class="ext-chip">GLTF / GLB</li>
+                  <li class="ext-chip">FBX</li>
+                  <li class="ext-chip">3MF</li>
+                  <li class="ext-chip">DAE / ZAE</li>
+                  <li class="ext-chip">STEP / STP</li>
+                  <li class="ext-chip">IGES / IGS</li>
+                  <li class="ext-chip">PLY</li>
+                  <li class="ext-chip">OFF</li>
+                  <li class="ext-chip">3DS</li>
+                  <li class="ext-chip">PNG / JPG / WEBP / GIF</li>
+                  <li class="ext-chip">BMP / ICO / TIFF</li>
+                  <li class="ext-chip">HEIC / AVIF</li>
+                </ul>
+              </article>
+            </div>
+          </div>
+
+          <div role="tabpanel" id="panel-fmt-db" aria-labelledby="fmt-tab-db" hidden="until-found">
+            <div class="tabpanel-body">
+              <article class="format-card">
+                <div class="format-card-head">
+                  <h3>Databases &amp; Structured Data</h3>
+                  <span class="format-count">Relational &bull; Columnar &bull; Code</span>
+                </div>
+                <p class="format-summary">Companion WAL/SHM journals resolve through canonical path validation alongside SAF tree verification, while DBF, DuckDB, Parquet, SQLite, Realm, and MS Access stream windowed rows.</p>
+                <ul class="ext-list">
+                  <li class="ext-chip">SQLite</li>
+                  <li class="ext-chip">MS Access (MDB/ACCDB)</li>
+                  <li class="ext-chip">Apache Parquet</li>
+                  <li class="ext-chip">DuckDB</li>
+                  <li class="ext-chip">Realm</li>
+                  <li class="ext-chip">dBase (DBF)</li>
+                  <li class="ext-chip">BSON</li>
+                  <li class="ext-chip">JSON / JSONL</li>
+                  <li class="ext-chip">XML</li>
+                  <li class="ext-chip">Markdown (MD)</li>
+                  <li class="ext-chip">Source Code</li>
+                </ul>
+              </article>
+            </div>
+          </div>
+
+          <div role="tabpanel" id="panel-fmt-arch" aria-labelledby="fmt-tab-arch" hidden="until-found">
+            <div class="tabpanel-body">
+              <article class="format-card">
+                <div class="format-card-head">
+                  <h3>Archives &amp; Disk Images</h3>
+                  <span class="format-count">Streaming Nested Virtual Open</span>
+                </div>
+                <p class="format-summary">Supports nested virtual inspection of entries inside compressed containers without polluting app storage, including encrypted 7Z archives when the user supplies a password.</p>
+                <ul class="ext-list">
+                  <li class="ext-chip">ZIP</li>
+                  <li class="ext-chip">JAR</li>
+                  <li class="ext-chip">7Z</li>
+                  <li class="ext-chip">RAR (v4/v5)</li>
+                  <li class="ext-chip">TAR</li>
+                  <li class="ext-chip">GZ</li>
+                  <li class="ext-chip">BZ2</li>
+                  <li class="ext-chip">XZ</li>
+                  <li class="ext-chip">TGZ</li>
+                  <li class="ext-chip">ISO (Rock Ridge)</li>
+                </ul>
+              </article>
+            </div>
+          </div>
+
+          <div role="tabpanel" id="panel-fmt-media" aria-labelledby="fmt-tab-media" hidden="until-found">
+            <div class="tabpanel-body">
+              <article class="format-card">
+                <div class="format-card-head">
+                  <h3>Audio &amp; Video Playback</h3>
+                  <span class="format-count">Hardware &amp; Software Pipelines</span>
+                </div>
+                <p class="format-summary">Media headers, DRM checks, AVI index tables, and embedded or external subtitle tracks are screened out-of-process in `:render` before MediaSession playback begins.</p>
+                <ul class="ext-list">
+                  <li class="ext-chip">MP3</li>
+                  <li class="ext-chip">WAV (PCM / ADPCM)</li>
+                  <li class="ext-chip">AAC</li>
+                  <li class="ext-chip">FLAC</li>
+                  <li class="ext-chip">OGG</li>
+                  <li class="ext-chip">M4A</li>
+                  <li class="ext-chip">MP4</li>
+                  <li class="ext-chip">MKV</li>
+                  <li class="ext-chip">WEBM</li>
+                  <li class="ext-chip">AVI</li>
+                  <li class="ext-chip">SRT / VTT / SSA / ASS</li>
+                  <li class="ext-chip">PGS / VobSub / DVB Subs</li>
+                </ul>
+              </article>
+            </div>
+          </div>
+
+          <div role="tabpanel" id="panel-fmt-eng" aria-labelledby="fmt-tab-eng" hidden="until-found">
+            <div class="tabpanel-body">
+              <article class="format-card">
+                <div class="format-card-head">
+                  <h3>Engineering HEX &amp; OpenType Fonts</h3>
+                  <span class="format-count">Raw Inspection &bull; Specimens</span>
+                </div>
+                <p class="format-summary">Unrecognized unencrypted, non-DRM binaries fall back cleanly to a constant-memory paged HEX viewer; font files render live glyph previews directly offline.</p>
+                <ul class="ext-list">
+                  <li class="ext-chip">HEX Inspector</li>
+                  <li class="ext-chip">TTF</li>
+                  <li class="ext-chip">OTF</li>
+                  <li class="ext-chip">TTC</li>
+                  <li class="ext-chip">WOFF</li>
+                  <li class="ext-chip">WOFF2</li>
+                </ul>
+              </article>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="security">
+      <div class="container">
+        <div class="section-header">
+          <h2 class="section-title">Multi-process security architecture</h2>
+          <p class="section-lead">
+            Untrusted files never touch privileged application state. Parsing runs inside an ephemeral isolated UID process behind seccomp-bpf filtering, transferring only read-only bitmap tiles across SharedMemory.
+          </p>
+        </div>
+
+        <div class="arch-diagram" aria-label="Process isolation data flow">
+          <div class="arch-node">
+            <span class="arch-node-tag">:app (UI Process)</span>
+            <h3>Jetpack Compose &amp; SAF Guard</h3>
+            <ul>
+              <li>Opens <span class="mono">content://</span> or <span class="mono">file://</span> strictly read-only with <span class="mono">O_NONBLOCK</span> and <span class="mono">Os.fstat</span> FIFO rejection.</li>
+              <li>Verifies canonical paths and <span class="mono">/proc/self/fd</span> symlinks before forwarding a descriptor.</li>
+              <li>Runs on-demand local ONNX PaddleOCR and recovers seamlessly if <span class="mono">:render</span> aborts.</li>
+            </ul>
+          </div>
+
+          <div class="arch-bridge">
+            <span class="mono">AIDL + Ashmem</span>
+            <span>Read-only FD</span>
+            <span>&harr;</span>
+            <span>16 KB <span class="mono">PROT_READ</span> Tiles</span>
+          </div>
+
+          <div class="arch-node arch-node-sandbox">
+            <span class="arch-node-tag">:render (isolatedProcess=&quot;true&quot;)</span>
+            <h3>Seccomp-BPF Sandbox</h3>
+            <ul>
+              <li>Zero storage permissions, zero network sockets, <span class="mono">PR_SET_NO_NEW_PRIVS</span> enabled.</li>
+              <li>C++20 seccomp-bpf filter blocks <span class="mono">execve</span>, <span class="mono">socket</span>, <span class="mono">connect</span>, <span class="mono">ptrace</span> with <span class="mono">EPERM</span>.</li>
+              <li>Executes header triage, single-pass <span class="mono">XmlSecurity</span> prolog checks, and all 10-module parsers.</li>
+            </ul>
+          </div>
+        </div>
+
+        <div class="pillars-grid">
+          <article class="pillar-card">
+            <h3>Crash containment and instant rebind</h3>
+            <p>If a malformed multi-gigabyte archive or corrupt mesh triggers a native abort or out-of-memory error in <span class="mono">:render</span>, the UI process stays responsive, displays a localized error, and automatically rebinds.</p>
+          </article>
+
+          <article class="pillar-card">
+            <h3>On-device neural OCR and hybrid search</h3>
+            <p>Embedded PP-OCRv4 and PP-OCRv5 models recognize scanned PDFs, DjVu pages, images, office illustrations, and HTML canvas snapshots locally via ONNX Runtime without uploading a single byte.</p>
+          </article>
+
+          <article class="pillar-card">
+            <h3>16 KB alignment and bounded memory</h3>
+            <p>Native C++20 libraries and tile pools follow Android 15+ 16 KB ELF page alignment, stateless <span class="mono">Os.pread</span> direct reads, and an adaptive ring bitmap pool capped at 24 MB.</p>
+          </article>
+
+          <article class="pillar-card">
+            <h3>Lawful DRM and XML hardening</h3>
+            <p>Explicitly refuses DRM-protected Kindle KFX, Office IRM/RMS, and DRM EPUB/PDF containers, honors PDF copy-restriction permissions, and routes all XML parsing through strict XXE-blocking readers.</p>
+          </article>
+        </div>
+
+        <div class="doc-links-row">
+          <a href="https://github.com/hlebkukleuski/FullFileStudio/blob/main/docs/ARCHITECTURE.md" target="_blank" rel="noopener noreferrer">Read ARCHITECTURE.md on GitHub</a>
+          <a href="https://github.com/hlebkukleuski/FullFileStudio/blob/main/docs/PERFORMANCE.md" target="_blank" rel="noopener noreferrer">Read PERFORMANCE.md</a>
+          <a href="https://github.com/hlebkukleuski/FullFileStudio/blob/main/LICENSING.md" target="_blank" rel="noopener noreferrer">Module Licensing Matrix</a>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="support">
+      <div class="container">
+        <div class="section-header">
+          <h2 class="section-title">Support FullFileStudio</h2>
+          <p class="section-lead">
+            FullFileStudio is free, open source, and ad-free, and every feature stays free. If it helps you, you can support its development directly. Payments are handled entirely by these services; FullFileStudio never sees your payment details.
+          </p>
+        </div>
+        <div class="btn-row">
+          <a class="btn btn-primary" href="https://github.com/sponsors/hlebkukleuski" target="_blank" rel="noopener noreferrer">GitHub Sponsors</a>
+          <a class="btn btn-secondary" href="https://buymeacoffee.com/hlebkukleuski" target="_blank" rel="noopener noreferrer">Buy Me a Coffee</a>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="ratings" data-ratings-url="https://fullfile-studio-default-rtdb.asia-southeast1.firebasedatabase.app/ratings.json">
+      <div class="container">
+        <div class="section-header">
+          <h2 class="section-title">User ratings</h2>
+          <p class="section-lead">
+            Ratings are sent only when someone taps the stars inside the GitHub Standalone build: a star value, the app version, and the ID of a random anonymous Firebase account created for that install. No name, e-mail, device, or usage data is attached. Google Play users rate the app on its Play Store listing.
+          </p>
+        </div>
+
+        <div class="rating-card" aria-live="polite">
+          <div class="rating-summary">
+            <span id="rating-average" class="rating-average">&ndash;</span>
+            <div class="rating-summary-meta">
+              <div class="rating-stars" role="img" id="rating-stars" aria-label="No ratings yet">
+                <span class="rating-stars-base" aria-hidden="true">&#9733;&#9733;&#9733;&#9733;&#9733;</span>
+                <span class="rating-stars-fill" id="rating-stars-fill" aria-hidden="true">&#9733;&#9733;&#9733;&#9733;&#9733;</span>
+              </div>
+              <span id="rating-count" class="rating-count">Loading ratings&hellip;</span>
+            </div>
+          </div>
+
+          <ol class="rating-bars" id="rating-bars" aria-label="Rating distribution">
+            <li><span class="rating-bar-label">5 &#9733;</span><span class="rating-bar-track"><span class="rating-bar-fill" data-star="5"></span></span><span class="rating-bar-value" data-star-count="5">0</span></li>
+            <li><span class="rating-bar-label">4 &#9733;</span><span class="rating-bar-track"><span class="rating-bar-fill" data-star="4"></span></span><span class="rating-bar-value" data-star-count="4">0</span></li>
+            <li><span class="rating-bar-label">3 &#9733;</span><span class="rating-bar-track"><span class="rating-bar-fill" data-star="3"></span></span><span class="rating-bar-value" data-star-count="3">0</span></li>
+            <li><span class="rating-bar-label">2 &#9733;</span><span class="rating-bar-track"><span class="rating-bar-fill" data-star="2"></span></span><span class="rating-bar-value" data-star-count="2">0</span></li>
+            <li><span class="rating-bar-label">1 &#9733;</span><span class="rating-bar-track"><span class="rating-bar-fill" data-star="1"></span></span><span class="rating-bar-value" data-star-count="1">0</span></li>
+          </ol>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="sponsors" data-firebase-url="https://fullfile-studio-default-rtdb.asia-southeast1.firebasedatabase.app" data-api-key="AIzaSyC_wwUtYBGKIie9ZMAkA_T8EOpoHl4jfUs">
+      <div class="container">
+        <div class="section-header">
+          <h2 class="section-title">Sponsor wall</h2>
+          <p class="section-lead">
+            People who keep FullFileStudio free, open source, and ad-free. Supporters can add a nickname from the app or with the form below, and it appears right away. Links are not allowed: only letters of one alphabet, digits, spaces, and - _ '. Only the person who added a name can change or remove it.
+          </p>
+        </div>
+
+        <div class="sponsor-card">
+          <ul class="sponsor-list" id="sponsor-list" aria-live="polite">
+            <li class="sponsor-empty" id="sponsor-empty">Loading sponsors&hellip;</li>
+          </ul>
+
+          <form class="sponsor-form" id="sponsor-form" novalidate>
+            <h3>Add your name</h3>
+            <label class="sponsor-field">
+              <span>Nickname</span>
+              <input type="text" name="name" id="sponsor-name" minlength="2" maxlength="32" autocomplete="nickname" required>
+            </label>
+            <button type="submit" class="btn btn-secondary btn-small" id="sponsor-submit">Add my name</button>
+            <button type="button" class="btn btn-secondary btn-small" id="sponsor-remove" hidden>Remove my name</button>
+            <p class="sponsor-status" id="sponsor-status" aria-live="polite"></p>
+          </form>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="builds">
+      <div class="container">
+        <div class="section-header">
+          <h2 class="section-title">Distribution builds and verification</h2>
+          <p class="section-lead">
+            Choose the distribution channel that matches your threat model. Both variants share identical rendering, OCR, and sandbox isolation engines.
+          </p>
+        </div>
+
+        <div tabindex="0" role="region" aria-labelledby="builds-table-caption" class="table-wrapper">
+          <table class="compare-table">
+            <caption id="builds-table-caption">Comparison between GitHub Standalone and Google Play flavors</caption>
+            <thead>
+              <tr>
+                <th scope="col">Capability</th>
+                <th scope="col">GitHub Standalone</th>
+                <th scope="col">Google Play</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row">Network permissions</th>
+                <td><span class="mono">INTERNET</span> and <span class="mono">ACCESS_NETWORK_STATE</span> only for opt-in TLS 1.3 GitHub update checks and user-initiated star ratings</td>
+                <td>Zero network permissions stripped from manifest (<span class="mono">0</span> bytes transmitted)</td>
+              </tr>
+              <tr>
+                <th scope="row">Bundled engines</th>
+                <td>All offline engines bundled directly inside a single APK</td>
+                <td>Same engines modularized via Play distribution</td>
+              </tr>
+              <tr>
+                <th scope="row">App updater</th>
+                <td>Manual TLS 1.3 + SPKI CA pinning check against <span class="mono">version.json</span> and SHA-256 verification</td>
+                <td>Managed by Google Play Store updates (no <span class="mono">REQUEST_INSTALL_PACKAGES</span>)</td>
+              </tr>
+              <tr>
+                <th scope="row">Sandbox &amp; privacy</th>
+                <td><span class="mono">:render</span> isolatedProcess, seccomp-bpf, no analytics, <span class="mono">allowBackup=&quot;false&quot;</span></td>
+                <td><span class="mono">:render</span> isolatedProcess, seccomp-bpf, no analytics, <span class="mono">allowBackup=&quot;false&quot;</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="verify-card">
+          <div class="verify-head">
+            <h3>Verify Standalone Release APK</h3>
+            <span id="release-version-badge" class="verify-badge">v1.0.0 (code 5)</span>
+          </div>
+
+          <div class="checksum-box">
+            <code id="release-sha256" class="checksum-value">0f1fbb1c42b5fcfac03e6d974846e699fac2c55656e74cbf45fec9d4169b673d</code>
+            <button type="button" id="copy-sha-btn" class="btn btn-secondary btn-small">Copy SHA-256</button>
+          </div>
+
+          <div class="verify-meta">
+            <span>Check locally: <code class="mono" data-release-apk-name>sha256sum fullfilestudio-v1.0.0-imp-release.apk</code></span>
+            <span id="copy-sha-status" class="copy-status" aria-live="polite"></span>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-grid">
+      <div class="footer-brand">
+        <strong>FullFileStudio</strong>
+        <p>Developed by Hleb Kukleuski &bull; Licensed under GNU GPL v3.0 or later &bull; <a href="mailto:hlebkukleuskiprojectssupport@gmail.com">hlebkukleuskiprojectssupport@gmail.com</a></p>
+      </div>
+
+      <nav class="footer-nav" aria-label="Footer">
+        <a href="https://github.com/hlebkukleuski/FullFileStudio" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="changelog.html">Changelog</a>
+        <a href="privacy.html">Privacy</a>
+        <a href="terms.html">Terms</a>
+        <a href="licenses.html">Open Source Notices</a>
+      </nav>
+    </div>
+  </footer>
 </body>
 </html>
