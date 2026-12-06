@@ -24,7 +24,7 @@ import kotlinx.coroutines.flow.StateFlow
 
 enum class SupporterTier { NONE, RATED, DONATED }
 
-enum class DonationChannel { EXTERNAL_LINKS, WEBSITE_MENTION }
+enum class DonationChannel { EXTERNAL_LINKS, NONE }
 
 enum class SupportFailure { NETWORK, REJECTED, NOT_CONFIGURED, UNAVAILABLE }
 

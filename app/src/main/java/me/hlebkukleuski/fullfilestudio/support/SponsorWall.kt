@@ -20,7 +20,7 @@ package me.hlebkukleuski.fullfilestudio.support
 import java.text.Normalizer
 import java.util.Locale
 
-enum class SponsorWallChannel { IN_APP, WEBSITE_MENTION }
+enum class SponsorWallChannel { IN_APP, NONE }
 
 object SponsorNames {
     const val MIN_LENGTH = 2

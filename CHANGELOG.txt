@@ -1,3 +1,4 @@
+1.0.1 - 06.12.2026 - minor legal changes
 1.0.0 - 06.12.2026 - Selectable OCR text, safer link handling, project support and a Google Play build with no Google libraries.
   - Select, copy and search text recognized on scanned PDFs, photos and paused video frames
   - Copy a document's whole text, or the file itself, to the clipboard

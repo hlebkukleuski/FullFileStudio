@@ -19,6 +19,7 @@ package me.hlebkukleuski.fullfilestudio.support
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import me.hlebkukleuski.fullfilestudio.BuildConfig
 import me.hlebkukleuski.fullfilestudio.data.settings.AppLanguage
 import me.hlebkukleuski.fullfilestudio.data.support.SupportStateRepository
 import me.hlebkukleuski.fullfilestudio.ui.i18n.stringsForLanguage
@@ -149,14 +150,12 @@ class SupportStateTest {
             listOf(
                 s.rateAppButton, s.changeRatingButton, s.donateButton, s.donateDialogTitle, s.donateDialogBody,
                 s.ocrGratitudeBody, s.ratingThanksMessage, s.donateSupporterStatus, s.notNowButton,
-                s.donateWebsiteNote, s.sponsorWebsiteNote, s.sponsorRemoveButton, s.sponsorRemovedMessage,
+                s.sponsorRemoveButton, s.sponsorRemovedMessage,
                 s.sponsorWallBody, s.sponsorInvalidInput, s.sponsorSubmittedMessage,
                 s.sponsorNetworkError, s.sponsorRejectedError, s.sponsorUnavailableError
             ).forEach { assertTrue("blank support string for $lang", it.isNotBlank()) }
             assertTrue(s.starContentDescription(3).contains("3"))
             assertTrue(s.sponsorListedAs("Jane Doe").contains("Jane Doe"))
-            assertTrue("website note must name the site for $lang", s.donateWebsiteNote.contains("fullfile.studio"))
-            assertFalse("website note must not contain a link for $lang", s.donateWebsiteNote.contains("://"))
             if (lang != AppLanguage.EN) {
                 assertNotEquals("rateAppButton untranslated for $lang", english.rateAppButton, s.rateAppButton)
                 assertNotEquals("changeRatingButton untranslated for $lang", english.changeRatingButton, s.changeRatingButton)
@@ -174,5 +173,17 @@ class SupportStateTest {
         assertFalse(SupportStateRepository(context).supportButtonsColored.value)
         settings.setSupportButtonsColored(true)
         assertTrue(SupportStateRepository(context).supportButtonsColored.value)
+    }
+
+    @Test
+    fun flavorSupportGatewayDisablesDonationsOnGooglePlay() {
+        val gateway = FlavorSupportGateway(context, SupportStateRepository(context))
+        if (BuildConfig.ALLOW_CUSTOM_SERVER_DOWNLOADS) {
+            assertEquals(DonationChannel.EXTERNAL_LINKS, gateway.donationChannel)
+            assertEquals(SponsorWallChannel.IN_APP, gateway.sponsorWallChannel)
+        } else {
+            assertEquals(DonationChannel.NONE, gateway.donationChannel)
+            assertEquals(SponsorWallChannel.NONE, gateway.sponsorWallChannel)
+        }
     }
 }

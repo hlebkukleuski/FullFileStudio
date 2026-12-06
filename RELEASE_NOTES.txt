@@ -1,13 +1,1 @@
-Selectable OCR text, safer link handling, project support and a Google Play build with no Google libraries.
-- Select, copy and search text recognized on scanned PDFs, photos and paused video frames
-- Copy a document's whole text, or the file itself, to the clipboard
-- Links ask before opening; the GitHub build opens them in an isolated in-app browser
-- Rate the app and support the project from the side drawer, with an optional sponsor wall
-- Picture-in-picture video and video aspect-ratio modes
-- Graphical subtitles: PGS, VobSub and DVB
-- Large DBF tables open page by page; reworked SQLite, Realm and DuckDB readers
-- PDF text layer extraction for search and selection
-- OpenGL ES 3.0 renderer for 3D models
-- File inspection now runs inside the isolated sandbox process, with stricter XML validation
-- Google Play build: no Google libraries, no network access, no payment code
-- Redesigned fullfile.studio website
+minor legal changes

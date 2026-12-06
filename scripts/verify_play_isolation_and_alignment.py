@@ -40,6 +40,12 @@ FORBIDDEN_DEX_BYTES = [
     b"InAppBillingService",
     b"buymeacoffee",
     b"github.com/sponsors",
+    b"CryptoDonationWallets",
+    b"bitcoin:",
+    b"ethereum:",
+    b"monero:",
+    b"solana:",
+    b"ton://",
 ]
 
 FORBIDDEN_LIBRARY_PACKAGES = (

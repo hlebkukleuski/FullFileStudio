@@ -353,7 +353,8 @@ fun ReaderRootScreen(
                     }
                 }
 
-                if (isOcrGratitudePromptVisible) {
+                val donationsEnabled = viewModel.container.supportGateway.donationChannel != me.hlebkukleuski.fullfilestudio.support.DonationChannel.NONE
+                if (donationsEnabled && isOcrGratitudePromptVisible) {
                     OcrGratitudeDialog(
                         onAccept = {
                             viewModel.container.supportState.dismissOcrGratitudePrompt()
@@ -362,7 +363,7 @@ fun ReaderRootScreen(
                         onDismiss = { viewModel.container.supportState.dismissOcrGratitudePrompt() }
                     )
                 }
-                if (showGratitudeDonationDialog) {
+                if (donationsEnabled && showGratitudeDonationDialog) {
                     DonationDialog(
                         gateway = viewModel.container.supportGateway,
                         supportState = viewModel.container.supportState,

@@ -34,8 +34,8 @@ class FlavorSupportGateway(
 
     private val packageName: String = appContext.packageName
 
-    override val donationChannel: DonationChannel = DonationChannel.WEBSITE_MENTION
-    override val sponsorWallChannel: SponsorWallChannel = SponsorWallChannel.WEBSITE_MENTION
+    override val donationChannel: DonationChannel = DonationChannel.NONE
+    override val sponsorWallChannel: SponsorWallChannel = SponsorWallChannel.NONE
     override val donationState: StateFlow<DonationUiState> = MutableStateFlow(DonationUiState()).asStateFlow()
 
     override fun refreshDonationOptions() = Unit

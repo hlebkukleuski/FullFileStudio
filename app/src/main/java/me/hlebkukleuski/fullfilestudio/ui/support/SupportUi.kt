@@ -208,6 +208,7 @@ fun DrawerSupportSection(
     val ratingStars by supportState.ratingStars.collectAsState()
     val hasDonated by supportState.hasDonated.collectAsState()
     val colored by supportState.supportButtonsColored.collectAsState()
+    val donationsEnabled = gateway.donationChannel != DonationChannel.NONE
     val rateStyle = rememberRateButtonStyle(colored)
     val donateStyle = rememberDonateButtonStyle(colored)
     var showDonationDialog by remember { mutableStateOf(false) }
@@ -215,7 +216,7 @@ fun DrawerSupportSection(
     var isSubmittingInline by remember { mutableStateOf(false) }
     var pendingInlineStars by remember { mutableIntStateOf(0) }
 
-    if (showDonationDialog) {
+    if (donationsEnabled && showDonationDialog) {
         DonationDialog(gateway = gateway, supportState = supportState, onDismiss = { showDonationDialog = false })
     }
     if (showRatingDialog && activity != null) {
@@ -228,19 +229,21 @@ fun DrawerSupportSection(
         )
     }
 
-    SupportActionButton(
-        style = donateStyle,
-        onClick = { showDonationDialog = true }
-    ) {
-        AdaptiveButtonLabel(
-            text = if (hasDonated) strings.donateSupporterStatus else strings.donateButton,
-            color = donateStyle.content,
-            modifier = Modifier.weight(1f, fill = false)
-        )
-        Spacer(Modifier.width(6.dp))
-        Text(ELITE_HAT_EMOJI, fontSize = 18.sp)
+    if (donationsEnabled) {
+        SupportActionButton(
+            style = donateStyle,
+            onClick = { showDonationDialog = true }
+        ) {
+            AdaptiveButtonLabel(
+                text = if (hasDonated) strings.donateSupporterStatus else strings.donateButton,
+                color = donateStyle.content,
+                modifier = Modifier.weight(1f, fill = false)
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(ELITE_HAT_EMOJI, fontSize = 18.sp)
+        }
+        Spacer(Modifier.height(10.dp))
     }
-    Spacer(Modifier.height(10.dp))
 
     if (ratingStars == 0) {
         Surface(
@@ -473,6 +476,7 @@ fun DonationDialog(
     supportState: SupportStateRepository,
     onDismiss: () -> Unit
 ) {
+    if (gateway.donationChannel == DonationChannel.NONE) return
     val palette = LocalAppPalette.current
     val strings = LocalAppStrings.current
     val context = LocalContext.current
@@ -532,22 +536,6 @@ fun DonationDialog(
                 }
                 Spacer(Modifier.height(14.dp))
 
-                if (gateway.donationChannel == DonationChannel.WEBSITE_MENTION) {
-                    Text(
-                        text = strings.donateWebsiteNote,
-                        color = palette.primaryText,
-                        fontSize = 14.sp,
-                        lineHeight = 20.sp,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(palette.surfaceElevated)
-                            .border(1.dp, palette.border, RoundedCornerShape(10.dp))
-                            .padding(12.dp)
-                    )
-                    Spacer(Modifier.height(10.dp))
-                }
-
                 val linkOptions = state.options.filter { it.kind != DonationOptionKind.CRYPTO_WALLET }
                 val walletOptions = state.options.filter { it.kind == DonationOptionKind.CRYPTO_WALLET }
 
@@ -589,7 +577,7 @@ fun DonationDialog(
                     Text(strings.donateExternalLinksNote, color = palette.secondaryText, fontSize = 11.sp, lineHeight = 15.sp)
                 }
 
-                if (hasDonated) {
+                if (hasDonated && gateway.sponsorWallChannel != SponsorWallChannel.NONE) {
                     Spacer(Modifier.height(14.dp))
                     HorizontalDivider(color = palette.border)
                     Spacer(Modifier.height(12.dp))
@@ -653,12 +641,9 @@ private fun SponsorWallSection(
     var isSubmitting by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
 
+    if (gateway.sponsorWallChannel == SponsorWallChannel.NONE) return
     Text(strings.sponsorWallTitle, color = palette.primaryText, fontWeight = FontWeight.Bold, fontSize = 15.sp)
     Spacer(Modifier.height(6.dp))
-    if (gateway.sponsorWallChannel == SponsorWallChannel.WEBSITE_MENTION) {
-        Text(strings.sponsorWebsiteNote, color = palette.secondaryText, fontSize = 12.sp, lineHeight = 16.sp)
-        return
-    }
     Text(strings.sponsorWallBody, color = palette.secondaryText, fontSize = 12.sp, lineHeight = 16.sp)
     published?.let { current ->
         Spacer(Modifier.height(6.dp))
