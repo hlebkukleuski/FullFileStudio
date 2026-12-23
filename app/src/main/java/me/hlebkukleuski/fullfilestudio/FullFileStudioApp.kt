@@ -23,8 +23,10 @@ import android.os.Process
 import android.os.StrictMode
 import android.webkit.WebView
 import me.hlebkukleuski.fullfilestudio.browser.BrowserProcess
+import me.hlebkukleuski.fullfilestudio.browser.HtmlSandboxProcess
 import me.hlebkukleuski.fullfilestudio.core.document.OfficeFonts
 import me.hlebkukleuski.fullfilestudio.core.engine.AdaptiveRingBitmapPool
+import me.hlebkukleuski.fullfilestudio.core.security.SecurityArena
 import me.hlebkukleuski.fullfilestudio.di.AppContainer
 import me.hlebkukleuski.fullfilestudio.di.DefaultAppContainer
 import me.hlebkukleuski.fullfilestudio.ocr.PaddleOcrManager
@@ -40,8 +42,14 @@ class FullFileStudioApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        if (BrowserProcess.isBrowserProcess(getProcessName())) {
+        val procName = getProcessName()
+        if (BrowserProcess.isBrowserProcess(procName)) {
             WebView.setDataDirectorySuffix(BrowserProcess.WEBVIEW_DATA_SUFFIX)
+            return
+        }
+        if (HtmlSandboxProcess.isHtmlSandboxProcess(procName)) {
+            WebView.setDataDirectorySuffix(HtmlSandboxProcess.WEBVIEW_DATA_SUFFIX)
+            HtmlSandboxProcess.isKernelSeccompActive = SecurityArena.safeSetupHtmlSandboxSeccomp()
             return
         }
         val isolated = Process.isIsolated()
@@ -82,14 +90,16 @@ class FullFileStudioApp : Application() {
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         @Suppress("DEPRECATION")
-        val isForegroundLowMemory = level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
-            level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+        val isSevereMemoryPressure = level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+            level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+            level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE
         val isBackgroundHidden = level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
 
-        if (isForegroundLowMemory || isBackgroundHidden) {
+        if (isSevereMemoryPressure || isBackgroundHidden) {
             AdaptiveRingBitmapPool.trimToZero()
-            if (isForegroundLowMemory && !Process.isIsolated()) {
-                PaddleOcrManager.release()
+            val proc = getProcessName()
+            if (!Process.isIsolated() && !BrowserProcess.isBrowserProcess(proc) && !HtmlSandboxProcess.isHtmlSandboxProcess(proc)) {
+                PaddleOcrManager.trimMemoryAsync(aggressive = isSevereMemoryPressure)
             }
         }
     }
@@ -97,8 +107,9 @@ class FullFileStudioApp : Application() {
     override fun onLowMemory() {
         super.onLowMemory()
         AdaptiveRingBitmapPool.trimToZero()
-        if (!Process.isIsolated()) {
-            PaddleOcrManager.release()
+        val proc = getProcessName()
+        if (!Process.isIsolated() && !BrowserProcess.isBrowserProcess(proc) && !HtmlSandboxProcess.isHtmlSandboxProcess(proc)) {
+            PaddleOcrManager.trimMemoryAsync(aggressive = true)
         }
     }
 }

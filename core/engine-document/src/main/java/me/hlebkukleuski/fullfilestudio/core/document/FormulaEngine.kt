@@ -101,7 +101,13 @@ class ExcelFormula private constructor(private val root: Node) {
 
     fun evaluateRaw(ctx: FormulaContext, row: Int = 0, col: Int = 0, sheet: String? = null): Any? {
         val ev = Evaluation(ctx, row, col, sheet)
-        return try { eval(root, ev) } catch (e: Exception) { FormulaError.VALUE }
+        return try {
+            eval(root, ev)
+        } catch (_: StackOverflowError) {
+            FormulaError.CALC
+        } catch (_: Exception) {
+            FormulaError.VALUE
+        }
     }
 
     private fun scalarResult(v: Any?, ev: Evaluation): Any? = when (v) {
@@ -116,12 +122,23 @@ class ExcelFormula private constructor(private val root: Node) {
     }
 
     companion object {
+        private const val MAX_FORMULA_CHARS = 65_536
+        private const val MAX_PARSE_DEPTH = 96
+        private const val MAX_ARRAY_CELLS = 2_000_000L
+        private const val MAX_STRING_RESULT_CHARS = 65_536
         private val cache = java.util.concurrent.ConcurrentHashMap<String, ExcelFormula>()
         private val FAILED = ExcelFormula(ErrN(FormulaError.NAME))
 
         fun compile(text: String): ExcelFormula? {
+            if (text.length > MAX_FORMULA_CHARS) return null
             cache[text]?.let { return if (it === FAILED) null else it }
-            val f = try { ExcelFormula(Parser(text).parseAll()) } catch (e: Exception) { null }
+            val f = try {
+                ExcelFormula(Parser(text).parseAll())
+            } catch (_: StackOverflowError) {
+                null
+            } catch (_: Exception) {
+                null
+            }
             if (cache.size > 20000) cache.clear()
             cache[text] = f ?: FAILED
             return f
@@ -183,6 +200,16 @@ class ExcelFormula private constructor(private val root: Node) {
     private class Parser(src: String) {
         private val s = src.trim().removePrefix("=").removePrefix("of:").removePrefix("=").trim()
         private var p = 0
+        private var parseDepth = 0
+
+        private inline fun <T> withDepth(block: () -> T): T {
+            if (++parseDepth > MAX_PARSE_DEPTH) throw IllegalArgumentException("formula nesting too deep")
+            return try {
+                block()
+            } finally {
+                parseDepth--
+            }
+        }
 
         fun parseAll(): Node {
             val n = comparison()
@@ -232,13 +259,13 @@ class ExcelFormula private constructor(private val root: Node) {
             return a
         }
 
-        private fun unary(): Node {
+        private fun unary(): Node = withDepth {
             ws()
-            if (p < s.length && s[p] == '-') { p++; return UnN('-', unary()) }
-            if (p < s.length && s[p] == '+') { p++; return unary() }
+            if (p < s.length && s[p] == '-') { p++; return@withDepth UnN('-', unary()) }
+            if (p < s.length && s[p] == '+') { p++; return@withDepth unary() }
             var x = postfix()
             while (peek("%")) { p++; x = PctN(x) }
-            return x
+            x
         }
 
         private fun postfix(): Node {
@@ -299,10 +326,12 @@ class ExcelFormula private constructor(private val root: Node) {
                 }
             }
             rowRe.find(rest)?.let { m ->
-                val r0 = m.groupValues[2].toInt() - 1
-                val r1 = m.groupValues[4].toInt() - 1
-                p += m.value.length
-                return RefN(sheet, minOf(r0, r1), 0, maxOf(r0, r1), 16383, m.groupValues[1].isNotEmpty(), true, m.groupValues[3].isNotEmpty(), true, false, true)
+                val r0 = (m.groupValues[2].toIntOrNull() ?: 0) - 1
+                val r1 = (m.groupValues[4].toIntOrNull() ?: 0) - 1
+                if (r0 in 0..1_048_575 && r1 in 0..1_048_575) {
+                    p += m.value.length
+                    return RefN(sheet, minOf(r0, r1), 0, maxOf(r0, r1), 16383, m.groupValues[1].isNotEmpty(), true, m.groupValues[3].isNotEmpty(), true, false, true)
+                }
             }
             cellRe.find(rest)?.let { m ->
                 val c = colIndex(m.groupValues[2])
@@ -315,7 +344,7 @@ class ExcelFormula private constructor(private val root: Node) {
             return null
         }
 
-        private fun primary(): Node {
+        private fun primary(): Node = withDepth {
             ws()
             if (p >= s.length) throw IllegalArgumentException("eof")
             val ch = s[p]
@@ -325,7 +354,7 @@ class ExcelFormula private constructor(private val root: Node) {
                     val n = comparison()
                     if (!peek(")")) throw IllegalArgumentException(")")
                     p++
-                    return n
+                    return@withDepth n
                 }
                 ch == '"' -> {
                     val sb = StringBuilder()
@@ -334,7 +363,7 @@ class ExcelFormula private constructor(private val root: Node) {
                         if (s[p] == '"') {
                             if (p + 1 < s.length && s[p + 1] == '"') { sb.append('"'); p += 2; continue }
                             p++
-                            return StrN(sb.toString())
+                            return@withDepth StrN(sb.toString())
                         }
                         sb.append(s[p]); p++
                     }
@@ -351,7 +380,7 @@ class ExcelFormula private constructor(private val root: Node) {
                         when (s[p]) {
                             ',' -> p++
                             ';' -> { p++; rows.add(cur); cur = ArrayList() }
-                            '}' -> { p++; rows.add(cur); return ArrN(rows) }
+                            '}' -> { p++; rows.add(cur); return@withDepth ArrN(rows) }
                             else -> throw IllegalArgumentException("array")
                         }
                     }
@@ -363,7 +392,7 @@ class ExcelFormula private constructor(private val root: Node) {
                     return ErrN(FormulaError.parse(m.value) ?: FormulaError.VALUE)
                 }
                 ch.isDigit() || (ch == '.' && p + 1 < s.length && s[p + 1].isDigit()) -> {
-                    rowRe.find(s.substring(p))?.let { return tryRef(null)!! }
+                    tryRef(null)?.let { return it }
                     val st = p
                     while (p < s.length && (s[p].isDigit() || s[p] == '.')) p++
                     if (p < s.length && (s[p] == 'E' || s[p] == 'e') && p + 1 < s.length && (s[p + 1].isDigit() || s[p + 1] == '+' || s[p + 1] == '-')) {
@@ -441,8 +470,10 @@ class ExcelFormula private constructor(private val root: Node) {
                     f.eval(f.root, ev)
                 }
                 is ArrN -> {
-                    val cols = n.rows.maxOf { it.size }
-                    val data = arrayOfNulls<Any?>(n.rows.size * cols)
+                    val cols = n.rows.maxOfOrNull { it.size } ?: 0
+                    val total = n.rows.size.toLong() * cols.toLong()
+                    if (total <= 0L || total > MAX_ARRAY_CELLS) return FormulaError.NUM
+                    val data = arrayOfNulls<Any?>(total.toInt())
                     for ((r, row) in n.rows.withIndex()) for ((c, x) in row.withIndex()) data[r * cols + c] = scalar(eval(x, ev), ev)
                     FormulaArray(n.rows.size, cols, data)
                 }
@@ -498,9 +529,11 @@ class ExcelFormula private constructor(private val root: Node) {
             val b = toArray(y, ev)
             val rows = maxOf(a?.rows ?: 1, b?.rows ?: 1)
             val cols = maxOf(a?.cols ?: 1, b?.cols ?: 1)
+            val total = rows.toLong() * cols.toLong()
+            if (total <= 0L || total > MAX_ARRAY_CELLS) return FormulaError.NUM
             val sx = if (a == null) scalar(x, ev) else null
             val sy = if (b == null) scalar(y, ev) else null
-            return FormulaArray(rows, cols, Array(rows * cols) { i -> f(at(a, sx, i / cols, i % cols), at(b, sy, i / cols, i % cols)) })
+            return FormulaArray(rows, cols, Array(total.toInt()) { i -> f(at(a, sx, i / cols, i % cols), at(b, sy, i / cols, i % cols)) })
         }
         return f(scalar(x, ev), scalar(y, ev))
     }
@@ -559,7 +592,12 @@ class ExcelFormula private constructor(private val root: Node) {
         if (x is FormulaError) return@lift2 x
         if (y is FormulaError) return@lift2 y
         when (op) {
-            "&" -> toText(x) + toText(y)
+            "&" -> {
+                val sx = toText(x)
+                val sy = toText(y)
+                if (sx.length.toLong() + sy.length.toLong() > MAX_STRING_RESULT_CHARS) FormulaError.VALUE
+                else sx + sy
+            }
             "=", "<>", "<", ">", "<=", ">=" -> {
                 val c = compare(x, y)
                 when (op) { "=" -> c == 0; "<>" -> c != 0; "<" -> c < 0; ">" -> c > 0; "<=" -> c <= 0; else -> c >= 0 }
@@ -1121,9 +1159,49 @@ class ExcelFormula private constructor(private val root: Node) {
         "QUOTIENT" -> math2(a, ev, null) { x, d -> if (d == 0.0) FormulaError.DIV0 else (x / d).let { if (it < 0) ceil(it) else floor(it) } }
         "POWER" -> math2(a, ev, null) { x, y -> if (x == 0.0 && y <= 0) FormulaError.DIV0 else x.pow(y) }
         "FACT" -> math1(a, ev) { if (it < 0 || it > 170.0) FormulaError.NUM else { var r = 1.0; for (i in 2..floor(it).toInt()) r *= i; r } }
-        "FACTDOUBLE" -> math1(a, ev) { if (it < -1) FormulaError.NUM else { var r = 1.0; var i = floor(it).toInt(); while (i > 1) { r *= i; i -= 2 }; r } }
-        "COMBIN" -> math2(a, ev, null) { nn, k -> val n0 = floor(nn); val k0 = floor(k); if (n0 < 0 || k0 < 0 || k0 > n0) FormulaError.NUM else { var r = 1.0; for (i in 1..k0.toInt()) r = r * (n0 - k0 + i) / i; Math.round(r).toDouble() } }
-        "PERMUT" -> math2(a, ev, null) { nn, k -> val n0 = floor(nn); val k0 = floor(k); if (n0 < 0 || k0 < 0 || k0 > n0) FormulaError.NUM else { var r = 1.0; for (i in 0 until k0.toInt()) r *= (n0 - i); r } }
+        "FACTDOUBLE" -> math1(a, ev) {
+            if (it < -1 || it > 300.0) FormulaError.NUM else {
+                var r = 1.0
+                var i = floor(it).toInt()
+                while (i > 1) {
+                    r *= i
+                    if (!r.isFinite()) return@math1 FormulaError.NUM
+                    i -= 2
+                }
+                r
+            }
+        }
+        "COMBIN" -> math2(a, ev, null) { nn, k ->
+            val n0 = floor(nn)
+            val k0 = floor(k)
+            if (n0 < 0 || k0 < 0 || k0 > n0) FormulaError.NUM else {
+                val kk = minOf(k0, n0 - k0)
+                if (kk > 1_000_000.0) {
+                    FormulaError.NUM
+                } else {
+                    var r = 1.0
+                    val limit = kk.toInt()
+                    for (i in 1..limit) {
+                        r = r * (n0 - kk + i) / i
+                        if (!r.isFinite()) return@math2 FormulaError.NUM
+                    }
+                    Math.round(r).toDouble()
+                }
+            }
+        }
+        "PERMUT" -> math2(a, ev, null) { nn, k ->
+            val n0 = floor(nn)
+            val k0 = floor(k)
+            if (n0 < 0 || k0 < 0 || k0 > n0 || k0 > 1_000_000.0) FormulaError.NUM else {
+                var r = 1.0
+                val limit = k0.toInt()
+                for (i in 0 until limit) {
+                    r *= (n0 - i)
+                    if (!r.isFinite()) return@math2 FormulaError.NUM
+                }
+                r
+            }
+        }
         "GCD", "LCM" -> stat(a, ev) { xs ->
             if (xs.any { it < 0 }) FormulaError.NUM else {
                 fun g(x: Long, y: Long): Long = if (y == 0L) x else g(y, x % y)
@@ -1204,29 +1282,79 @@ class ExcelFormula private constructor(private val root: Node) {
                 val s = t as String; val o = old as String; val nw = new as String
                 if (o.isEmpty()) s else if (a.size > 3) {
                     val k = (num(arg(a, 3, ev)) as? Double)?.toInt() ?: 1
-                    var idx = -1; var c = 0
-                    while (true) { idx = s.indexOf(o, idx + 1); if (idx < 0) break; c++; if (c == k) break }
-                    if (idx < 0) s else s.substring(0, idx) + nw + s.substring(idx + o.length)
-                } else s.replace(o, nw)
+                    if (k <= 0) FormulaError.VALUE else {
+                        var idx = -1; var c = 0
+                        while (true) { idx = s.indexOf(o, idx + 1); if (idx < 0) break; c++; if (c == k) break }
+                        if (idx < 0) s else if (s.length.toLong() - o.length + nw.length > MAX_STRING_RESULT_CHARS) {
+                            FormulaError.VALUE
+                        } else {
+                            s.substring(0, idx) + nw + s.substring(idx + o.length)
+                        }
+                    }
+                } else {
+                    val sb = StringBuilder(minOf(s.length, MAX_STRING_RESULT_CHARS))
+                    var pos = 0
+                    var exceeded = false
+                    while (true) {
+                        val hit = s.indexOf(o, pos)
+                        if (hit < 0) {
+                            val tailLen = s.length - pos
+                            if (sb.length + tailLen > MAX_STRING_RESULT_CHARS) { exceeded = true; break }
+                            sb.append(s, pos, s.length)
+                            break
+                        }
+                        val chunkLen = hit - pos
+                        if (sb.length + chunkLen + nw.length > MAX_STRING_RESULT_CHARS) { exceeded = true; break }
+                        sb.append(s, pos, hit).append(nw)
+                        pos = hit + o.length
+                    }
+                    if (exceeded) FormulaError.VALUE else sb.toString()
+                }
             }
         }
         "REPLACE" -> {
             val t = text(arg(a, 0, ev)); val st = numArg(a, 1, ev); val len = numArg(a, 2, ev); val nw = text(arg(a, 3, ev))
             if (t is FormulaError) t else if (st is FormulaError) st else if (len is FormulaError) len else if (nw is FormulaError) nw else {
                 val s = t as String; val s0 = ((st as Double).toInt() - 1).coerceIn(0, s.length); val e = (s0 + (len as Double).toInt()).coerceIn(s0, s.length)
-                s.substring(0, s0) + nw + s.substring(e)
+                if (s0.toLong() + (nw as String).length + (s.length - e) > MAX_STRING_RESULT_CHARS) FormulaError.VALUE
+                else s.substring(0, s0) + nw + s.substring(e)
             }
         }
         "REPT" -> { val t = text(arg(a, 0, ev)); val k = numArg(a, 1, ev); if (t is FormulaError) t else if (k is FormulaError) k else (t as String).repeat((k as Double).toInt().coerceIn(0, 32767 / maxOf(1, t.length))) }
         "EXACT" -> { val x = text(arg(a, 0, ev)); val y = text(arg(a, 1, ev)); if (x is FormulaError) x else if (y is FormulaError) y else x == y }
         "CONCATENATE", "CONCAT" -> {
             val vals = ArrayList<Any?>(); flatten(a, ev, vals)
-            vals.firstOrNull { it is FormulaError } ?: vals.joinToString("") { toText(it) }
+            val err = vals.firstOrNull { it is FormulaError }
+            if (err != null) err else {
+                val sb = StringBuilder()
+                var exceeded = false
+                for (item in vals) {
+                    val piece = toText(item)
+                    if (sb.length + piece.length > MAX_STRING_RESULT_CHARS) { exceeded = true; break }
+                    sb.append(piece)
+                }
+                if (exceeded) FormulaError.VALUE else sb.toString()
+            }
         }
         "TEXTJOIN" -> {
             val delim = toText(arg(a, 0, ev)); val skip = truthy(bool(arg(a, 1, ev)))
             val vals = ArrayList<Any?>(); flatten(a.drop(2), ev, vals)
-            vals.firstOrNull { it is FormulaError } ?: vals.filter { !(skip && (it == null || it == "")) }.joinToString(delim) { toText(it) }
+            val err = vals.firstOrNull { it is FormulaError }
+            if (err != null) err else {
+                val sb = StringBuilder()
+                var first = true
+                var exceeded = false
+                for (item in vals) {
+                    if (skip && (item == null || item == "")) continue
+                    val piece = toText(item)
+                    val addLen = piece.length + if (first) 0 else delim.length
+                    if (sb.length + addLen > MAX_STRING_RESULT_CHARS) { exceeded = true; break }
+                    if (!first) sb.append(delim)
+                    sb.append(piece)
+                    first = false
+                }
+                if (exceeded) FormulaError.VALUE else sb.toString()
+            }
         }
         "VALUE", "NUMBERVALUE" -> lift1(a.getOrNull(0), ev) { v -> if (v is Double) v else if (v is FormulaError) v else (parseNumber(toText(v)) ?: dateText(toText(v)) ?: FormulaError.VALUE) }
         "TEXT" -> {

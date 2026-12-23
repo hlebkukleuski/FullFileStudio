@@ -59,11 +59,11 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
@@ -78,9 +78,11 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.ResolvedTextDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlin.math.abs
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -135,7 +137,9 @@ internal fun ReflowDocumentViewport(
     onNavigateToPage: (Int) -> Unit,
     paddingHorizPx: Float,
     paddingVertPx: Float,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    preferredLanguageCode: String = "",
+    ocrDispatcher: CoroutineDispatcher = Dispatchers.Default
 ) {
     val palette = LocalAppPalette.current
     val strings = LocalAppStrings.current
@@ -145,6 +149,7 @@ internal fun ReflowDocumentViewport(
     val haptic = LocalHapticFeedback.current
 
     val latestPageText by rememberUpdatedState(pageText)
+    val latestPreferredLangCode by rememberUpdatedState(preferredLanguageCode)
     val latestPageTableRows by rememberUpdatedState(pageTableRows)
     val latestTotalPages by rememberUpdatedState(totalPages)
     val latestTextLayout by rememberUpdatedState(textLayoutResult)
@@ -208,7 +213,7 @@ internal fun ReflowDocumentViewport(
                                         null
                                     } ?: return@detectTapGestures
                                     coroutineScope.launch {
-                                        val recognized = withContext(Dispatchers.Default) {
+                                        val recognized = withContext(ocrDispatcher) {
                                             try {
                                                 val payload = PaddleOcrManager.recognize(
                                                     bitmap = bmpCopy,
@@ -217,7 +222,8 @@ internal fun ReflowDocumentViewport(
                                                     tileX = 0,
                                                     tileY = 0,
                                                     docWidth = bmpCopy.width.toFloat(),
-                                                    docHeight = bmpCopy.height.toFloat()
+                                                    docHeight = bmpCopy.height.toFloat(),
+                                                    preferredLanguageCode = latestPreferredLangCode
                                                 )
                                                 payload.lines.joinToString("\n") { it.text }.trim()
                                             } finally {
@@ -381,40 +387,46 @@ internal fun ReflowDocumentViewport(
                             val minO = minOf(textSelStart, textSelEnd).coerceIn(0, curText.length - 1)
                             val maxO = maxOf(textSelStart, textSelEnd).coerceIn(minO, curText.length - 1)
 
+                            val selColors = SelectionColors.resolve(
+                                isDarkTheme = palette.isDark,
+                                onGreenBackground = SelectionColors.isGreenArgb(palette.canvasBackground.toArgb()),
+                                fillAlpha = 0.40f
+                            )
                             val selPath = layout.getPathForRange(minO, (maxO + 1).coerceAtMost(curText.length))
-                            drawPath(selPath, palette.accent.copy(alpha = 0.40f))
+                            drawPath(selPath, selColors.fill)
 
                             val handleRadius = 9.dp.toPx()
-                            val handleColor = palette.accent
+                            val handleColor = selColors.handle
 
                             val startBox = layout.getBoundingBox(minO)
                             val endBox = layout.getBoundingBox(maxO)
+                            val startIsRtl = layout.getBidiRunDirection(minO) == ResolvedTextDirection.Rtl
+                            val endIsRtl = layout.getBidiRunDirection(maxO) == ResolvedTextDirection.Rtl
 
-                            val startX = startBox.left
-                            val startY = startBox.bottom
-                            drawCircle(color = handleColor, radius = handleRadius, center = Offset(startX - handleRadius, startY + handleRadius))
-                            val leftPath = Path().apply {
-                                moveTo(startX, startY)
-                                lineTo(startX - handleRadius * 2f, startY + handleRadius)
-                                lineTo(startX - handleRadius, startY + handleRadius * 2f)
-                                close()
-                            }
-                            drawPath(path = leftPath, color = handleColor)
+                            val startAnchor = Offset(if (startIsRtl) startBox.right else startBox.left, startBox.bottom)
+                            val endAnchor = Offset(if (endIsRtl) endBox.left else endBox.right, endBox.bottom)
 
-                            val endX = endBox.right
-                            val endY = endBox.bottom
-                            drawCircle(color = handleColor, radius = handleRadius, center = Offset(endX + handleRadius, endY + handleRadius))
-                            val rightPath = Path().apply {
-                                moveTo(endX, endY)
-                                lineTo(endX + handleRadius * 2f, endY + handleRadius)
-                                lineTo(endX + handleRadius, endY + handleRadius * 2f)
-                                close()
-                            }
-                            drawPath(path = rightPath, color = handleColor)
+                            drawOrientedSelectionHandle(
+                                anchor = startAnchor,
+                                angleDeg = 0f,
+                                radiusPx = handleRadius,
+                                isLeading = true,
+                                isRtl = startIsRtl,
+                                color = handleColor
+                            )
+                            drawOrientedSelectionHandle(
+                                anchor = endAnchor,
+                                angleDeg = 0f,
+                                radiusPx = handleRadius,
+                                isLeading = false,
+                                isRtl = endIsRtl,
+                                color = handleColor
+                            )
                         }
                     }
                     .pointerInput(session) {
                         val handleHitRadiusPx = 38.dp.toPx()
+                        val visualHandleRadiusPx = 9.dp.toPx()
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false)
                             val downPos = down.position
@@ -431,15 +443,21 @@ internal fun ReflowDocumentViewport(
                                 val maxO = maxOf(latestTextSelStart, latestTextSelEnd).coerceIn(minO, curText.length - 1)
                                 val startBox = layout.getBoundingBox(minO)
                                 val endBox = layout.getBoundingBox(maxO)
+                                val startIsRtl = layout.getBidiRunDirection(minO) == ResolvedTextDirection.Rtl
+                                val endIsRtl = layout.getBidiRunDirection(maxO) == ResolvedTextDirection.Rtl
 
-                                val leftHandlePos = Offset(startBox.left, startBox.bottom)
-                                val rightHandlePos = Offset(endBox.right, endBox.bottom)
+                                val startSign = if (startIsRtl) 1f else -1f
+                                val endSign = if (endIsRtl) -1f else 1f
+                                val startHandlePos = Offset(if (startIsRtl) startBox.right else startBox.left, startBox.bottom)
+                                val startHandleCenter = Offset(startHandlePos.x + startSign * visualHandleRadiusPx, startHandlePos.y + visualHandleRadiusPx)
+                                val endHandlePos = Offset(if (endIsRtl) endBox.left else endBox.right, endBox.bottom)
+                                val endHandleCenter = Offset(endHandlePos.x + endSign * visualHandleRadiusPx, endHandlePos.y + visualHandleRadiusPx)
 
-                                val distLeft = (downPos - leftHandlePos).getDistance()
-                                val distRight = (downPos - rightHandlePos).getDistance()
-                                if (distLeft <= handleHitRadiusPx || distRight <= handleHitRadiusPx) {
+                                val distStart = minOf((downPos - startHandlePos).getDistance(), (downPos - startHandleCenter).getDistance())
+                                val distEnd = minOf((downPos - endHandlePos).getDistance(), (downPos - endHandleCenter).getDistance())
+                                if (distStart <= handleHitRadiusPx || distEnd <= handleHitRadiusPx) {
                                     onUpdateTextSelection(minO, maxO)
-                                    if (distLeft <= distRight) {
+                                    if (distStart <= distEnd) {
                                         isDraggingStart = true
                                     } else {
                                         isDraggingEnd = true
@@ -507,6 +525,7 @@ internal fun ReflowDocumentViewport(
                                                 onUpdateTextSelection(curE, newIdx)
                                                 isDraggingStart = false
                                                 isDraggingEnd = true
+                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                             } else if (newIdx != curS) {
                                                 onUpdateTextSelection(newIdx, curE)
                                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -516,6 +535,7 @@ internal fun ReflowDocumentViewport(
                                                 onUpdateTextSelection(newIdx, curS)
                                                 isDraggingEnd = false
                                                 isDraggingStart = true
+                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                             } else if (newIdx != curE) {
                                                 onUpdateTextSelection(curS, newIdx)
                                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -579,7 +599,7 @@ internal fun ReflowDocumentViewport(
                                         left = minOf(startBox.left, endBox.left) + paddingHorizPx,
                                         top = (minOf(startBox.top, endBox.top) + paddingVertPx).coerceAtLeast(0f),
                                         right = maxOf(startBox.right, endBox.right) + paddingHorizPx,
-                                        bottom = maxOf(startBox.bottom, endBox.bottom) + paddingVertPx
+                                        bottom = maxOf(startBox.bottom, endBox.bottom) + paddingVertPx + visualHandleRadiusPx * 2.8f
                                     )
 
                                     selectionMenu.show(

@@ -54,6 +54,7 @@ class Gles30MeshRenderer {
     private var uploadedSourceArray: FloatArray? = null
     private var uploadedSourceCount = -1
     private var uploadedIsLightTheme = false
+    private var uploadedIsCadDrawing = false
     private var uploadedTextures: List<Bitmap>? = null
     private var glTextureIds = IntArray(0)
     private var textureTranslucent = BooleanArray(0)
@@ -63,6 +64,7 @@ class Gles30MeshRenderer {
     private var samplerHandle = 0
     private var useNormalTexHandle = 0
     private var normalSamplerHandle = 0
+    private var modelColorOverrideHandle = 0
     private var uploadedStamp = 0L
     private var uploadedNormalTextures: IntArray? = null
     private var cachedPolyColors: IntArray? = null
@@ -109,6 +111,7 @@ class Gles30MeshRenderer {
             samplerHandle = GLES30.glGetUniformLocation(programId, "u_Tex")
             useNormalTexHandle = GLES30.glGetUniformLocation(programId, "u_UseNormalTex")
             normalSamplerHandle = GLES30.glGetUniformLocation(programId, "u_NormalTex")
+            modelColorOverrideHandle = GLES30.glGetUniformLocation(programId, "u_ModelColorOverride")
 
             val vbos = IntArray(2)
             GLES30.glGenBuffers(2, vbos, 0)
@@ -152,18 +155,25 @@ class Gles30MeshRenderer {
             GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_REPEAT)
             GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, bmp, 0)
             GLES30.glGenerateMipmap(GLES30.GL_TEXTURE_2D)
-            if (bmp.hasAlpha()) {
-                val step = maxOf(1, (bmp.width * bmp.height) / 65536)
-                val px = IntArray(bmp.width * bmp.height)
-                bmp.getPixels(px, 0, bmp.width, 0, 0, bmp.width, bmp.height)
+            if (bmp.hasAlpha() && bmp.width > 0 && bmp.height > 0) {
+                val bw = bmp.width
+                val bh = bmp.height
+                val rowStep = maxOf(1, bh / 256)
+                val colStep = maxOf(1, bw / 256)
+                val rowBuf = IntArray(bw)
                 var partial = 0
                 var sampled = 0
-                var k = 0
-                while (k < px.size) {
-                    val a = px[k] ushr 24
-                    if (a in 16..239) partial++
-                    sampled++
-                    k += step
+                var y = 0
+                while (y < bh) {
+                    bmp.getPixels(rowBuf, 0, bw, 0, y, bw, 1)
+                    var x = 0
+                    while (x < bw) {
+                        val a = rowBuf[x] ushr 24
+                        if (a in 16..239) partial++
+                        sampled++
+                        x += colStep
+                    }
+                    y += rowStep
                 }
                 textureTranslucent[i] = partial * 50 > sampled
             }
@@ -177,6 +187,7 @@ class Gles30MeshRenderer {
         polyColors: IntArray,
         vertexCount: Int,
         isLightTheme: Boolean,
+        isCadDrawing: Boolean,
         vertexColors: IntArray?,
         uvs: FloatArray?,
         triTextures: IntArray?,
@@ -188,6 +199,7 @@ class Gles30MeshRenderer {
         if (uploadedSourceArray === vertices &&
             uploadedSourceCount == vertexCount &&
             uploadedIsLightTheme == isLightTheme &&
+            uploadedIsCadDrawing == isCadDrawing &&
             uploadedTextures === textures &&
             uploadedStamp == geometryStamp &&
             uploadedNormalTextures === triNormalTextures
@@ -197,13 +209,13 @@ class Gles30MeshRenderer {
         uploadTextures(textures)
 
         val defaultTriColor = if (isLightTheme) Color.rgb(172, 180, 194) else Color.rgb(208, 214, 224)
-        val defaultWireColor = if (isLightTheme) Color.rgb(0, 121, 107) else Color.rgb(0, 230, 118)
 
         val totalPolys = vertexCount / 9
         val texCount = textures.size
 
         val reuseTopology = vertexCount == uploadedSourceCount &&
             isLightTheme == uploadedIsLightTheme &&
+            isCadDrawing == uploadedIsCadDrawing &&
             textures === uploadedTextures &&
             polyColors === cachedPolyColors &&
             vertexColors === cachedVertexColors &&
@@ -393,7 +405,7 @@ class Gles30MeshRenderer {
                         val vcol = vertexColors?.getOrElse(p * 3 + k) { 0 } ?: 0
                         val color = when {
                             vcol != 0 -> vcol
-                            base != 0 -> base
+                            base != 0 -> if (isCadDrawing && tex < 0) MeshColorAdaptation.adaptCadColor(base, isLightTheme) else base
                             tex >= 0 -> Color.WHITE
                             else -> defaultTriColor
                         }
@@ -443,7 +455,8 @@ class Gles30MeshRenderer {
                 if (bucket[p] != -1) continue
                 val b0 = p * 9
                 if (b0 + 8 >= vertices.size) continue
-                val color = if (p < polyColors.size && polyColors[p] != 0) polyColors[p] else defaultWireColor
+                val rawColor = if (p < polyColors.size) polyColors[p] else 0
+                val color = MeshColorAdaptation.adaptCadColor(rawColor, isLightTheme)
                 for (k in 0 until 2) {
                     val vBase = b0 + k * 3
                     lineFloats[o++] = vertices[vBase]
@@ -478,6 +491,7 @@ class Gles30MeshRenderer {
         uploadedSourceArray = vertices
         uploadedSourceCount = vertexCount
         uploadedIsLightTheme = isLightTheme
+        uploadedIsCadDrawing = isCadDrawing
         uploadedStamp = geometryStamp
         uploadedNormalTextures = triNormalTextures
     }
@@ -545,11 +559,18 @@ class Gles30MeshRenderer {
         isLightTheme: Boolean,
         minX: Float, maxX: Float,
         minY: Float, maxY: Float,
-        minZ: Float, maxZ: Float
+        minZ: Float, maxZ: Float,
+        panX: Float = 0f,
+        panY: Float = 0f,
+        ortho: Boolean = false,
+        flipY: Boolean = false,
+        modelColorOverride: Int = 0,
+        isFlat2dPlanOverride: Boolean? = null,
+        isCadDrawing: Boolean = false
     ) {
         if (!isCompiled || vertexCount <= 0) return
 
-        uploadGeometryIfNeeded(vertices, polyColors, vertexCount, isLightTheme, vertexColors, uvs, triTextures, textures, vertexNormals, triNormalTextures, geometryStamp)
+        uploadGeometryIfNeeded(vertices, polyColors, vertexCount, isLightTheme, isCadDrawing, vertexColors, uvs, triTextures, textures, vertexNormals, triNormalTextures, geometryStamp)
 
         val bgColor = if (isLightTheme) Color.rgb(0xF5, 0xF7, 0xFA) else Color.rgb(0x12, 0x12, 0x12)
         GLES30.glClearColor(
@@ -569,8 +590,23 @@ class Gles30MeshRenderer {
         GLES30.glUniform1i(samplerHandle, 0)
         GLES30.glUniform1i(normalSamplerHandle, 1)
         GLES30.glUniform1i(useNormalTexHandle, 0)
+        if (modelColorOverride != 0) {
+            GLES30.glUniform4f(
+                modelColorOverrideHandle,
+                Color.red(modelColorOverride) / 255f,
+                Color.green(modelColorOverride) / 255f,
+                Color.blue(modelColorOverride) / 255f,
+                1.0f
+            )
+        } else {
+            GLES30.glUniform4f(modelColorOverrideHandle, 0f, 0f, 0f, 0f)
+        }
 
-        MeshCamera.compute(width, height, yawDeg, pitchDeg, scale, isYUp, minX, maxX, minY, maxY, minZ, maxZ, mvMatrix, mvpMatrix)
+        MeshCamera.compute(
+            width, height, yawDeg, pitchDeg, scale, isYUp, minX, maxX, minY, maxY, minZ, maxZ,
+            mvMatrix, mvpMatrix, panX = panX, panY = panY, ortho = ortho, flipY = flipY,
+            isFlat2dPlanOverride = isFlat2dPlanOverride
+        )
 
         GLES30.glUniformMatrix4fv(mvpMatrixHandle, 1, false, mvpMatrix, 0)
         GLES30.glUniformMatrix4fv(normalMatrixHandle, 1, false, mvMatrix, 0)
@@ -675,6 +711,7 @@ uniform int u_IsLinePass;
 uniform int u_UseTex;
 uniform int u_UseNormalTex;
 uniform float u_AlphaCut;
+uniform vec4 u_ModelColorOverride;
 uniform sampler2D u_Tex;
 uniform sampler2D u_NormalTex;
 out vec4 fragColor;
@@ -689,6 +726,8 @@ void main() {
         vec4 t = texture(u_Tex, v_UV);
         if (t.a > 0.0) t.rgb /= t.a;
         base *= t;
+    } else if (u_ModelColorOverride.a > 0.5) {
+        base.rgb = u_ModelColorOverride.rgb;
     }
     if (base.a < u_AlphaCut) discard;
     vec3 norm = normalize(v_ViewNormal);

@@ -210,6 +210,17 @@ class ReaderViewModelAndIntentTest {
             try { pfd?.close() } catch (_: Exception) {}
             return null
         }
+        override fun exportPageTextSharedMemory(sessionId: Int, pageIndex: Int): SharedMemory? = null
+        override fun releasePageTextSharedMemory(sessionId: Int) {}
+        override fun getSheetFilterStateJson(sessionId: Int): String = ""
+        override fun getSheetFilterColumnValuesJson(sessionId: Int, col: Int): String = ""
+        override fun applySheetFilterCommand(sessionId: Int, commandJson: String?): Boolean = false
+        override fun configure3dCamera(sessionId: Int, panX: Float, panY: Float, isOrtho2d: Boolean, modelColorOverride: Int) {}
+        override fun get3dSceneCapabilities(sessionId: Int): Int = 0
+        override fun decodeImageBlobIsolated(encodedBytes: SharedMemory?, maxDimension: Int): SharedMemory? {
+            try { encodedBytes?.close() } catch (_: Throwable) {}
+            return null
+        }
     }
 
     private class FakeAppContainer(
@@ -296,11 +307,15 @@ class ReaderViewModelAndIntentTest {
         val richState = PersistedViewerState(
             pageIndex = 7,
             sheetIndex = 2,
-            zoomScale = 3.5f,
+            zoomScale = 24.5f,
             panOffsetX = -180f,
             panOffsetY = -95f,
             orbitYaw = 142f,
             orbitPitch = -35f,
+            orbitPanX = 0.65f,
+            orbitPanY = -0.35f,
+            orbitIs2dMode = true,
+            modelColorOverride = 0xFF2563EB.toInt(),
             reflowFontScale = 1.45f,
             htmlBrowserMode = false,
             htmlZoomPercent = 130,
@@ -325,8 +340,12 @@ class ReaderViewModelAndIntentTest {
         assertEquals(fileUri.toString(), initialHandle.get<String>(ReaderViewModel.KEY_LAST_OPENED_URI))
         assertEquals(7, initialHandle.get<Int>(ReaderViewModel.KEY_SAVED_PAGE_INDEX))
         assertEquals(2, initialHandle.get<Int>(ReaderViewModel.KEY_SAVED_SHEET_INDEX))
-        assertEquals(3.5f, initialHandle.get<Float>(ReaderViewModel.KEY_SAVED_ZOOM_SCALE)!!, 0.001f)
+        assertEquals(24.5f, initialHandle.get<Float>(ReaderViewModel.KEY_SAVED_ZOOM_SCALE)!!, 0.001f)
         assertEquals(142f, initialHandle.get<Float>(ReaderViewModel.KEY_SAVED_ORBIT_YAW)!!, 0.001f)
+        assertEquals(0.65f, initialHandle.get<Float>(ReaderViewModel.KEY_SAVED_ORBIT_PAN_X)!!, 0.001f)
+        assertEquals(-0.35f, initialHandle.get<Float>(ReaderViewModel.KEY_SAVED_ORBIT_PAN_Y)!!, 0.001f)
+        assertEquals(true, initialHandle.get<Boolean>(ReaderViewModel.KEY_SAVED_ORBIT_IS_2D_MODE))
+        assertEquals(0xFF2563EB.toInt(), initialHandle.get<Int>(ReaderViewModel.KEY_SAVED_MODEL_COLOR_OVERRIDE))
         assertEquals("Q2", initialHandle.get<String>(ReaderViewModel.KEY_SAVED_SEARCH_QUERY))
         vm1.releaseAllSessionsAndUnbind()
 
@@ -385,6 +404,7 @@ class ReaderViewModelAndIntentTest {
         vm.dispatch(ReaderUiAction.NavigateBack)
         assertTrue(vm.uiState.value.isArchiveSession)
         assertFalse(vm.uiState.value.hasSessionHistory)
+        assertEquals("Navigating back from nested archive entry must restore parent archive URI", zipUri, vm.uiState.value.lastOpenedUri)
 
         vm.dispatch(ReaderUiAction.NavigateBack)
         assertNull(vm.uiState.value.currentSession)
@@ -454,8 +474,17 @@ class ReaderViewModelAndIntentTest {
             Uri.parse("file:///data/data/${context.packageName}/shared_prefs/fullfilestudio_ui_prefs.xml"),
             Uri.parse("file:///data/user/0/${context.packageName}/databases/secret.db"),
             Uri.parse("file:///proc/self/cmdline"),
-            Uri.parse("content://${context.packageName}.fileprovider/updates/fullfilestudio-update.apk")
+            Uri.parse("content://${context.packageName}.fileprovider/updates/fullfilestudio-update.apk"),
+            Uri.parse("content://${context.packageName}.clipboard/clipboard_exports/secret.pdf"),
+            Uri.parse("content://0@${context.packageName}.fileprovider/updates/fullfilestudio-update.apk"),
+            Uri.parse("content://10@${context.packageName}.clipboard/clipboard_exports/secret.pdf")
         )
+
+        // SEC-3: External intents with virtual:// scheme must be rejected by extractIncomingIntentUri
+        val virtualIntent = android.content.Intent(android.content.Intent.ACTION_VIEW, Uri.parse("virtual://pwn.hex"))
+        assertNull("External virtual:// intent must be dropped", DocumentIntentResolver.extractIncomingIntentUri(virtualIntent))
+        val contentIntent = android.content.Intent(android.content.Intent.ACTION_VIEW, Uri.parse("content://com.example.docs/1"))
+        assertNotNull("Valid content:// intent must pass", DocumentIntentResolver.extractIncomingIntentUri(contentIntent))
 
         val secretInternalFile = File(context.applicationInfo.dataDir, "internal_token.txt").apply {
             parentFile?.mkdirs()

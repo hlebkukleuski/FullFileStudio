@@ -142,68 +142,232 @@ class DmlPresentation(val pkg: DmlPackage) {
         val sw = slideWidth.toFloat().coerceAtLeast(1f)
         val sh = slideHeight.toFloat().coerceAtLeast(1f)
         val sb = StringBuilder()
-        fun emitBoxedText(raw: String, x: Float, y: Float, w: Float, h: Float) {
-            val lines = raw.lines().map { it.trim() }.filter { it.isNotEmpty() }
-            if (lines.isEmpty()) return
-            val nl = (x / sw).coerceIn(0f, 0.99f)
-            val nt = (y / sh).coerceIn(0f, 0.99f)
-            val nr = ((x + w) / sw).coerceIn(nl + 0.005f, 1f)
-            val nb = ((y + h) / sh).coerceIn(nt + 0.005f, 1f)
-            val stepH = (nb - nt) / lines.size.coerceAtLeast(1)
-            for ((i, line) in lines.withIndex()) {
-                val lt = nt + i * stepH
-                val lb = (lt + stepH).coerceIn(lt + 0.004f, 1f)
-                sb.append(String.format(Locale.US, "[PDF_BOX:%.4f,%.4f,%.4f,%.4f]%s\n", nl, lt, nr, lb, line))
+
+        // 2D affine matrix [a, b, c, d, tx, ty] mapping (x, y) -> (a*x + c*y + tx, b*x + d*y + ty)
+        fun mulAffine(o: FloatArray, i: FloatArray): FloatArray = floatArrayOf(
+            o[0] * i[0] + o[2] * i[1],
+            o[1] * i[0] + o[3] * i[1],
+            o[0] * i[2] + o[2] * i[3],
+            o[1] * i[2] + o[3] * i[3],
+            o[0] * i[4] + o[2] * i[5] + o[4],
+            o[1] * i[4] + o[3] * i[5] + o[5]
+        )
+        fun rotAround(deg: Float, px: Float, py: Float): FloatArray {
+            val rad = deg * kotlin.math.PI / 180.0
+            val cs = kotlin.math.cos(rad).toFloat()
+            val sn = kotlin.math.sin(rad).toFloat()
+            return floatArrayOf(cs, sn, -sn, cs, px - px * cs + py * sn, py - px * sn - py * cs)
+        }
+        fun scaleAround(sx: Float, sy: Float, px: Float, py: Float): FloatArray =
+            floatArrayOf(sx, 0f, 0f, sy, px * (1f - sx), py * (1f - sy))
+        fun mapPt(m: FloatArray, x: Float, y: Float): Pair<Float, Float> =
+            (m[0] * x + m[2] * y + m[4]) to (m[1] * x + m[3] * y + m[5])
+
+        fun extractParagraphLinesWithSizes(txBody: DmlNode?): List<Pair<String, Float>> {
+            if (txBody == null) return emptyList()
+            val out = ArrayList<Pair<String, Float>>()
+            for (p in txBody.all("p")) {
+                var maxSzPt = 0f
+                val pBuf = StringBuilder()
+                for (ch in p.children) {
+                    when (ch.name) {
+                        "r", "fld" -> {
+                            val szHundredths = ch.child("rPr")?.int("sz") ?: 0
+                            if (szHundredths > 0) {
+                                maxSzPt = maxOf(maxSzPt, szHundredths / 100f)
+                            }
+                            pBuf.append(ch.child("t")?.text ?: "")
+                        }
+                        "br" -> pBuf.append('\n')
+                    }
+                }
+                if (maxSzPt <= 0f) {
+                    val defSz = p.path("pPr", "defRPr")?.int("sz") ?: 0
+                    maxSzPt = if (defSz > 0) defSz / 100f else 18f
+                }
+                for (ln in pBuf.toString().lines()) {
+                    val clean = ln.trim()
+                    if (clean.isNotEmpty()) out.add(clean to maxSzPt)
+                }
+            }
+            return out
+        }
+
+        fun emitBoxedLines(
+            lineSpecs: List<Pair<String, Float>>,
+            x: Float,
+            y: Float,
+            w: Float,
+            h: Float,
+            groupAffine: FloatArray,
+            shapeRotDeg: Float = 0f,
+            bodyRotDeg: Float = 0f,
+            anchor: String? = null,
+            lIns: Float = 91440f,
+            tIns: Float = 45720f,
+            rIns: Float = 91440f,
+            bIns: Float = 45720f
+        ) {
+            if (lineSpecs.isEmpty()) return
+            val cx = x + w * 0.5f
+            val cy = y + h * 0.5f
+            val swapBodyDims = kotlin.math.abs((((bodyRotDeg % 180f) + 180f) % 180f) - 90f) < 1f
+            val localW = if (swapBodyDims) h else w
+            val localH = if (swapBodyDims) w else h
+            val padL = lIns.coerceIn(0f, localW * 0.25f)
+            val padR = rIns.coerceIn(0f, localW * 0.25f)
+            val padT = tIns.coerceIn(0f, localH * 0.25f)
+            val padB = bIns.coerceIn(0f, localH * 0.25f)
+            val innerL = cx - localW * 0.5f + padL
+            val innerR = (cx + localW * 0.5f - padR).coerceAtLeast(innerL + 1f)
+            val innerT = cy - localH * 0.5f + padT
+            val availH = (localH - padT - padB).coerceAtLeast(1f)
+
+            // 1 pt = 12700 EMU; keep tight font-based line heights instead of stretching 1 line across a tall box.
+            val rawHeights = FloatArray(lineSpecs.size) { idx ->
+                (lineSpecs[idx].second.coerceIn(6f, 144f) * 12700f * 1.25f)
+            }
+            val totalRawH = rawHeights.sum().coerceAtLeast(1f)
+            val fitScale = if (totalRawH > availH) availH / totalRawH else 1f
+            val usedH = totalRawH * fitScale
+            var curY = when (anchor?.lowercase(Locale.ROOT)) {
+                "ctr", "middle", "center" -> innerT + ((availH - usedH) * 0.5f).coerceAtLeast(0f)
+                "b", "bottom" -> innerT + (availH - usedH).coerceAtLeast(0f)
+                else -> innerT
+            }
+
+            val totalLocalRot = shapeRotDeg + bodyRotDeg
+            val normLocalRot = ((totalLocalRot % 360f) + 360f) % 360f
+            val shapeAffine = if (normLocalRot >= 0.5f && normLocalRot <= 359.5f) {
+                mulAffine(groupAffine, rotAround(normLocalRot, cx, cy))
+            } else {
+                groupAffine
+            }
+
+            for ((idx, spec) in lineSpecs.withIndex()) {
+                val lh = rawHeights[idx] * fitScale
+                val lt = curY
+                val lb = curY + lh
+                curY = lb
+                val (tlX, tlY) = mapPt(shapeAffine, innerL, lt)
+                val (trX, trY) = mapPt(shapeAffine, innerR, lt)
+                val (brX, brY) = mapPt(shapeAffine, innerR, lb)
+                val (blX, blY) = mapPt(shapeAffine, innerL, lb)
+                sb.append(
+                    NativeBoundsTagCodec.formatNormalizedQuadLine(
+                        tlX = tlX / sw, tlY = tlY / sh,
+                        trX = trX / sw, trY = trY / sh,
+                        brX = brX / sw, brY = brY / sh,
+                        blX = blX / sw, blY = blY / sh,
+                        text = spec.first
+                    )
+                ).append('\n')
             }
         }
-        fun walk(node: DmlNode?, depth: Int, ox: Float, oy: Float, sx: Float, sy: Float) {
+
+        fun walk(node: DmlNode?, depth: Int, pm: FloatArray?, groupAffine: FloatArray) {
             if (node == null || depth > 32) return
             for (c in node.children) {
                 when (c.name) {
                     "sp" -> {
                         if (c.path("nvSpPr", "cNvPr")?.bool("hidden") == true) continue
-                        val t = paragraphsText(c.child("txBody")).trim()
-                        if (t.isEmpty()) continue
+                        val txBody = c.child("txBody")
+                        val lineSpecs = extractParagraphLinesWithSizes(txBody)
+                        if (lineSpecs.isEmpty()) continue
                         val xf = c.path("spPr", "xfrm")
                         val off = xf?.child("off")
                         val ext = xf?.child("ext")
                         if (off != null && ext != null) {
-                            val x = ox + (off.long("x") ?: 0L).toFloat() * sx
-                            val y = oy + (off.long("y") ?: 0L).toFloat() * sy
-                            val w = (ext.long("cx") ?: 0L).toFloat() * sx
-                            val h = (ext.long("cy") ?: 0L).toFloat() * sy
+                            val rx = (off.long("x") ?: 0L).toFloat()
+                            val ry = (off.long("y") ?: 0L).toFloat()
+                            val rw = (ext.long("cx") ?: 0L).toFloat()
+                            val rh = (ext.long("cy") ?: 0L).toFloat()
+                            val x = if (pm != null) pm[2] + rx * pm[0] else rx
+                            val y = if (pm != null) pm[3] + ry * pm[1] else ry
+                            val w = if (pm != null) rw * pm[0] else rw
+                            val h = if (pm != null) rh * pm[1] else rh
+                            val shapeRot = (xf.int("rot") ?: 0) / 60000f
+                            val bp = txBody?.child("bodyPr")
+                            val vertRot = when (bp?.attr("vert")) {
+                                "vert", "eaVert", "wordArtVertRtl" -> 90f
+                                "vert270" -> 270f
+                                else -> 0f
+                            }
+                            val bodyRot = vertRot + ((bp?.int("rot") ?: 0) / 60000f)
+                            val lIns = (bp?.long("lIns") ?: 91440L).toFloat()
+                            val tIns = (bp?.long("tIns") ?: 45720L).toFloat()
+                            val rIns = (bp?.long("rIns") ?: 91440L).toFloat()
+                            val bIns = (bp?.long("bIns") ?: 45720L).toFloat()
                             if (w > 0f && h > 0f) {
-                                emitBoxedText(t, x, y, w, h)
+                                emitBoxedLines(
+                                    lineSpecs = lineSpecs,
+                                    x = x, y = y, w = w, h = h,
+                                    groupAffine = groupAffine,
+                                    shapeRotDeg = shapeRot,
+                                    bodyRotDeg = bodyRot,
+                                    anchor = bp?.attr("anchor"),
+                                    lIns = lIns, tIns = tIns, rIns = rIns, bIns = bIns
+                                )
                             } else {
-                                sb.append(t).append('\n')
+                                lineSpecs.forEach { sb.append(it.first).append('\n') }
                             }
                         } else {
-                            sb.append(t).append('\n')
+                            lineSpecs.forEach { sb.append(it.first).append('\n') }
                         }
                     }
                     "grpSp" -> {
                         val xf = c.path("grpSpPr", "xfrm")
-                        val off = xf?.child("off")
-                        val ext = xf?.child("ext")
-                        val chOff = xf?.child("chOff")
-                        val chExt = xf?.child("chExt")
-                        val cx = (off?.long("x") ?: 0L).toFloat()
-                        val cy = (off?.long("y") ?: 0L).toFloat()
-                        val cw = (ext?.long("cx") ?: 0L).toFloat()
-                        val ch = (ext?.long("cy") ?: 0L).toFloat()
-                        val csx = if (cw > 0f && (chExt?.long("cx") ?: 0L) > 0L) cw / chExt!!.long("cx")!!.toFloat() else 1f
-                        val csy = if (ch > 0f && (chExt?.long("cy") ?: 0L) > 0L) ch / chExt!!.long("cy")!!.toFloat() else 1f
-                        val cox = ox + (cx - (chOff?.long("x") ?: 0L).toFloat() * csx) * sx
-                        val coy = oy + (cy - (chOff?.long("y") ?: 0L).toFloat() * csy) * sy
-                        walk(c, depth + 1, cox, coy, sx * csx, sy * csy)
+                        if (xf == null) {
+                            walk(c, depth + 1, pm, groupAffine)
+                            continue
+                        }
+                        val off = xf.child("off")
+                        val ext = xf.child("ext")
+                        val chOff = xf.child("chOff")
+                        val chExt = xf.child("chExt")
+                        val rx = (off?.long("x") ?: 0L).toFloat()
+                        val ry = (off?.long("y") ?: 0L).toFloat()
+                        val rw = (ext?.long("cx") ?: 0L).toFloat()
+                        val rh = (ext?.long("cy") ?: 0L).toFloat()
+                        val chX = (chOff?.long("x") ?: off?.long("x") ?: 0L).toFloat()
+                        val chY = (chOff?.long("y") ?: off?.long("y") ?: 0L).toFloat()
+                        val chW = (chExt?.long("cx") ?: ext?.long("cx") ?: 0L).toFloat()
+                        val chH = (chExt?.long("cy") ?: ext?.long("cy") ?: 0L).toFloat()
+
+                        val x = if (pm != null) pm[2] + rx * pm[0] else rx
+                        val y = if (pm != null) pm[3] + ry * pm[1] else ry
+                        val w = if (pm != null) rw * pm[0] else rw
+                        val h = if (pm != null) rh * pm[1] else rh
+                        val gcx = x + w * 0.5f
+                        val gcy = y + h * 0.5f
+
+                        var nextAffine = groupAffine
+                        val grpRot = (xf.int("rot") ?: 0) / 60000f
+                        if (kotlin.math.abs(grpRot) >= 0.25f) {
+                            nextAffine = mulAffine(nextAffine, rotAround(grpRot, gcx, gcy))
+                        }
+                        if (xf.bool("flipH") == true) {
+                            nextAffine = mulAffine(nextAffine, scaleAround(-1f, 1f, gcx, gcy))
+                        }
+                        if (xf.bool("flipV") == true) {
+                            nextAffine = mulAffine(nextAffine, scaleAround(1f, -1f, gcx, gcy))
+                        }
+                        val sx = if (chW != 0f) w / chW else 1f
+                        val sy = if (chH != 0f) h / chH else 1f
+                        val nextPm = floatArrayOf(sx, sy, x - chX * sx, y - chY * sy)
+                        walk(c, depth + 1, nextPm, nextAffine)
                     }
                     "graphicFrame" -> {
                         val tbl = c.path("graphic", "graphicData", "tbl") ?: continue
                         val xf = c.child("xfrm")
-                        val gx = ox + (xf?.child("off")?.long("x") ?: 0L).toFloat() * sx
-                        val gy = oy + (xf?.child("off")?.long("y") ?: 0L).toFloat() * sy
-                        val gw = (xf?.child("ext")?.long("cx") ?: 0L).toFloat() * sx
-                        val gh = (xf?.child("ext")?.long("cy") ?: 0L).toFloat() * sy
+                        val rx = (xf?.child("off")?.long("x") ?: 0L).toFloat()
+                        val ry = (xf?.child("off")?.long("y") ?: 0L).toFloat()
+                        val rw = (xf?.child("ext")?.long("cx") ?: 0L).toFloat()
+                        val rh = (xf?.child("ext")?.long("cy") ?: 0L).toFloat()
+                        val gx = if (pm != null) pm[2] + rx * pm[0] else rx
+                        val gy = if (pm != null) pm[3] + ry * pm[1] else ry
+                        val gw = if (pm != null) rw * pm[0] else rw
+                        val gh = if (pm != null) rh * pm[1] else rh
                         val rows = tbl.all("tr")
                         val rCount = rows.size.coerceAtLeast(1)
                         val rH = if (gh > 0f) gh / rCount else 0f
@@ -212,7 +376,13 @@ class DmlPresentation(val pkg: DmlPackage) {
                             if (cells.any { it.isNotEmpty() }) {
                                 val line = cells.joinToString("\t")
                                 if (gw > 0f && rH > 0f) {
-                                    emitBoxedText(line, gx, gy + rIdx * rH, gw, rH)
+                                    emitBoxedLines(
+                                        lineSpecs = listOf(line to 14f),
+                                        x = gx, y = gy + rIdx * rH, w = gw, h = rH,
+                                        groupAffine = groupAffine,
+                                        anchor = "ctr",
+                                        lIns = 0f, tIns = 0f, rIns = 0f, bIns = 0f
+                                    )
                                 } else {
                                     sb.append(line).append('\n')
                                 }
@@ -222,7 +392,7 @@ class DmlPresentation(val pkg: DmlPackage) {
                 }
             }
         }
-        walk(slide.spTree, 0, 0f, 0f, 1f, 1f)
+        walk(slide.spTree, 0, null, floatArrayOf(1f, 0f, 0f, 1f, 0f, 0f))
         return sb.toString().trim()
     }
 

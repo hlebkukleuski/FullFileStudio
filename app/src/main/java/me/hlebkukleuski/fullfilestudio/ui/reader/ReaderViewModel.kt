@@ -45,6 +45,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import me.hlebkukleuski.fullfilestudio.bootstrap.FirstLaunchEngineBootstrapper
+import me.hlebkukleuski.fullfilestudio.core.engine.UnwrappableDocumentSession
+import me.hlebkukleuski.fullfilestudio.core.media.MediaPlaybackSession
 import me.hlebkukleuski.fullfilestudio.core.engine.DetectedFormat
 import me.hlebkukleuski.fullfilestudio.core.engine.DocumentSession
 import me.hlebkukleuski.fullfilestudio.core.engine.IIsolatedEngineService
@@ -86,6 +88,7 @@ class ReaderViewModel(
     val uiState: StateFlow<ReaderUiState> = _uiState.asStateFlow()
 
     private val sessionHistoryStack = mutableListOf<SessionStateFrame>()
+    private val virtualHexPfdLock = Any()
     private var lastVirtualHexPfd: ParcelFileDescriptor? = null
     private var openJob: Job? = null
 
@@ -145,8 +148,10 @@ class ReaderViewModel(
         val sanitized = raw.copy(
             pageIndex = raw.pageIndex.coerceAtLeast(0),
             sheetIndex = raw.sheetIndex.coerceAtLeast(0),
-            zoomScale = raw.zoomScale.coerceIn(0.2f, 8.0f),
+            zoomScale = raw.zoomScale.coerceIn(0.2f, 40.0f),
             orbitPitch = raw.orbitPitch.coerceIn(-89f, 89f),
+            orbitPanX = raw.orbitPanX.coerceIn(-60f, 60f),
+            orbitPanY = raw.orbitPanY.coerceIn(-60f, 60f),
             reflowFontScale = raw.reflowFontScale.coerceIn(0.5f, 3.5f),
             htmlZoomPercent = raw.htmlZoomPercent.coerceIn(50, 300)
         )
@@ -190,7 +195,9 @@ class ReaderViewModel(
 
     override fun dupVirtualHexBackupPfd(): ParcelFileDescriptor? {
         return try {
-            lastVirtualHexPfd?.let { ParcelFileDescriptor.dup(it.fileDescriptor) }
+            synchronized(virtualHexPfdLock) {
+                lastVirtualHexPfd?.let { ParcelFileDescriptor.dup(it.fileDescriptor) }
+            }
         } catch (_: Throwable) {
             null
         }
@@ -230,30 +237,78 @@ class ReaderViewModel(
         }
     }
 
-    suspend fun copyCurrentFileToClipboard(): Boolean = withContext(ioDispatcher) {
-        val uri = _uiState.value.lastOpenedUri ?: return@withContext false
-        val exporter = container.fileClipboardExporter
-        val name = try { intentResolver.extractDisplayName(uri) } catch (_: Throwable) { "" }.ifBlank { "file" }
-        when (uri.scheme) {
-            "content" -> exporter.copyContentUri(uri, name)
-            "file" -> exporter.copyFileUri(uri, name)
-            "virtual" -> {
-                val source = lastVirtualHexPfd ?: return@withContext false
-                exporter.copyFromDescriptor(name, source)
+    suspend fun exportCurrentFileForShare(): me.hlebkukleuski.fullfilestudio.clipboard.FileClipboardExporter.ExportedFile? =
+        withContext(ioDispatcher) {
+            val state = _uiState.value
+            val currentMediaUri = if (state.currentSession is UnwrappableDocumentSession) {
+                var cur: DocumentSession? = state.currentSession
+                while (cur is UnwrappableDocumentSession) cur = cur.delegateSession
+                if (cur is MediaPlaybackSession) {
+                    MediaPlaybackController.currentQueueItemUri()?.let { it.toUri() }
+                } else null
+            } else if (state.currentSession is MediaPlaybackSession) {
+                MediaPlaybackController.currentQueueItemUri()?.let { it.toUri() }
+            } else null
+            val uri = currentMediaUri ?: state.lastOpenedUri ?: return@withContext null
+            val exporter = container.fileClipboardExporter
+            val name = try {
+                if (uri.scheme == "virtual") {
+                    Uri.decode(uri.toString().removePrefix("virtual://")).substringAfterLast('/').trim()
+                } else {
+                    intentResolver.extractDisplayName(uri)
+                }
+            } catch (_: Throwable) { "" }.ifBlank { "file" }
+            val proxy = state.currentSession as? ProxyDocumentSession
+            val fallbackExt = proxy?.extension?.takeIf { it.isNotBlank() }
+            // Always prefer the already-validated open descriptor to avoid TOCTOU URI re-opening
+            val ownedDup = proxy?.dupHostPfd()
+            if (ownedDup != null) {
+                ownedDup.use { pfd ->
+                    return@withContext exporter.exportFileForShare(uri, name, fallbackExt, virtualDescriptor = pfd)
+                }
             }
-            else -> false
+            if (uri.scheme == "virtual") {
+                val backupDup = dupVirtualHexBackupPfd() ?: return@withContext null
+                backupDup.use { pfd ->
+                    return@withContext exporter.exportFileForShare(uri, name, fallbackExt, virtualDescriptor = pfd)
+                }
+            }
+            val validatedPfd = try { openPfd(uri) } catch (_: Throwable) { null } ?: return@withContext null
+            validatedPfd.use { pfd ->
+                exporter.exportFileForShare(uri, name, fallbackExt, virtualDescriptor = pfd)
+            }
+        }
+
+    fun currentDocumentDisplayName(): String {
+        val uri = _uiState.value.lastOpenedUri ?: return ""
+        return try {
+            if (uri.scheme == "virtual") {
+                Uri.decode(uri.toString().removePrefix("virtual://")).substringAfterLast('/').trim()
+            } else {
+                intentResolver.extractDisplayName(uri).trim()
+            }
+        } catch (_: Throwable) {
+            ""
         }
     }
 
-    suspend fun copyLargeTextToClipboard(text: String): Boolean = withContext(ioDispatcher) {
-        val uri = _uiState.value.lastOpenedUri
-        val name = uri?.let { try { intentResolver.extractDisplayName(it) } catch (_: Throwable) { "" } }.orEmpty().ifBlank { "document" }
-        container.fileClipboardExporter.copyLargeText(name, text)
+    suspend fun copyLargeTextToClipboard(text: String): Boolean {
+        val exported = withContext(ioDispatcher) {
+            val uri = _uiState.value.lastOpenedUri
+            val name = uri?.let { try { intentResolver.extractDisplayName(it) } catch (_: Throwable) { "" } }.orEmpty().ifBlank { "document" }
+            container.fileClipboardExporter.exportLargeText(name, text)
+        } ?: return false
+        return withContext(mainDispatcher) {
+            container.fileClipboardExporter.setUriClip(exported.uri, exported.displayName)
+        }
     }
 
     private fun replaceVirtualHexPfd(newPfd: ParcelFileDescriptor?) {
-        val old = lastVirtualHexPfd
-        lastVirtualHexPfd = newPfd
+        val old = synchronized(virtualHexPfdLock) {
+            val prev = lastVirtualHexPfd
+            lastVirtualHexPfd = newPfd
+            prev
+        }
         if (old != null && old != newPfd) {
             try { old.close() } catch (_: Throwable) {}
         }
@@ -270,12 +325,17 @@ class ReaderViewModel(
             }
             currentPersistedViewerState = lastFrame.viewerState
             writePersistedViewerState(savedStateHandle, lastFrame.viewerState)
+            val restoredUri = lastFrame.lastOpenedUri
+            if (restoredUri != null && !restoredUri.scheme.equals("virtual", ignoreCase = true)) {
+                savedStateHandle[KEY_LAST_OPENED_URI] = restoredUri.toString()
+            }
             _uiState.update {
                 it.copy(
                     currentSession = lastFrame.session,
                     isArchiveSession = lastFrame.isArchive,
                     archiveEntries = lastFrame.archiveEntries,
                     activeSessionId = lastFrame.activeSessionId,
+                    lastOpenedUri = restoredUri ?: it.lastOpenedUri,
                     hasSessionHistory = sessionHistoryStack.isNotEmpty(),
                     missingCompanionResources = emptyList(),
                     viewerState = lastFrame.viewerState
@@ -337,6 +397,7 @@ class ReaderViewModel(
                 val canonicalParent = try { parentDir?.canonicalPath } catch (_: Throwable) { null }
                 for (ref in missing) {
                     val cleanRef = ref.trim().replace('\\', '/')
+                    if (cleanRef.split('/').any { it == ".." }) continue
                     val candidateFile = when {
                         cleanRef == "-wal" || cleanRef == "-shm" -> File("$basePath$cleanRef")
                         parentDir != null -> {
@@ -346,7 +407,7 @@ class ReaderViewModel(
                         else -> null
                     } ?: continue
                     val canonicalCandidate = try { candidateFile.canonicalPath } catch (_: Throwable) { continue }
-                    if (canonicalParent != null && !canonicalCandidate.startsWith("$canonicalParent/")) continue
+                    if (canonicalParent == null || !canonicalCandidate.startsWith("$canonicalParent/")) continue
                     if (!candidateFile.isFile || !candidateFile.canRead()) continue
                     val compUri = Uri.fromFile(candidateFile)
                     val ok = try {
@@ -368,7 +429,7 @@ class ReaderViewModel(
             val baseDisplayName = intentResolver.extractDisplayName(uri)
             for (ref in missing) {
                 val compPfd = try {
-                    intentResolver.findPersistedTreeCompanionPfd(baseDisplayName, ref)
+                    intentResolver.findPersistedTreeCompanionPfd(uri, baseDisplayName, ref)
                 } catch (_: Throwable) {
                     null
                 } ?: continue
@@ -424,12 +485,35 @@ class ReaderViewModel(
     }
 
     fun openUriWithSafeFallback(uri: Uri, password: String? = null, isRestoring: Boolean = false) {
+        // Only allow internal `virtual://` URIs when retrying a password on the already-staged pendingUri
+        if (uri.scheme.equals("virtual", ignoreCase = true)) {
+            val pendingMatches = !password.isNullOrEmpty() && uri == _uiState.value.pendingUri
+            if (!pendingMatches) {
+                replaceVirtualHexPfd(null)
+                val str = currentStrings()
+                _uiState.update {
+                    it.copy(
+                        structuredError = StructuredUiError(
+                            category = UiErrorCategory.ACCESS_OR_SECURITY,
+                            message = str.errorDescriptorAccess,
+                            allowHexFallback = false
+                        )
+                    )
+                }
+                return
+            }
+            val cleanName = Uri.decode(uri.toString().removePrefix("virtual://"))
+            if (_uiState.value.isArchiveSession && _uiState.value.activeSessionId >= 0 && cleanName.isNotBlank()) {
+                openVirtualFileFromArchive(cleanName, password)
+                return
+            }
+        }
         openJob?.cancel()
         val prevSession = _uiState.value.currentSession
         closeSessionAsync(prevSession)
         sessionHistoryStack.forEach { closeSessionAsync(it.session) }
         sessionHistoryStack.clear()
-        if (uri.scheme != "virtual") {
+        if (!uri.scheme.equals("virtual", ignoreCase = true)) {
             replaceVirtualHexPfd(null)
             savedStateHandle[KEY_LAST_OPENED_URI] = uri.toString()
         }
@@ -459,8 +543,12 @@ class ReaderViewModel(
             var openedRemoteSessionId = -1
             var createdSession: DocumentSession? = null
             try {
-                val ext = intentResolver.extractExtension(uri)
+                // Validate URI security BEFORE querying ContentResolver metadata via extractExtension
+                if (!uri.scheme.equals("virtual", ignoreCase = true)) {
+                    intentResolver.validateUriSecurity(uri)
+                }
                 val pfd = openPfd(uri)
+                val ext = if (pfd != null) intentResolver.extractExtension(uri) else ""
                 if (pfd == null) {
                     val str = currentStrings()
                     withContext(mainDispatcher) {
@@ -578,6 +666,9 @@ class ReaderViewModel(
                                     )
                                 }
                             } else {
+                                if (session.isCopyRestricted) {
+                                    replaceVirtualHexPfd(null)
+                                }
                                 _uiState.update { state ->
                                     state.copy(
                                         activeSessionId = openedRemoteSessionId,
@@ -629,18 +720,24 @@ class ReaderViewModel(
                     }
                 }
                 val str = currentStrings()
+                val rawErr = e.message ?: e.localizedMessage ?: ""
+                val isStructuredErr = rawErr.startsWith("DRM_PROTECTED") ||
+                    rawErr.startsWith("SECURITY_EXECUTABLE") ||
+                    rawErr.startsWith("SECURITY_THREAT") ||
+                    rawErr.startsWith("UNSUPPORTED_ENCRYPTION") ||
+                    rawErr.startsWith("PASSWORD_REQUIRED") ||
+                    rawErr.startsWith("CORRUPTED_PDF")
                 val hasBackupPfd = lastVirtualHexPfd != null && e !is SecurityException
-                if (e is SecurityException) {
+                val classified = ReaderHostProbe.classifyError(
+                    rawMessage = if (isStructuredErr) rawErr else "${str.errorFileReadPrefix}: ${rawErr.ifBlank { str.errorCorruptedOrUnsupported }}",
+                    hasReadableDescriptor = hasBackupPfd
+                )
+                if (e is SecurityException || !classified.allowHexFallback) {
                     replaceVirtualHexPfd(null)
                 }
                 withContext(mainDispatcher) {
                     _uiState.update { state ->
-                        state.copy(
-                            structuredError = ReaderHostProbe.classifyError(
-                                rawMessage = "${str.errorFileReadPrefix}: ${e.localizedMessage ?: str.errorCorruptedOrUnsupported}",
-                                hasReadableDescriptor = hasBackupPfd
-                            )
-                        )
+                        state.copy(structuredError = classified)
                     }
                 }
             }
@@ -688,7 +785,7 @@ class ReaderViewModel(
         }
     }
 
-    fun openVirtualFileFromArchive(entryName: String) {
+    fun openVirtualFileFromArchive(entryName: String, password: String? = null) {
         val parentSessionId = _uiState.value.activeSessionId
         if (parentSessionId < 0) return
         openJob?.cancel()
@@ -777,7 +874,8 @@ class ReaderViewModel(
                                             isArchive = snap.isArchiveSession,
                                             archiveEntries = snap.archiveEntries,
                                             activeSessionId = parentSessionId,
-                                            viewerState = currentPersistedViewerState
+                                            viewerState = currentPersistedViewerState,
+                                            lastOpenedUri = snap.lastOpenedUri
                                         )
                                     )
                                 }
@@ -800,11 +898,15 @@ class ReaderViewModel(
                             }
                         }
                     } else {
-                        val detachedDupPfd = ParcelFileDescriptor.dup(pfd.fileDescriptor)
-                        val newSessionId = svc.openSession(detachedDupPfd, rawExt)
+                        val newSessionId = ParcelFileDescriptor.dup(pfd.fileDescriptor).use { detachedDupPfd ->
+                            if (!password.isNullOrEmpty()) {
+                                svc.openSessionWithPassword(detachedDupPfd, rawExt, password)
+                            } else {
+                                svc.openSession(detachedDupPfd, rawExt)
+                            }
+                        }
 
                         if (newSessionId >= 0) {
-                            try { detachedDupPfd.close() } catch (_: Exception) {}
                             openedRemoteSessionId = newSessionId
                             coroutineContext.ensureActive()
                             val resolvedExt = try { svc.getResolvedExtension(newSessionId) } catch (_: Exception) { "" }
@@ -822,7 +924,8 @@ class ReaderViewModel(
                                 uri = virtualUri,
                                 extension = resolvedExt,
                                 is3dContent = is3d,
-                                hostPfd = hostDupPfd
+                                hostPfd = hostDupPfd,
+                                sessionPassword = password
                             )
                             createdSession = proxy
                             if (is3d || resolvedExt in SQLITE_COMPANION_EXTENSIONS) {
@@ -834,7 +937,7 @@ class ReaderViewModel(
                             withContext(mainDispatcher) {
                                 if (err != null && (!arcRes || newEntries.isEmpty())) {
                                     val classified = ReaderHostProbe.classifyError(err, hasReadableDescriptor = hexBackupPfd != null)
-                                    if (!classified.allowHexFallback) {
+                                    if (!classified.allowHexFallback && classified.category != UiErrorCategory.PASSWORD_REQUIRED) {
                                         replaceVirtualHexPfd(null)
                                     }
                                     closeSessionAsync(proxy)
@@ -847,6 +950,9 @@ class ReaderViewModel(
                                         )
                                     }
                                 } else {
+                                    if (proxy.isCopyRestricted) {
+                                        replaceVirtualHexPfd(null)
+                                    }
                                     val snap = _uiState.value
                                     val curr = snap.currentSession
                                     if (curr != null) {
@@ -856,7 +962,8 @@ class ReaderViewModel(
                                                 isArchive = snap.isArchiveSession,
                                                 archiveEntries = snap.archiveEntries,
                                                 activeSessionId = parentSessionId,
-                                                viewerState = currentPersistedViewerState
+                                                viewerState = currentPersistedViewerState,
+                                                lastOpenedUri = snap.lastOpenedUri
                                             )
                                         )
                                     }
@@ -880,7 +987,6 @@ class ReaderViewModel(
                                 }
                             }
                         } else {
-                            try { detachedDupPfd.close() } catch (_: Exception) {}
                             withContext(mainDispatcher) {
                                 _uiState.update { state ->
                                     state.copy(
@@ -914,6 +1020,7 @@ class ReaderViewModel(
                 val str = currentStrings()
                 val rawErr = e.message ?: e.localizedMessage ?: ""
                 val classified = if (rawErr.startsWith("DRM_PROTECTED") ||
+                    rawErr.startsWith("SECURITY_EXECUTABLE") ||
                     rawErr.startsWith("UNSUPPORTED_ENCRYPTION") ||
                     rawErr.startsWith("PASSWORD_REQUIRED")
                 ) {
@@ -978,7 +1085,32 @@ class ReaderViewModel(
                     }
 
                     if (hexSession == null) {
-                        hexSession = container.createLocalHexSession(pfd.fileDescriptor)
+                        val str = currentStrings()
+                        withContext(mainDispatcher) {
+                            _uiState.update { state ->
+                                state.copy(
+                                    structuredError = StructuredUiError(
+                                        category = UiErrorCategory.ACCESS_OR_SECURITY,
+                                        message = str.errorHexOpenFailed,
+                                        allowHexFallback = false
+                                    )
+                                )
+                            }
+                        }
+                        return@launch
+                    }
+
+                    val immediateHexErr = hexSession.getLastError()
+                    if (!immediateHexErr.isNullOrBlank()) {
+                        val classified = ReaderHostProbe.classifyError(immediateHexErr, hasReadableDescriptor = false)
+                        closeSessionAsync(hexSession)
+                        hexSession = null
+                        openedRemoteSessionId = -1
+                        replaceVirtualHexPfd(null)
+                        withContext(mainDispatcher) {
+                            _uiState.update { state -> state.copy(structuredError = classified) }
+                        }
+                        return@launch
                     }
 
                     coroutineContext.ensureActive()
@@ -991,7 +1123,8 @@ class ReaderViewModel(
                                     isArchive = snap.isArchiveSession,
                                     archiveEntries = snap.archiveEntries,
                                     activeSessionId = snap.activeSessionId,
-                                    viewerState = currentPersistedViewerState
+                                    viewerState = currentPersistedViewerState,
+                                    lastOpenedUri = snap.lastOpenedUri
                                 )
                             )
                         } else {
@@ -1002,6 +1135,8 @@ class ReaderViewModel(
                         writePersistedViewerState(savedStateHandle, resetViewer)
                         _uiState.update { state ->
                             state.copy(
+                                lastOpenedUri = uri,
+                                pendingUri = null,
                                 activeSessionId = if (openedRemoteSessionId >= 0) openedRemoteSessionId else state.activeSessionId,
                                 isArchiveSession = false,
                                 archiveEntries = emptyList(),
@@ -1082,6 +1217,10 @@ class ReaderViewModel(
         const val KEY_SAVED_PAN_OFFSET_Y = "saved_pan_offset_y"
         const val KEY_SAVED_ORBIT_YAW = "saved_orbit_yaw"
         const val KEY_SAVED_ORBIT_PITCH = "saved_orbit_pitch"
+        const val KEY_SAVED_ORBIT_PAN_X = "saved_orbit_pan_x"
+        const val KEY_SAVED_ORBIT_PAN_Y = "saved_orbit_pan_y"
+        const val KEY_SAVED_ORBIT_IS_2D_MODE = "saved_orbit_is_2d_mode"
+        const val KEY_SAVED_MODEL_COLOR_OVERRIDE = "saved_model_color_override"
         const val KEY_SAVED_REFLOW_FONT_SCALE = "saved_reflow_font_scale"
         const val KEY_SAVED_HTML_BROWSER_MODE = "saved_html_browser_mode"
         const val KEY_SAVED_HTML_ZOOM_PERCENT = "saved_html_zoom_percent"
@@ -1092,11 +1231,15 @@ class ReaderViewModel(
             return PersistedViewerState(
                 pageIndex = (handle.get<Int>(KEY_SAVED_PAGE_INDEX) ?: 0).coerceAtLeast(0),
                 sheetIndex = (handle.get<Int>(KEY_SAVED_SHEET_INDEX) ?: 0).coerceAtLeast(0),
-                zoomScale = (handle.get<Float>(KEY_SAVED_ZOOM_SCALE) ?: 1f).coerceIn(0.2f, 8.0f),
+                zoomScale = (handle.get<Float>(KEY_SAVED_ZOOM_SCALE) ?: 1f).coerceIn(0.2f, 40.0f),
                 panOffsetX = handle.get<Float>(KEY_SAVED_PAN_OFFSET_X) ?: 0f,
                 panOffsetY = handle.get<Float>(KEY_SAVED_PAN_OFFSET_Y) ?: 0f,
                 orbitYaw = handle.get<Float>(KEY_SAVED_ORBIT_YAW) ?: 25f,
                 orbitPitch = (handle.get<Float>(KEY_SAVED_ORBIT_PITCH) ?: -20f).coerceIn(-89f, 89f),
+                orbitPanX = (handle.get<Float>(KEY_SAVED_ORBIT_PAN_X) ?: 0f).coerceIn(-60f, 60f),
+                orbitPanY = (handle.get<Float>(KEY_SAVED_ORBIT_PAN_Y) ?: 0f).coerceIn(-60f, 60f),
+                orbitIs2dMode = handle.get<Boolean>(KEY_SAVED_ORBIT_IS_2D_MODE),
+                modelColorOverride = handle.get<Int>(KEY_SAVED_MODEL_COLOR_OVERRIDE) ?: 0,
                 reflowFontScale = (handle.get<Float>(KEY_SAVED_REFLOW_FONT_SCALE) ?: 1f).coerceIn(0.5f, 3.5f),
                 htmlBrowserMode = handle.get<Boolean>(KEY_SAVED_HTML_BROWSER_MODE),
                 htmlZoomPercent = (handle.get<Int>(KEY_SAVED_HTML_ZOOM_PERCENT) ?: 100).coerceIn(50, 300),
@@ -1113,6 +1256,10 @@ class ReaderViewModel(
             handle[KEY_SAVED_PAN_OFFSET_Y] = state.panOffsetY
             handle[KEY_SAVED_ORBIT_YAW] = state.orbitYaw
             handle[KEY_SAVED_ORBIT_PITCH] = state.orbitPitch
+            handle[KEY_SAVED_ORBIT_PAN_X] = state.orbitPanX
+            handle[KEY_SAVED_ORBIT_PAN_Y] = state.orbitPanY
+            handle[KEY_SAVED_ORBIT_IS_2D_MODE] = state.orbitIs2dMode
+            handle[KEY_SAVED_MODEL_COLOR_OVERRIDE] = state.modelColorOverride
             handle[KEY_SAVED_REFLOW_FONT_SCALE] = state.reflowFontScale
             handle[KEY_SAVED_HTML_BROWSER_MODE] = state.htmlBrowserMode
             handle[KEY_SAVED_HTML_ZOOM_PERCENT] = state.htmlZoomPercent
@@ -1132,6 +1279,10 @@ class ReaderViewModel(
             if (prev.panOffsetY != next.panOffsetY) handle[KEY_SAVED_PAN_OFFSET_Y] = next.panOffsetY
             if (prev.orbitYaw != next.orbitYaw) handle[KEY_SAVED_ORBIT_YAW] = next.orbitYaw
             if (prev.orbitPitch != next.orbitPitch) handle[KEY_SAVED_ORBIT_PITCH] = next.orbitPitch
+            if (prev.orbitPanX != next.orbitPanX) handle[KEY_SAVED_ORBIT_PAN_X] = next.orbitPanX
+            if (prev.orbitPanY != next.orbitPanY) handle[KEY_SAVED_ORBIT_PAN_Y] = next.orbitPanY
+            if (prev.orbitIs2dMode != next.orbitIs2dMode) handle[KEY_SAVED_ORBIT_IS_2D_MODE] = next.orbitIs2dMode
+            if (prev.modelColorOverride != next.modelColorOverride) handle[KEY_SAVED_MODEL_COLOR_OVERRIDE] = next.modelColorOverride
             if (prev.reflowFontScale != next.reflowFontScale) handle[KEY_SAVED_REFLOW_FONT_SCALE] = next.reflowFontScale
             if (prev.htmlBrowserMode != next.htmlBrowserMode) handle[KEY_SAVED_HTML_BROWSER_MODE] = next.htmlBrowserMode
             if (prev.htmlZoomPercent != next.htmlZoomPercent) handle[KEY_SAVED_HTML_ZOOM_PERCENT] = next.htmlZoomPercent

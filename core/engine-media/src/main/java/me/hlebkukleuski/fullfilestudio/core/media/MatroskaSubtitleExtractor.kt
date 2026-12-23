@@ -38,6 +38,10 @@ object MatroskaSubtitleExtractor {
     private const val ID_LANGUAGE = 0x22B59CL
     private const val ID_LANGUAGE_BCP47 = 0x22B59DL
     private const val ID_NAME = 0x536EL
+    private const val ID_FLAG_DEFAULT = 0x88L
+    private const val ID_FLAG_FORCED = 0x55AAL
+    private const val ID_AUDIO = 0xE1L
+    private const val ID_CHANNELS = 0x9FL
     private const val ID_CONTENT_ENCODINGS = 0x6D80L
     private const val ID_CONTENT_ENCODING = 0x6240L
     private const val ID_CONTENT_COMPRESSION = 0x5034L
@@ -53,16 +57,32 @@ object MatroskaSubtitleExtractor {
     private const val MAX_SINGLE_BLOCK_BYTES = 4 * 1024 * 1024
     private const val MAX_TOTAL_SAMPLE_BYTES = 32 * 1024 * 1024
     private const val MAX_CODEC_PRIVATE_BYTES = 1 * 1024 * 1024
+    private const val MAX_TRACK_ENTRIES = 512
+    private const val MAX_TRACK_ELEMENTS = 8_192
+    private const val MAX_TRACK_WALK_DEPTH = 6
+    private const val MAX_TRACKS_SCAN_BYTES = 4L * 1024L * 1024L
 
     fun interface Reader {
         fun read(offset: Long, dst: ByteArray, dstOffset: Int, len: Int): Int
     }
 
+    data class AudioTrackMeta(
+        val trackNumber: Long,
+        val name: String?,
+        val language: String?,
+        val channels: Int,
+        val isDefault: Boolean
+    )
+
     private class Track(val number: Long) {
+        var trackType = -1L
         var codec = ""
         var codecPrivate: ByteArray? = null
         var language: String? = "eng"
         var name: String? = null
+        var channels = 0
+        var flagDefault = true
+        var flagForced = false
         var compAlgo = -1
         var compSettings: ByteArray? = null
         var isSubtitle = false
@@ -175,10 +195,112 @@ object MatroskaSubtitleExtractor {
         return v
     }
 
+    /**
+     * Fast header-only Matroska track metadata reader (Audio TrackType == 2).
+     * Parses only `SeekHead` / `Tracks` and stops immediately before any `Cluster` (zero cluster scan).
+     */
+    fun readAudioTrackMetadata(reader: Reader, size: Long): List<AudioTrackMeta> {
+        val c = Cursor(reader, size)
+        val head = c.bytes(0, minOf(4L, size)) ?: return emptyList()
+        if (!isMatroska(head)) return emptyList()
+        val tracks = HashMap<Long, Track>()
+        var tracksParsed = false
+        var segmentDataOffset = -1L
+        var pos = 0L
+        var end = size
+        var steps = 0
+
+        fun tryParseTracksAtOffset(targetOffset: Long): Boolean {
+            if (targetOffset < 0L || targetOffset >= end) return false
+            val (tid, til) = c.readId(targetOffset) ?: return false
+            if (tid != ID_TRACKS) return false
+            val (tsz, tsl) = c.readSize(targetOffset + til) ?: return false
+            val tData = targetOffset + til + tsl
+            val tEnd = if (tsz < 0L) end else minOf(end, tData + tsz)
+            parseTracks(c, tData, tEnd, tracks) { false }
+            tracksParsed = true
+            return true
+        }
+
+        while (pos < end && !tracksParsed && steps++ < 4096) {
+            val (id, idLen) = c.readId(pos) ?: break
+            val (sz, szLen) = c.readSize(pos + idLen) ?: break
+            val data = pos + idLen + szLen
+            val elemEnd = if (sz < 0L) end else minOf(end, data + sz)
+            when (id) {
+                ID_EBML -> pos = elemEnd
+                ID_SEGMENT -> {
+                    segmentDataOffset = data
+                    end = elemEnd
+                    pos = data
+                }
+                ID_SEEK_HEAD -> {
+                    if (segmentDataOffset >= 0L) {
+                        var sp = data
+                        var seekSteps = 0
+                        while (sp < elemEnd && seekSteps++ < 1024) {
+                            val (sid, sil) = c.readId(sp) ?: break
+                            val (ssz, ssl) = c.readSize(sp + sil) ?: break
+                            if (ssz < 0L) break
+                            val sData = sp + sil + ssl
+                            val sEnd = minOf(elemEnd, sData + ssz)
+                            if (sEnd <= sp) break
+                            if (sid == ID_SEEK) {
+                                var seekId = -1L
+                                var seekPos = -1L
+                                var ep = sData
+                                var entrySteps = 0
+                                while (ep < sEnd && entrySteps++ < 64) {
+                                    val (eid, eil) = c.readId(ep) ?: break
+                                    val (esz, esl) = c.readSize(ep + eil) ?: break
+                                    if (esz < 0L) break
+                                    val eData = ep + eil + esl
+                                    val eNext = eData + esz
+                                    if (eNext <= ep) break
+                                    when (eid) {
+                                        ID_SEEK_ID -> if (esz in 0L..4L) c.bytes(eData, esz)?.let { seekId = uint(it) }
+                                        ID_SEEK_POSITION -> if (esz in 0L..8L) c.bytes(eData, esz)?.let { seekPos = uint(it) }
+                                    }
+                                    ep = eNext
+                                }
+                                if (seekId == ID_TRACKS && seekPos >= 0L) {
+                                    if (tryParseTracksAtOffset(segmentDataOffset + seekPos)) break
+                                }
+                            }
+                            sp = sEnd
+                        }
+                    }
+                    pos = elemEnd
+                }
+                ID_TRACKS -> {
+                    parseTracks(c, data, elemEnd, tracks) { false }
+                    tracksParsed = true
+                }
+                ID_CLUSTER -> break // Never scan video/audio clusters during fast header probe
+                else -> {
+                    if (sz < 0L) break
+                    pos = elemEnd
+                }
+            }
+        }
+        return tracks.values
+            .filter { it.trackType == 2L }
+            .sortedBy { it.number }
+            .map { t ->
+                AudioTrackMeta(
+                    trackNumber = t.number,
+                    name = t.name?.takeIf { it.isNotBlank() },
+                    language = t.language,
+                    channels = t.channels,
+                    isDefault = t.flagDefault
+                )
+            }
+    }
+
     fun read(
         reader: Reader,
         size: Long,
-        maxBlocks: Int = 2_000_000,
+        maxBlocks: Int = 20_000_000,
         isCancelled: () -> Boolean = { false }
     ): List<EmbeddedSubtitle> {
         val c = Cursor(reader, size)
@@ -192,6 +314,8 @@ object MatroskaSubtitleExtractor {
         var pos = 0L
         var end = size
         var blocks = 0
+        var subtitleBlocks = 0
+        val maxSubtitleBlocks = 500_000
         var iterations = 0
         val totalSampleBytes = IntArray(1)
 
@@ -228,7 +352,7 @@ object MatroskaSubtitleExtractor {
             return false
         }
 
-        while (pos < end && blocks < maxBlocks && totalSampleBytes[0] < MAX_TOTAL_SAMPLE_BYTES) {
+        while (pos < end && blocks < maxBlocks && subtitleBlocks < maxSubtitleBlocks && totalSampleBytes[0] < MAX_TOTAL_SAMPLE_BYTES) {
             if ((iterations++ and 0xFF) == 0 && isCancelled()) return emptyList()
             val (id, idLen) = c.readId(pos) ?: break
             val (sz, szLen) = c.readSize(pos + idLen) ?: break
@@ -261,8 +385,8 @@ object MatroskaSubtitleExtractor {
                                     if (esz < 0L) break
                                     val eData = ep + eil + esl
                                     when (eid) {
-                                        ID_SEEK_ID -> if (esz in 1L..4L) c.bytes(eData, esz)?.let { seekId = uint(it) }
-                                        ID_SEEK_POSITION -> if (esz in 1L..8L) c.bytes(eData, esz)?.let { seekPos = uint(it) }
+                                        ID_SEEK_ID -> if (esz in 0L..4L) c.bytes(eData, esz)?.let { seekId = uint(it) }
+                                        ID_SEEK_POSITION -> if (esz in 0L..8L) c.bytes(eData, esz)?.let { seekPos = uint(it) }
                                     }
                                     ep = eData + esz
                                 }
@@ -285,7 +409,10 @@ object MatroskaSubtitleExtractor {
                         val (cs, csl) = c.readSize(p + cl) ?: break
                         if (cs < 0L) break
                         if (cid == ID_TIMECODE_SCALE && cs in 1L..8L) {
-                            c.bytes(p + cl + csl, cs)?.let { timecodeScale = uint(it).takeIf { v -> v > 0L } ?: timecodeScale }
+                            c.bytes(p + cl + csl, cs)?.let {
+                                val v = uint(it)
+                                if (v in 1L..1_000_000_000L) timecodeScale = v
+                            }
                         }
                         p += cl + csl + cs
                     }
@@ -307,12 +434,12 @@ object MatroskaSubtitleExtractor {
                     pos = data
                 }
                 ID_CLUSTER_TIMECODE -> {
-                    if (sz in 1L..8L) c.bytes(data, sz)?.let { clusterTc = uint(it) }
+                    if (sz in 0L..8L) c.bytes(data, sz)?.let { clusterTc = uint(it) }
                     pos = elemEnd
                 }
                 ID_SIMPLE_BLOCK -> {
                     blocks++
-                    handleBlock(c, data, sz, clusterTc, -1L, timecodeScale, tracks, totalSampleBytes)
+                    if (handleBlock(c, data, sz, clusterTc, -1L, timecodeScale, tracks, totalSampleBytes)) subtitleBlocks++
                     pos = elemEnd
                 }
                 ID_BLOCK_GROUP -> {
@@ -335,7 +462,9 @@ object MatroskaSubtitleExtractor {
                         }
                         p += cl + csl + cs
                     }
-                    if (blockPos >= 0L) handleBlock(c, blockPos, blockSize, clusterTc, duration, timecodeScale, tracks, totalSampleBytes)
+                    if (blockPos >= 0L && handleBlock(c, blockPos, blockSize, clusterTc, duration, timecodeScale, tracks, totalSampleBytes)) {
+                        subtitleBlocks++
+                    }
                     pos = elemEnd
                 }
                 else -> {
@@ -361,7 +490,15 @@ object MatroskaSubtitleExtractor {
                     SubtitleTrackParser.fromTimedSamples(mime, t.samples)
                 }
             } ?: continue
-            out.add(EmbeddedSubtitle(t.name?.takeIf { it.isNotBlank() } ?: "#$n", t.language, track))
+            out.add(
+                EmbeddedSubtitle(
+                    label = t.name?.takeIf { it.isNotBlank() } ?: "#$n",
+                    language = t.language,
+                    track = track,
+                    isDefault = t.flagDefault,
+                    isForced = t.flagForced
+                )
+            )
         }
         return out
     }
@@ -373,17 +510,22 @@ object MatroskaSubtitleExtractor {
         tracks: HashMap<Long, Track>,
         isCancelled: () -> Boolean
     ) {
+        val boundedEnd = minOf(end, start + MAX_TRACKS_SCAN_BYTES)
         var p = start
-        while (p < end) {
+        var steps = 0
+        while (p < boundedEnd && steps++ < MAX_TRACK_ELEMENTS && tracks.size < MAX_TRACK_ENTRIES) {
             if (isCancelled()) return
             val (id, il) = c.readId(p) ?: return
             val (sz, sl) = c.readSize(p + il) ?: return
             if (sz < 0L) return
+            val dataStart = p + il + sl
+            val nextP = dataStart + sz
+            if (nextP <= p) return
             if (id == ID_TRACK_ENTRY) {
-                val t = parseTrackEntry(c, p + il + sl, minOf(end, p + il + sl + sz), isCancelled)
+                val t = parseTrackEntry(c, dataStart, minOf(boundedEnd, nextP), isCancelled)
                 if (t != null) tracks[t.number] = t
             }
-            p += il + sl + sz
+            p = nextP
         }
     }
 
@@ -400,16 +542,23 @@ object MatroskaSubtitleExtractor {
         var lang: String? = "eng"
         var bcp: String? = null
         var name: String? = null
+        var channels = 0
+        var flagDefault = true
+        var flagForced = false
         var algo = -1
         var settings: ByteArray? = null
-        fun walk(s: Long, e: Long) {
+        var walkSteps = 0
+        fun walk(s: Long, e: Long, depth: Int) {
+            if (depth > MAX_TRACK_WALK_DEPTH) return
             var p = s
-            while (p < e) {
+            while (p < e && walkSteps++ < MAX_TRACK_ELEMENTS) {
                 if (isCancelled()) return
                 val (id, il) = c.readId(p) ?: return
                 val (sz, sl) = c.readSize(p + il) ?: return
                 if (sz < 0L) return
                 val d = p + il + sl
+                val nextP = d + sz
+                if (nextP <= p) return
                 when (id) {
                     ID_TRACK_NUMBER -> if (sz in 1L..8L) c.bytes(d, sz)?.let { number = uint(it) }
                     ID_TRACK_TYPE -> if (sz in 1L..8L) c.bytes(d, sz)?.let { type = uint(it) }
@@ -418,19 +567,27 @@ object MatroskaSubtitleExtractor {
                     ID_LANGUAGE -> if (sz in 1L..64L) c.bytes(d, sz)?.let { lang = String(it, Charsets.US_ASCII).trimEnd('\u0000') }
                     ID_LANGUAGE_BCP47 -> if (sz in 1L..64L) c.bytes(d, sz)?.let { bcp = String(it, Charsets.US_ASCII).trimEnd('\u0000') }
                     ID_NAME -> if (sz in 1L..1024L) c.bytes(d, sz)?.let { name = String(it, Charsets.UTF_8).trimEnd('\u0000') }
+                    ID_FLAG_DEFAULT -> if (sz in 0L..8L) c.bytes(d, sz)?.let { flagDefault = uint(it) != 0L }
+                    ID_FLAG_FORCED -> if (sz in 0L..8L) c.bytes(d, sz)?.let { flagForced = uint(it) != 0L }
+                    ID_AUDIO -> {
+                        if (channels == 0) channels = 1
+                        walk(d, minOf(e, nextP), depth + 1)
+                    }
+                    ID_CHANNELS -> if (sz in 1L..8L) c.bytes(d, sz)?.let { channels = uint(it).toInt().coerceIn(0, 16) }
                     ID_CONTENT_ENCODINGS, ID_CONTENT_ENCODING, ID_CONTENT_COMPRESSION -> {
                         if (id == ID_CONTENT_COMPRESSION && algo < 0) algo = 0
-                        walk(d, minOf(e, d + sz))
+                        walk(d, minOf(e, nextP), depth + 1)
                     }
                     ID_COMP_ALGO -> if (sz in 1L..8L) c.bytes(d, sz)?.let { algo = uint(it).toInt() }
                     ID_COMP_SETTINGS -> if (sz in 1L..4096L) settings = c.bytes(d, sz, 4096)
                 }
-                p = d + sz
+                p = nextP
             }
         }
-        walk(start, end)
+        walk(start, end, 0)
         if (number < 0L) return null
         val t = Track(number)
+        t.trackType = type
         t.codec = codec
         t.codecPrivate = codecPrivate
         t.isSubtitle = type == 0x11L && (
@@ -441,8 +598,12 @@ object MatroskaSubtitleExtractor {
                 codec == "S_VOBSUB" ||
                 codec == "S_DVBSUB"
             )
-        t.language = (bcp ?: lang)?.takeIf { it.isNotBlank() && it != "und" }
+        val effectiveLang = bcp?.takeIf { it.isNotBlank() } ?: lang
+        t.language = effectiveLang?.takeIf { it.isNotBlank() && !it.equals("und", ignoreCase = true) }
         t.name = name
+        t.channels = channels
+        t.flagDefault = flagDefault
+        t.flagForced = flagForced
         t.compAlgo = algo
         t.compSettings = settings
         return t
@@ -457,25 +618,38 @@ object MatroskaSubtitleExtractor {
         scale: Long,
         tracks: HashMap<Long, Track>,
         totalSampleBytes: IntArray
-    ) {
-        if (size < 4L || size > MAX_SINGLE_BLOCK_BYTES.toLong()) return
-        val head = c.bytes(data, minOf(size, 12L)) ?: return
+    ): Boolean {
+        if (size < 4L || size > MAX_SINGLE_BLOCK_BYTES.toLong()) return false
+        val head = c.bytes(data, minOf(size, 12L)) ?: return false
         val first = head[0].toInt() and 0xFF
         val vlen = Integer.numberOfLeadingZeros(first) - 23
-        if (vlen !in 1..8 || vlen + 3 > head.size) return
+        if (vlen !in 1..8 || vlen + 3 > head.size) return false
         var num = (first and (0xFF ushr vlen)).toLong()
         for (i in 1 until vlen) num = (num shl 8) or (head[i].toLong() and 0xFF)
-        val t = tracks[num] ?: return
-        if (!t.isSubtitle) return
+        val t = tracks[num] ?: return false
+        if (!t.isSubtitle) return false
         val rel = ((head[vlen].toInt() shl 8) or (head[vlen + 1].toInt() and 0xFF)).toShort().toLong()
         val flags = head[vlen + 2].toInt() and 0xFF
         val lacing = (flags ushr 1) and 0x03
         val payloadOff = vlen + 3
-        val rawBlock = c.bytes(data + payloadOff, size - payloadOff) ?: return
+        val rawBlock = c.bytes(data + payloadOff, size - payloadOff) ?: return false
         val frames = extractLacedFrames(rawBlock, lacing)
-        if (frames.isEmpty()) return
-        val startUs = (clusterTc + rel) * scale / 1000L
-        val durUs = if (duration >= 0L) duration * scale / 1000L else -1L
+        if (frames.isEmpty()) return false
+        val rawTicks = clusterTc + rel
+        val startUs = if (rawTicks <= 0L || scale <= 0L) {
+            0L
+        } else if (rawTicks > Long.MAX_VALUE / scale) {
+            Long.MAX_VALUE / 1000L
+        } else {
+            rawTicks * scale / 1000L
+        }
+        val durUs = if (duration < 0L || scale <= 0L) {
+            -1L
+        } else if (duration > Long.MAX_VALUE / scale) {
+            Long.MAX_VALUE / 1000L
+        } else {
+            duration * scale / 1000L
+        }
         val perFrameDur = if (durUs > 0L && frames.size > 1) durUs / frames.size else durUs
         for (frameIdx in frames.indices) {
             var payload = frames[frameIdx]
@@ -483,14 +657,15 @@ object MatroskaSubtitleExtractor {
                 0 -> payload = inflateBounded(payload) ?: continue
                 3 -> t.compSettings?.let { payload = it + payload }
             }
-            if (totalSampleBytes[0] + payload.size > MAX_TOTAL_SAMPLE_BYTES) return
+            if (totalSampleBytes[0] + payload.size > MAX_TOTAL_SAMPLE_BYTES) return true
             totalSampleBytes[0] += payload.size
             val frameStartUs = if (perFrameDur > 0L && frameIdx > 0) startUs + frameIdx * perFrameDur else startUs
             t.samples.add(Triple(frameStartUs, perFrameDur, payload))
         }
+        return true
     }
 
-    private fun extractLacedFrames(raw: ByteArray, lacing: Int): List<ByteArray> {
+    internal fun extractLacedFrames(raw: ByteArray, lacing: Int): List<ByteArray> {
         if (lacing == 0) return listOf(raw)
         if (raw.isEmpty()) return emptyList()
         val frameCount = (raw[0].toInt() and 0xFF) + 1
@@ -499,20 +674,22 @@ object MatroskaSubtitleExtractor {
         val sizes = IntArray(frameCount)
         when (lacing) {
             1 -> {
-                var sum = 0
+                var sum = 0L
                 for (i in 0 until frameCount - 1) {
-                    var s = 0
+                    var s = 0L
                     while (p < raw.size) {
                         val b = raw[p++].toInt() and 0xFF
-                        s += b
+                        s += b.toLong()
+                        if (s > raw.size.toLong()) return emptyList()
                         if (b != 255) break
                     }
-                    sizes[i] = s
+                    sizes[i] = s.toInt()
                     sum += s
+                    if (sum > raw.size.toLong()) return emptyList()
                 }
-                val last = raw.size - p - sum
-                if (last < 0) return emptyList()
-                sizes[frameCount - 1] = last
+                val last = raw.size.toLong() - p.toLong() - sum
+                if (last < 0L) return emptyList()
+                sizes[frameCount - 1] = last.toInt()
             }
             2 -> {
                 val rem = raw.size - p
@@ -522,27 +699,30 @@ object MatroskaSubtitleExtractor {
             }
             3 -> {
                 val firstPair = readVintMem(raw, p, signed = false) ?: return emptyList()
-                sizes[0] = firstPair.first.toInt()
+                val firstVal = firstPair.first
+                if (firstVal < 0L || firstVal > raw.size.toLong()) return emptyList()
+                sizes[0] = firstVal.toInt()
                 p += firstPair.second
-                var prev = sizes[0]
+                var prev = firstVal
                 var sum = prev
                 for (i in 1 until frameCount - 1) {
                     val deltaPair = readVintMem(raw, p, signed = true) ?: return emptyList()
-                    val cur = prev + deltaPair.first.toInt()
-                    if (cur < 0) return emptyList()
-                    sizes[i] = cur
+                    val cur = prev + deltaPair.first
+                    if (cur < 0L || cur > raw.size.toLong()) return emptyList()
+                    sizes[i] = cur.toInt()
                     prev = cur
                     sum += cur
+                    if (sum > raw.size.toLong()) return emptyList()
                     p += deltaPair.second
                 }
-                val last = raw.size - p - sum
-                if (last < 0) return emptyList()
-                sizes[frameCount - 1] = last
+                val last = raw.size.toLong() - p.toLong() - sum
+                if (last < 0L) return emptyList()
+                sizes[frameCount - 1] = last.toInt()
             }
         }
         val out = ArrayList<ByteArray>(frameCount)
         for (sz in sizes) {
-            if (sz < 0 || p + sz > raw.size) break
+            if (sz < 0 || sz > raw.size - p) break
             out.add(raw.copyOfRange(p, p + sz))
             p += sz
         }

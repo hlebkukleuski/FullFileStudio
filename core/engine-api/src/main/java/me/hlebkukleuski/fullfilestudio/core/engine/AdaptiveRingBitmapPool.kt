@@ -31,10 +31,26 @@ enum class PixelProfile {
  * Bounded ring pool for reusable bitmaps to avoid native heap churn and GC pauses during 120 FPS tile rendering.
  */
 object AdaptiveRingBitmapPool {
+    private data class PooledEntry(val bitmap: Bitmap, val bytes: Long)
+
     private val lock = ReentrantLock()
-    private val pool = mutableListOf<Bitmap>()
+    private val pool = mutableListOf<PooledEntry>()
+    private var pooledBytes = 0L
     private var currentProfile = PixelProfile.PHOTO_MIXED
     private const val MAX_POOL_SIZE = 6
+    const val MAX_POOL_BYTES = 24L * 1024L * 1024L
+
+    private fun byteSizeOf(bmp: Bitmap): Long {
+        val alloc = try { bmp.allocationByteCount.toLong() } catch (_: Throwable) { 0L }
+        if (alloc > 0L) return alloc
+        val bpp = when (bmp.config) {
+            Bitmap.Config.ALPHA_8 -> 1L
+            Bitmap.Config.RGB_565 -> 2L
+            Bitmap.Config.RGBA_F16 -> 8L
+            else -> 4L
+        }
+        return bmp.width.toLong().coerceAtLeast(1L) * bmp.height.toLong().coerceAtLeast(1L) * bpp
+    }
 
     fun setProfile(profile: PixelProfile) {
         lock.withLock {
@@ -55,9 +71,16 @@ object AdaptiveRingBitmapPool {
             }
 
             for (i in pool.indices.reversed()) {
-                val bmp = pool[i]
-                if (bmp.width == safeW && bmp.height == safeH && bmp.config == resolvedConfig && !bmp.isRecycled) {
+                val entry = pool[i]
+                val bmp = entry.bitmap
+                if (bmp.isRecycled) {
                     pool.removeAt(i)
+                    pooledBytes = (pooledBytes - entry.bytes).coerceAtLeast(0L)
+                    continue
+                }
+                if (bmp.width == safeW && bmp.height == safeH && bmp.config == resolvedConfig) {
+                    pool.removeAt(i)
+                    pooledBytes = (pooledBytes - entry.bytes).coerceAtLeast(0L)
                     bmp.eraseColor(0)
                     return bmp
                 }
@@ -77,26 +100,35 @@ object AdaptiveRingBitmapPool {
     fun recycle(bitmap: Bitmap) {
         lock.withLock {
             if (bitmap.isRecycled) return
-            if (pool.contains(bitmap)) return
+            if (pool.any { it.bitmap === bitmap }) return
 
-            if (pool.size >= MAX_POOL_SIZE) {
+            val bytes = byteSizeOf(bitmap)
+            if (bytes > MAX_POOL_BYTES) {
+                bitmap.recycle()
+                return
+            }
+
+            while (pool.isNotEmpty() && (pool.size >= MAX_POOL_SIZE || pooledBytes + bytes > MAX_POOL_BYTES)) {
                 val oldest = pool.removeAt(0)
-                if (!oldest.isRecycled) {
-                    oldest.recycle()
+                pooledBytes = (pooledBytes - oldest.bytes).coerceAtLeast(0L)
+                if (!oldest.bitmap.isRecycled) {
+                    oldest.bitmap.recycle()
                 }
             }
-            pool.add(bitmap)
+            pool.add(PooledEntry(bitmap, bytes))
+            pooledBytes += bytes
         }
     }
 
     fun trimToZero() {
         lock.withLock {
-            for (bmp in pool) {
-                if (!bmp.isRecycled) {
-                    bmp.recycle()
+            for (entry in pool) {
+                if (!entry.bitmap.isRecycled) {
+                    entry.bitmap.recycle()
                 }
             }
             pool.clear()
+            pooledBytes = 0L
         }
     }
 }

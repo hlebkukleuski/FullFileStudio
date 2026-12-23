@@ -1,1 +1,7 @@
-minor legal changes
+Spreadsheet filters, DWG/3D fixes, faster OCR, landscape presentations and sandbox hardening.
+- Spreadsheets: added column AutoFilter & sorting (XLSX, XLSM, XLSB, XLS, ODS) and smooth cell selection without flicker
+- 3D & CAD: fixed flat DWG/DXF drawing orientation and green-tint colors, added 2D/3D view toggle and STL/model color picker
+- Presentations: forced landscape orientation while viewing slides
+- OCR: split into lighter Latin & Cyrillic PP-OCRv5 models for smaller app size and faster recognition, plus improved angled/RTL selection
+- HTML viewer: optional JavaScript preview now runs in an isolated sandboxed process
+- Navigation & Media: reliable Back/Exit button and gesture navigation, plus subtitle decoding and audio queue fixes

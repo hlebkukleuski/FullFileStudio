@@ -200,7 +200,7 @@ class MediaPlaybackNotificationService : Service() {
     }
 
     private fun label(key: String): String {
-        val lang = java.util.Locale.getDefault().language.lowercase()
+        val lang = MediaPlaybackController.currentDisplayLocale().language.lowercase(java.util.Locale.ROOT)
         val table = mapOf(
             "pause" to mapOf("ru" to "Пауза", "uk" to "Пауза", "de" to "Pause", "es" to "Pausa", "fr" to "Pause", "pl" to "Pauza", "zh" to "暂停", "en" to "Pause"),
             "play" to mapOf("ru" to "Воспроизвести", "uk" to "Відтворити", "de" to "Wiedergabe", "es" to "Reproducir", "fr" to "Lecture", "pl" to "Odtwórz", "zh" to "播放", "en" to "Play"),
@@ -213,7 +213,7 @@ class MediaPlaybackNotificationService : Service() {
     }
 
     private fun createNotificationChannel() {
-        val lang = java.util.Locale.getDefault().language.lowercase()
+        val lang = MediaPlaybackController.currentDisplayLocale().language.lowercase(java.util.Locale.ROOT)
         val name = when (lang) {
             "ru" -> "FullFileStudio Воспроизведение"
             "uk" -> "FullFileStudio Відтворення медіа"
@@ -232,10 +232,10 @@ class MediaPlaybackNotificationService : Service() {
         getSystemService(NotificationManager::class.java)?.createNotificationChannel(channel)
     }
 
-    private fun actionBroadcastIntent(action: String, code: Int): PendingIntent = PendingIntent.getBroadcast(
+    private fun actionBroadcastIntent(action: String, code: Int): PendingIntent = PendingIntent.getService(
         this,
         code,
-        Intent(action).setPackage(packageName),
+        Intent(this, MediaPlaybackNotificationService::class.java).setAction(action),
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
     )
 

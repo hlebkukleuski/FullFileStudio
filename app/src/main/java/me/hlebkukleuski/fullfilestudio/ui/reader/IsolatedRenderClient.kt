@@ -82,7 +82,9 @@ class AndroidIsolatedRenderClient(
             val conts: List<CancellableContinuation<IIsolatedEngineService>>
             synchronized(serviceLock) {
                 isolatedService = null
-                isServiceBound = false
+                // Do NOT flip isServiceBound to false here: Android keeps the ServiceConnection
+                // bound after onServiceDisconnected and will automatically rebind; clearing
+                // isServiceBound without unbindService would leak the connection and double-bind.
                 conts = serviceContinuations.toList()
                 serviceContinuations.clear()
             }

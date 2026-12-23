@@ -32,6 +32,8 @@ object StreamingCacheUtils {
 
     private const val PROGRESS_THROTTLE_MS = 100L
     private const val STALE_CACHE_MAX_AGE_MS = 30L * 60L * 1000L
+    private const val MAX_STREAM_CACHE_BYTES = 512L * 1024L * 1024L
+    private const val MIN_FREE_DISK_HEADROOM_BYTES = 128L * 1024L * 1024L
 
     fun isRandomAccessSupported(fd: FileDescriptor): Boolean {
         return try {
@@ -116,6 +118,16 @@ object StreamingCacheUtils {
             tempFile.deleteOnExit()
 
             val totalBytesHint = queryContentSizeHint(contentResolver, uri, originalPfd)
+            val usableSpace = try { cacheDir.usableSpace } catch (_: Throwable) { Long.MAX_VALUE }
+            val diskAllowance = if (usableSpace == Long.MAX_VALUE) {
+                MAX_STREAM_CACHE_BYTES
+            } else {
+                (usableSpace - MIN_FREE_DISK_HEADROOM_BYTES).coerceAtLeast(0L)
+            }
+            val maxAllowedBytes = minOf(MAX_STREAM_CACHE_BYTES, diskAllowance)
+            if (maxAllowedBytes <= 0L || (totalBytesHint > 0L && totalBytesHint > maxAllowedBytes)) {
+                throw SecurityException("Streaming file exceeds cache storage safety limit.")
+            }
 
             try {
                 Os.lseek(fd, 0L, OsConstants.SEEK_SET)
@@ -132,6 +144,9 @@ object StreamingCacheUtils {
                         val read = inputStream.read(buffer)
                         if (read < 0) break
                         if (read == 0) continue
+                        if (totalWritten + read > maxAllowedBytes) {
+                            throw SecurityException("Streaming pipe exceeded maximum allowed size ($maxAllowedBytes bytes).")
+                        }
                         outputStream.write(buffer, 0, read)
                         totalWritten += read
 

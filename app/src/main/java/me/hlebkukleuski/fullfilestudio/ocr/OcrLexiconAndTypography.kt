@@ -26,6 +26,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.Typeface
 import androidx.core.graphics.get
@@ -241,12 +242,17 @@ internal fun sampleDominantBackgroundColor(bitmap: Bitmap): Int {
     return if (cnt > 0) Color.rgb(rSum / cnt, gSum / cnt, bSum / cnt) else Color.WHITE
 }
 
-internal fun hasUnmaskedForegroundInk(bitmap: Bitmap, maskedBoxes: List<Rect>): Boolean {
+/**
+ * Lightweight unmasked-ink probe (detects >= 18 foreground pixels outside [maskedQuads]).
+ */
+internal fun hasUnmaskedForegroundInk(bitmap: Bitmap, maskedQuads: List<OcrQuad>): Boolean {
     val w = bitmap.width
     val h = bitmap.height
     if (w < 16 || h < 16) return false
     val bg = sampleDominantBackgroundColor(bitmap)
     val bgR = Color.red(bg); val bgG = Color.green(bg); val bgB = Color.blue(bg)
+    val aabbs = maskedQuads.map { it.boundingRect() }
+    val axisAligned = BooleanArray(maskedQuads.size) { maskedQuads[it].isAxisAligned() }
     val step = 4
     var inkHits = 0
     var y = 6
@@ -254,10 +260,13 @@ internal fun hasUnmaskedForegroundInk(bitmap: Bitmap, maskedBoxes: List<Rect>): 
         var x = 6
         while (x < w - 6) {
             var isMasked = false
-            for (b in maskedBoxes) {
+            for (i in maskedQuads.indices) {
+                val b = aabbs[i]
                 if (x >= b.left - 3 && x <= b.right + 3 && y >= b.top - 3 && y <= b.bottom + 3) {
-                    isMasked = true
-                    break
+                    if (axisAligned[i] || maskedQuads[i].containsPoint(x.toFloat(), y.toFloat(), marginU = 3f, marginV = 3f)) {
+                        isMasked = true
+                        break
+                    }
                 }
             }
             if (!isMasked) {
@@ -273,6 +282,84 @@ internal fun hasUnmaskedForegroundInk(bitmap: Bitmap, maskedBoxes: List<Rect>): 
             x += step
         }
         y += step
+    }
+    return false
+}
+
+/**
+ * Detects whether [bitmap] contains unmasked **text-like** foreground strokes outside [maskedQuads].
+ * Uses short-stroke horizontal edge-transition density (`>= 4` rapid stroke transitions on at least
+ * 3 distinct rows) so solid divider rules, filled vector charts, flat logos, and smooth photos do
+ * not trigger wasted DBNet runs on pure vector PDFs, while even short embedded scans or colored
+ * stamps trigger hybrid raster OCR reliably.
+ */
+internal fun hasUnmaskedTextLikeForeground(bitmap: Bitmap, maskedQuads: List<OcrQuad>): Boolean {
+    val w = bitmap.width
+    val h = bitmap.height
+    if (w < 16 || h < 16) return false
+    val bg = sampleDominantBackgroundColor(bitmap)
+    val bgR = Color.red(bg); val bgG = Color.green(bg); val bgB = Color.blue(bg)
+    val aabbs = maskedQuads.map { it.boundingRect() }
+    val axisAligned = BooleanArray(maskedQuads.size) { maskedQuads[it].isAxisAligned() }
+    val rowStep = 3
+    val colStep = 2
+    var textLikeRows = 0
+    val rowPixels = IntArray(w)
+
+    var y = 6
+    while (y < h - 6) {
+        bitmap.getPixels(rowPixels, 0, w, 0, y, w, 1)
+        var prevInk = false
+        var prevLuma = -1
+        var runLen = 0
+        var shortTransitions = 0
+        var x = 6
+        while (x < w - 6) {
+            var isMasked = false
+            for (i in maskedQuads.indices) {
+                val b = aabbs[i]
+                if (x >= b.left - 2 && x <= b.right + 2 && y >= b.top - 2 && y <= b.bottom + 2) {
+                    if (axisAligned[i] || maskedQuads[i].containsPoint(x.toFloat(), y.toFloat(), marginU = 2f, marginV = 2f)) {
+                        isMasked = true
+                        break
+                    }
+                }
+            }
+            if (isMasked) {
+                prevInk = false
+                prevLuma = -1
+                runLen = 0
+                x += colStep
+                continue
+            }
+            val px = rowPixels[x]
+            val alpha = Color.alpha(px)
+            val r = Color.red(px); val g = Color.green(px); val b = Color.blue(px)
+            val luma = (r * 77 + g * 150 + b * 29) ushr 8
+            val diffBg = abs(r - bgR) + abs(g - bgG) + abs(b - bgB)
+            val isInk = alpha > 128 && diffBg > 84
+            val sharpLocalEdge = alpha > 128 && prevLuma >= 0 && abs(luma - prevLuma) >= 44
+            if (isInk != prevInk) {
+                if (prevInk && runLen in 1..26) {
+                    shortTransitions++
+                }
+                prevInk = isInk
+                runLen = if (isInk) colStep else 0
+            } else if (isInk) {
+                runLen += colStep
+                if (sharpLocalEdge && runLen <= 26) {
+                    shortTransitions++
+                }
+            }
+            prevLuma = if (alpha > 128) luma else -1
+            if (shortTransitions >= 4) {
+                textLikeRows++
+                if (textLikeRows >= 3) return true
+                break
+            }
+            x += colStep
+        }
+        y += rowStep
     }
     return false
 }
@@ -318,7 +405,14 @@ private fun sampleLocalBoxBorderColor(bitmap: Bitmap, box: Rect, fallbackColor: 
     return if (count > 0) Color.rgb((rSum / count).toInt(), (gSum / count).toInt(), (bSum / count).toInt()) else fallbackColor
 }
 
-internal fun createMaskedBitmapCopy(bitmap: Bitmap, maskedBoxes: List<Rect>): Bitmap? {
+private fun colorChroma(color: Int): Int {
+    val r = Color.red(color)
+    val g = Color.green(color)
+    val b = Color.blue(color)
+    return maxOf(r, maxOf(g, b)) - minOf(r, minOf(g, b))
+}
+
+internal fun createMaskedBitmapCopy(bitmap: Bitmap, maskedQuads: List<OcrQuad>): Bitmap? {
     return try {
         val copy = bitmap.copy(Bitmap.Config.ARGB_8888, true) ?: return null
         val fallbackBg = sampleDominantBackgroundColor(bitmap)
@@ -326,15 +420,82 @@ internal fun createMaskedBitmapCopy(bitmap: Bitmap, maskedBoxes: List<Rect>): Bi
         val erasePaint = Paint().apply {
             style = Paint.Style.FILL
         }
-        for (b in maskedBoxes) {
-            erasePaint.color = sampleLocalBoxBorderColor(bitmap, b, fallbackBg)
-            canvas.drawRect(
-                (b.left - 2f).coerceAtLeast(0f),
-                (b.top - 2f).coerceAtLeast(0f),
-                (b.right + 2f).coerceAtMost(copy.width.toFloat()),
-                (b.bottom + 2f).coerceAtMost(copy.height.toFloat()),
-                erasePaint
-            )
+        val quadPath = Path()
+        for (q in maskedQuads) {
+            val b = q.boundingRect()
+            val borderColor = sampleLocalBoxBorderColor(bitmap, b, fallbackBg)
+            erasePaint.color = borderColor
+
+            val l = (b.left - 1).coerceIn(0, (copy.width - 1).coerceAtLeast(0))
+            val t = (b.top - 1).coerceIn(0, (copy.height - 1).coerceAtLeast(0))
+            val r = (b.right + 1).coerceIn(l + 1, copy.width)
+            val bt = (b.bottom + 1).coerceIn(t + 1, copy.height)
+            val qw = r - l
+            val qh = bt - t
+
+            // Detect colored stamp/annotation overlapping neutral native PDF text so we preserve stamp strokes
+            var hasForeignChromaOverlay = false
+            val borderChroma = colorChroma(borderColor)
+            if (borderChroma < 28 && qw in 4..copy.width && qh in 4..copy.height && qw.toLong() * qh <= 400_000L) {
+                val bgR = Color.red(borderColor); val bgG = Color.green(borderColor); val bgB = Color.blue(borderColor)
+                var neutralInkCount = 0
+                var highChromaCount = 0
+                val sampleStepX = maxOf(1, qw / 48)
+                val sampleStepY = maxOf(1, qh / 12)
+                var sy = t
+                while (sy < bt) {
+                    var sx = l
+                    while (sx < r) {
+                        val px = copy[sx, sy]
+                        val diff = abs(Color.red(px) - bgR) + abs(Color.green(px) - bgG) + abs(Color.blue(px) - bgB)
+                        if (diff > 64) {
+                            val ch = colorChroma(px)
+                            if (ch >= 64) highChromaCount++ else if (ch < 28) neutralInkCount++
+                        }
+                        sx += sampleStepX
+                    }
+                    sy += sampleStepY
+                }
+                hasForeignChromaOverlay = neutralInkCount >= 6 && highChromaCount >= 6
+            }
+
+            if (hasForeignChromaOverlay) {
+                val bgR = Color.red(borderColor); val bgG = Color.green(borderColor); val bgB = Color.blue(borderColor)
+                val isAxis = q.isAxisAligned()
+                val buf = IntArray(qw * qh)
+                copy.getPixels(buf, 0, qw, l, t, qw, qh)
+                for (yy in 0 until qh) {
+                    val rowOff = yy * qw
+                    val py = (t + yy).toFloat()
+                    for (xx in 0 until qw) {
+                        val px = buf[rowOff + xx]
+                        val diff = abs(Color.red(px) - bgR) + abs(Color.green(px) - bgG) + abs(Color.blue(px) - bgB)
+                        if (diff > 48 && colorChroma(px) < 42) {
+                            if (isAxis || q.containsPoint((l + xx).toFloat(), py, marginU = 1.5f, marginV = 1.5f)) {
+                                buf[rowOff + xx] = borderColor
+                            }
+                        }
+                    }
+                }
+                copy.setPixels(buf, 0, qw, l, t, qw, qh)
+            } else if (q.isAxisAligned()) {
+                canvas.drawRect(
+                    (b.left - 1.5f).coerceAtLeast(0f),
+                    (b.top - 1.5f).coerceAtLeast(0f),
+                    (b.right + 1.5f).coerceAtMost(copy.width.toFloat()),
+                    (b.bottom + 1.5f).coerceAtMost(copy.height.toFloat()),
+                    erasePaint
+                )
+            } else {
+                val expanded = q.expandedBy(1.5f)
+                quadPath.reset()
+                quadPath.moveTo(expanded.tlX, expanded.tlY)
+                quadPath.lineTo(expanded.trX, expanded.trY)
+                quadPath.lineTo(expanded.brX, expanded.brY)
+                quadPath.lineTo(expanded.blX, expanded.blY)
+                quadPath.close()
+                canvas.drawPath(quadPath, erasePaint)
+            }
         }
         copy
     } catch (_: Throwable) {
@@ -364,11 +525,8 @@ internal fun stitchNativeAndRasterPayloadsSeamlessly(
         val c = rasterCharsByLine[i].orEmpty()
         if (c.isEmpty()) continue
         /* Deduplicate if a raster box overlaps > 55% with an existing native PDF line */
-        val rArea = (rLine.rect.width().coerceAtLeast(1) * rLine.rect.height().coerceAtLeast(1)).toFloat()
         val overlapsNative = nativePayload.lines.any { nLine ->
-            val ix = minOf(nLine.rect.right, rLine.rect.right) - maxOf(nLine.rect.left, rLine.rect.left)
-            val iy = minOf(nLine.rect.bottom, rLine.rect.bottom) - maxOf(nLine.rect.top, rLine.rect.top)
-            ix > 0 && iy > 0 && (ix * iy) / rArea > 0.55f
+            computeQuadCoverageRatio(rLine.quad, nLine.quad) > 0.55f
         }
         if (!overlapsNative) {
             combined.add(LineWithChars(rLine, c))
@@ -397,8 +555,7 @@ internal fun extractPageLexicon(hint: String): Set<String> {
     if (hint.isBlank()) return emptySet()
     val out = LinkedHashSet<String>()
     for (rawLine in hint.lines()) {
-        val m = PDF_NATIVE_BOX_LINE_REGEX.matchEntire(rawLine.trim())
-        val lineText = m?.groupValues?.get(5) ?: rawLine
+        val lineText = parseNativeBoundsLine(rawLine)?.text ?: rawLine
         for (token in lineText.split(LEXICON_TOKEN_SPLIT_REGEX)) {
             val trimmed = token.trim()
             if (trimmed.length in 2..42) {
@@ -817,17 +974,48 @@ internal fun emitGraphemesIntoBox(
     val weights = FloatArray(graphemes.size) { OcrLexiconAndTypography.getRelativeGraphemeWeight(graphemes[it]) }
     val totalWeight = weights.sum().coerceAtLeast(0.001f)
 
+    if (!OcrBidiUtils.containsRtlText(lineText)) {
+        var curX = box.left.toFloat()
+        for (i in graphemes.indices) {
+            val gW = boxW * (weights[i] / totalWeight)
+            val cLeft = curX.roundToInt().coerceIn(box.left, maxOf(box.left, box.right - 1))
+            val cRight = if (i == graphemes.lastIndex) {
+                box.right.coerceAtLeast(cLeft + 1)
+            } else {
+                (curX + gW).roundToInt().coerceIn(cLeft + 1, maxOf(cLeft + 1, box.right))
+            }
+            outChars.add(OcrRecognizedChar(graphemes[i], Rect(cLeft, box.top, cRight, box.bottom), lineIndex))
+            curX += gW
+        }
+        return
+    }
+
+    val bidi = OcrBidiUtils.computeBidiGraphemeLayout(lineText, graphemes)
+    val visualRects = arrayOfNulls<Rect>(graphemes.size)
     var curX = box.left.toFloat()
-    for (i in graphemes.indices) {
-        val gW = boxW * (weights[i] / totalWeight)
+    for (vIdx in bidi.visualToLogical.indices) {
+        val logicalIdx = bidi.visualToLogical[vIdx]
+        val gW = boxW * (weights[logicalIdx] / totalWeight)
         val cLeft = curX.roundToInt().coerceIn(box.left, maxOf(box.left, box.right - 1))
-        val cRight = if (i == graphemes.lastIndex) {
+        val cRight = if (vIdx == bidi.visualToLogical.lastIndex) {
             box.right.coerceAtLeast(cLeft + 1)
         } else {
             (curX + gW).roundToInt().coerceIn(cLeft + 1, maxOf(cLeft + 1, box.right))
         }
-        outChars.add(OcrRecognizedChar(graphemes[i], Rect(cLeft, box.top, cRight, box.bottom), lineIndex))
+        visualRects[logicalIdx] = Rect(cLeft, box.top, cRight, box.bottom)
         curX += gW
+    }
+    for (i in graphemes.indices) {
+        val r = visualRects[i] ?: Rect(box)
+        outChars.add(
+            OcrRecognizedChar(
+                text = graphemes[i],
+                rect = r,
+                lineIndex = lineIndex,
+                quad = OcrQuad.fromRect(r),
+                isRtl = bidi.logicalIsRtl[i]
+            )
+        )
     }
 }
 
@@ -855,5 +1043,44 @@ internal fun isPlausibleTextContrastBox(bitmap: Bitmap, box: Rect): Boolean {
     if (aspect < 0.45f && h > 28) return false
     val glyphs = segmentLineIntoGlyphRects(bitmap, box)
     return glyphs.isNotEmpty()
+}
+
+/**
+ * Validates foreground contrast inside a rectified horizontal text strip (after OBB deskewing /
+ * vertical rotation), so genuinely vertical lines and colored text on isoluminant backgrounds
+ * are never discarded by upright-only aspect or height caps.
+ */
+internal fun isPlausibleRectifiedStrip(
+    stripBmp: Bitmap,
+    precomputedGlyphs: List<Rect>? = null,
+    allowContrastFallback: Boolean = false
+): Boolean {
+    val w = stripBmp.width
+    val h = stripBmp.height
+    if (w < 6 || h < 6) return false
+    val glyphs = precomputedGlyphs ?: segmentLineIntoGlyphRects(stripBmp, Rect(0, 0, w, h))
+    if (glyphs.isNotEmpty()) return true
+    if (!allowContrastFallback) return false
+    return hasStripVisualContrast(stripBmp)
+}
+
+internal fun hasStripVisualContrast(stripBmp: Bitmap): Boolean {
+    val w = stripBmp.width
+    val h = stripBmp.height
+    if (w < 4 || h < 4) return false
+    val pixels = IntArray(w * h)
+    stripBmp.getPixels(pixels, 0, w, 0, 0, w, h)
+    var minR = 255; var maxR = 0
+    var minG = 255; var maxG = 0
+    var minB = 255; var maxB = 0
+    for (c in pixels) {
+        val r = (c ushr 16) and 0xFF
+        val g = (c ushr 8) and 0xFF
+        val b = c and 0xFF
+        if (r < minR) minR = r; if (r > maxR) maxR = r
+        if (g < minG) minG = g; if (g > maxG) maxG = g
+        if (b < minB) minB = b; if (b > maxB) maxB = b
+    }
+    return maxOf(maxR - minR, maxOf(maxG - minG, maxB - minB)) >= 28
 }
 

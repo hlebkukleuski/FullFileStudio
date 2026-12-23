@@ -91,7 +91,7 @@ internal class SwClock(
         val t = track
         if (t != null && trackRate > 0) {
             val frames = try { t.playbackHeadPosition.toLong() and 0xFFFFFFFFL } catch (_: Throwable) { trackHeadAnchorFrames }
-            val deltaFrames = (frames - trackHeadAnchorFrames).coerceAtLeast(0L)
+            val deltaFrames = (frames - trackHeadAnchorFrames) and 0xFFFFFFFFL
             val v = maxOf(trackBaseUs + deltaFrames * 1_000_000L / trackRate, lastTrackUs)
             lastTrackUs = v
             return v

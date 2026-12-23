@@ -38,7 +38,17 @@ class SubtitleCue(
     val isGraphical: Boolean get() = bitmapPng != null && bitmapPng.isNotEmpty()
 }
 
-class SubtitleTrack(val cues: List<SubtitleCue>) {
+class SubtitleTrack(rawCues: List<SubtitleCue>) {
+    val cues: List<SubtitleCue> = run {
+        var sorted = true
+        for (i in 1 until rawCues.size) {
+            if (rawCues[i].startMs < rawCues[i - 1].startMs) {
+                sorted = false
+                break
+            }
+        }
+        if (sorted) rawCues else rawCues.sortedBy { it.startMs }
+    }
     private val starts = LongArray(cues.size) { cues[it].startMs }
     private val prefixMaxEnd = LongArray(cues.size).also { arr ->
         var maxEnd = Long.MIN_VALUE
@@ -89,7 +99,13 @@ class SubtitleTrack(val cues: List<SubtitleCue>) {
     }
 }
 
-class EmbeddedSubtitle(val label: String, val language: String?, val track: SubtitleTrack)
+class EmbeddedSubtitle(
+    val label: String,
+    val language: String?,
+    val track: SubtitleTrack,
+    val isDefault: Boolean = false,
+    val isForced: Boolean = false
+)
 
 /**
  * Binary serializer for transferring parsed [EmbeddedSubtitle] tracks from isolated `:render`
@@ -97,7 +113,8 @@ class EmbeddedSubtitle(val label: String, val language: String?, val track: Subt
  */
 object SubtitleTrackCodec {
     private const val MAGIC = 0x46535542 // "FSUB"
-    private const val VERSION = 1
+    private const val VERSION_V1 = 1
+    private const val VERSION_V2 = 2
     private const val MAX_TRACKS = 128
     private const val MAX_CUES_PER_TRACK = 50_000
     private const val MAX_PAYLOAD_BYTES = 48 * 1024 * 1024
@@ -106,12 +123,46 @@ object SubtitleTrackCodec {
         val bos = ByteArrayOutputStream(4096)
         val out = DataOutputStream(bos)
         out.writeInt(MAGIC)
-        out.writeInt(VERSION)
+        out.writeInt(VERSION_V2)
         val safeTracks = tracks.take(MAX_TRACKS)
-        out.writeInt(safeTracks.size)
+        // Enforce a global byte budget strictly below MAX_PAYLOAD_BYTES so multi-track PGS MKVs never lose text tracks.
+        val maxEncodeBytes = MAX_PAYLOAD_BYTES - 1024
+        val includedTracks = ArrayList<EmbeddedSubtitle>(safeTracks.size)
+        var estBytes = 12L
+        // First pass: include all non-graphical (text) tracks.
         for (sub in safeTracks) {
+            val hasGraphics = sub.track.cues.any { it.isGraphical }
+            if (!hasGraphics) {
+                val cues = sub.track.cues.take(MAX_CUES_PER_TRACK)
+                var trackEst = 13L + sub.label.toByteArray(Charsets.UTF_8).size + (sub.language?.toByteArray(Charsets.UTF_8)?.size ?: 0)
+                for (c in cues) trackEst += 24L + c.text.toByteArray(Charsets.UTF_8).size
+                if (estBytes + trackEst <= maxEncodeBytes) {
+                    includedTracks.add(sub)
+                    estBytes += trackEst
+                }
+            }
+        }
+        // Second pass: add graphical tracks while budget allows.
+        for (sub in safeTracks) {
+            val hasGraphics = sub.track.cues.any { it.isGraphical }
+            if (hasGraphics) {
+                val cues = sub.track.cues.take(MAX_CUES_PER_TRACK)
+                var trackEst = 13L + sub.label.toByteArray(Charsets.UTF_8).size + (sub.language?.toByteArray(Charsets.UTF_8)?.size ?: 0)
+                for (c in cues) {
+                    trackEst += 24L + c.text.toByteArray(Charsets.UTF_8).size + (c.bitmapPng?.let { it.size + 24L } ?: 0L)
+                }
+                if (estBytes + trackEst <= maxEncodeBytes) {
+                    includedTracks.add(sub)
+                    estBytes += trackEst
+                }
+            }
+        }
+        out.writeInt(includedTracks.size)
+        for (sub in includedTracks) {
             writeStr(out, sub.label)
             writeStr(out, sub.language ?: "")
+            val flags = (if (sub.isDefault) 1 else 0) or (if (sub.isForced) 2 else 0)
+            out.writeByte(flags)
             val cues = sub.track.cues.take(MAX_CUES_PER_TRACK)
             out.writeInt(cues.size)
             for (c in cues) {
@@ -141,13 +192,18 @@ object SubtitleTrackCodec {
         if (bytes.size < 12 || bytes.size > MAX_PAYLOAD_BYTES) return emptyList()
         return try {
             val inp = DataInputStream(ByteArrayInputStream(bytes))
-            if (inp.readInt() != MAGIC || inp.readInt() != VERSION) return emptyList()
+            if (inp.readInt() != MAGIC) return emptyList()
+            val version = inp.readInt()
+            if (version != VERSION_V1 && version != VERSION_V2) return emptyList()
             val trackCount = inp.readInt()
             if (trackCount !in 0..MAX_TRACKS) return emptyList()
             val out = ArrayList<EmbeddedSubtitle>(trackCount)
             repeat(trackCount) {
                 val label = readStr(inp) ?: return out
                 val lang = readStr(inp)?.takeIf { it.isNotEmpty() }
+                val flags = if (version >= VERSION_V2) inp.readUnsignedByte() else 0
+                val isDefault = (flags and 1) != 0
+                val isForced = (flags and 2) != 0
                 val cueCount = inp.readInt()
                 if (cueCount !in 0..MAX_CUES_PER_TRACK) return out
                 val cues = ArrayList<SubtitleCue>(cueCount)
@@ -172,7 +228,7 @@ object SubtitleTrackCodec {
                     }
                 }
                 if (cues.isNotEmpty()) {
-                    out.add(EmbeddedSubtitle(label, lang, SubtitleTrack(cues)))
+                    out.add(EmbeddedSubtitle(label, lang, SubtitleTrack(cues), isDefault = isDefault, isForced = isForced))
                 }
             }
             out
@@ -201,8 +257,14 @@ object SubtitleTrackParser {
     private const val MAX_CUES = 50_000
 
     private val ARROW = Regex("""^\s*(\S+)\s*-->\s*(\S+)""")
-    private val HTML_TAG_REGEX = Regex("<[^>]{0,200}>")
+    private val BR_TAG_REGEX = Regex("""<br\s*/?>""", RegexOption.IGNORE_CASE)
+    private val HTML_TAG_REGEX = Regex(
+        """</?(?:i|b|u|s|em|strong|font|span|div|p|ruby|rt|rp|lang|c|v)(?:\.[^>\s]*)?(?:\s[^>]*)?/?>|<\d{1,2}:\d{2}(?::\d{2})?[.,]\d{1,3}>""",
+        RegexOption.IGNORE_CASE
+    )
     private val ASS_OVERRIDE_REGEX = Regex("""\{[^}]*\}""")
+    private val INLINE_ASS_TAG_REGEX = Regex("""\{\\[^}]*\}""")
+    private val ASS_DRAWING_TAG_REGEX = Regex("""\\p(\d+)(?![a-zA-Z])""")
     private val MICRODVD_HEAD_REGEX = Regex("""(?m)^\{\d+\}\{\d*\}""")
     private val MICRODVD_LINE_REGEX = Regex("""^\{(\d+)\}\{(\d*)\}(.*)$""")
     private val SBV_HEAD_REGEX = Regex("""(?m)^\d+:\d{2}:\d{2}\.\d{3},\d+:\d{2}:\d{2}\.\d{3}\s*$""")
@@ -223,18 +285,22 @@ object SubtitleTrackParser {
         val tx3g = m.contains("3gpp")
         val sorted = samples.sortedBy { it.first }
         val texts = sorted.map { (us, _, data) -> (us / 1000L) to sampleText(m, data) }
+        // O(N) backward pass to precompute next strictly-greater timestamp (eliminates O(N^2) hang on duplicate PTS)
+        val nextDistinctMs = LongArray(texts.size) { -1L }
+        var nextDiffTs = -1L
+        for (i in texts.lastIndex downTo 0) {
+            val ts = texts[i].first
+            if (i < texts.lastIndex && texts[i + 1].first > ts) {
+                nextDiffTs = texts[i + 1].first
+            }
+            nextDistinctMs[i] = nextDiffTs
+        }
         val out = ArrayList<SubtitleCue>()
         for ((i, e) in texts.withIndex()) {
             val text = e.second ?: continue
             if (text.isEmpty()) continue
             val start = e.first
-            var nextDistinct: Long? = null
-            for (j in i + 1 until texts.size) {
-                if (texts[j].first > start) {
-                    nextDistinct = texts[j].first
-                    break
-                }
-            }
+            val nextDistinct: Long? = nextDistinctMs[i].takeIf { it > start }
             val estimate = (1200L + 70L * text.length).coerceIn(2000L, 8000L)
             val known = sorted[i].second
             val end = when {
@@ -277,7 +343,7 @@ object SubtitleTrackParser {
                 val raw = String(data, Charsets.UTF_8)
                 val parts = raw.split(',', limit = 9)
                 val body = if (parts.size == 9 && parts[0].trim().all { it.isDigit() }) parts[8] else raw
-                clean(body.replace(ASS_OVERRIDE_REGEX, "").replace("\\N", "\n").replace("\\n", "\n").replace("\\h", " "))
+                clean(stripAssTagsAndDrawings(body))
             }
             else -> clean(decode(data))
         }
@@ -291,9 +357,9 @@ object SubtitleTrackParser {
 
     private fun walkBoxes(d: ByteArray, from: Int, to: Int, visit: (String, Int, Int) -> Unit) {
         var p = from
-        while (p + 8 <= to) {
+        while (p >= 0 && p <= to - 8) {
             val size = ((d[p].toInt() and 0xFF) shl 24) or ((d[p + 1].toInt() and 0xFF) shl 16) or ((d[p + 2].toInt() and 0xFF) shl 8) or (d[p + 3].toInt() and 0xFF)
-            if (size < 8 || p + size > to) return
+            if (size < 8 || size > to - p) return
             visit(String(d, p + 4, 4, Charsets.ISO_8859_1), p + 8, size - 8)
             p += size
         }
@@ -336,7 +402,40 @@ object SubtitleTrackParser {
         return ((h * 60 + m) * 60 + sec) * 1000 + frac
     }
 
+    private fun stripAssTagsAndDrawings(raw: String): String {
+        val sb = StringBuilder(raw.length)
+        var inDrawing = false
+        var pos = 0
+        while (pos < raw.length) {
+            val open = raw.indexOf('{', pos)
+            if (open < 0) {
+                if (!inDrawing) sb.append(raw, pos, raw.length)
+                break
+            }
+            if (!inDrawing && open > pos) {
+                sb.append(raw, pos, open)
+            }
+            val close = raw.indexOf('}', open + 1)
+            if (close < 0) {
+                if (!inDrawing) sb.append(raw, open, raw.length)
+                break
+            }
+            val tagBody = raw.substring(open + 1, close)
+            var lastDrawingLevel: Int? = null
+            for (m in ASS_DRAWING_TAG_REGEX.findAll(tagBody)) {
+                lastDrawingLevel = m.groupValues[1].toIntOrNull()
+            }
+            if (lastDrawingLevel != null) {
+                inDrawing = lastDrawingLevel > 0
+            }
+            pos = close + 1
+        }
+        return sb.toString().replace("\\N", "\n").replace("\\n", "\n").replace("\\h", " ")
+    }
+
     private fun clean(s: String): String = s
+        .replace(BR_TAG_REGEX, "\n")
+        .replace(INLINE_ASS_TAG_REGEX, "")
         .replace(HTML_TAG_REGEX, "")
         .replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&").replace("&nbsp;", " ")
         .lines().joinToString("\n") { it.trim() }
@@ -347,6 +446,15 @@ object SubtitleTrackParser {
         val lines = text.split('\n')
         var i = 0
         while (i < lines.size && out.size < MAX_CUES) {
+            val trimmed = lines[i].trim()
+            if (trimmed == "NOTE" || trimmed.startsWith("NOTE ") || trimmed.startsWith("NOTE\t") ||
+                trimmed == "STYLE" || trimmed.startsWith("STYLE ") ||
+                trimmed == "REGION" || trimmed.startsWith("REGION ")
+            ) {
+                i++
+                while (i < lines.size && lines[i].isNotBlank()) i++
+                continue
+            }
             val m = ARROW.find(lines[i])
             if (m == null) { i++; continue }
             val start = timeMs(m.groupValues[1])
@@ -355,6 +463,12 @@ object SubtitleTrackParser {
             val sb = StringBuilder()
             while (i < lines.size && lines[i].isNotBlank()) {
                 if (ARROW.containsMatchIn(lines[i])) break
+                val nextTrim = lines[i].trim()
+                if (nextTrim.isNotEmpty() && nextTrim.all { it.isDigit() } &&
+                    i + 1 < lines.size && ARROW.containsMatchIn(lines[i + 1])
+                ) {
+                    break
+                }
                 if (sb.isNotEmpty()) sb.append('\n')
                 sb.append(lines[i])
                 i++
@@ -384,9 +498,7 @@ object SubtitleTrackParser {
             if (fields.size < format.size) continue
             val start = timeMs(fields[format.indexOf("start").coerceAtLeast(0)]) ?: continue
             val end = timeMs(fields[format.indexOf("end").coerceAtLeast(0)]) ?: continue
-            val body = fields[format.indexOf("text").let { if (it < 0) fields.size - 1 else it }]
-                .replace(ASS_OVERRIDE_REGEX, "")
-                .replace("\\N", "\n").replace("\\n", "\n").replace("\\h", " ")
+            val body = stripAssTagsAndDrawings(fields[format.indexOf("text").let { if (it < 0) fields.size - 1 else it }])
             val t = clean(body)
             if (t.isNotEmpty() && end > start) out.add(SubtitleCue(start, end, t))
             if (out.size >= MAX_CUES) break
@@ -455,15 +567,18 @@ object SubtitleTrackParser {
             if (stamps.size >= MAX_CUES) break
         }
         stamps.sortBy { it.first }
+        // O(N) backward pass for next strictly-greater timestamp
+        val nextDistinctMs = LongArray(stamps.size) { -1L }
+        var nextDiff = -1L
+        for (i in stamps.lastIndex downTo 0) {
+            if (i < stamps.lastIndex && stamps[i + 1].first > stamps[i].first) {
+                nextDiff = stamps[i + 1].first
+            }
+            nextDistinctMs[i] = nextDiff
+        }
         val out = ArrayList<SubtitleCue>()
         for ((i, s) in stamps.withIndex()) {
-            var nextDistinct: Long? = null
-            for (j in i + 1 until stamps.size) {
-                if (stamps[j].first > s.first) {
-                    nextDistinct = stamps[j].first
-                    break
-                }
-            }
+            val nextDistinct = nextDistinctMs[i].takeIf { it > s.first }
             val end = nextDistinct ?: (s.first + 10_000L)
             if (s.second.isNotEmpty() && end > s.first) out.add(SubtitleCue(s.first, end, s.second))
         }

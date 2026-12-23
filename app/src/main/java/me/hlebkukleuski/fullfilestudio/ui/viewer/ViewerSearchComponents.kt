@@ -45,7 +45,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
@@ -186,7 +185,6 @@ fun PresentationFloatingSearchBar(
                     .displayCutoutPadding()
                     .padding(top = 8.dp, start = 16.dp, end = 132.dp)
                     .fillMaxWidth()
-                    .systemGestureExclusion()
                     .background(palette.surface.copy(alpha = 0.96f), RoundedCornerShape(12.dp))
                     .border(1.dp, palette.border, RoundedCornerShape(12.dp))
                     .padding(horizontal = 8.dp, vertical = 4.dp),
@@ -269,7 +267,6 @@ internal fun ViewerSearchResultsDropdown(
             .imePadding()
             .fillMaxWidth()
             .heightIn(max = if (isPresentation) 190.dp else 250.dp)
-            .systemGestureExclusion()
             .clip(RoundedCornerShape(14.dp))
             .background(palette.surface.copy(alpha = 0.98f))
             .border(1.dp, palette.border, RoundedCornerShape(14.dp))

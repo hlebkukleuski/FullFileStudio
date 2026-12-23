@@ -218,4 +218,13 @@ class ExcelFormulaTest {
         assertEquals(1000.0, d("NPV(0.1,1100)"), 1e-9)
         assertEquals(FormulaError.NUM, e("SQRT(-1)"))
     }
+
+    @Test
+    fun ampersandConcatOperatorEnforcesStringLengthCap() {
+        assertEquals("abcdef", e("\"abc\"&\"def\""))
+        assertEquals(
+            FormulaError.VALUE,
+            e("REPT(\"a\",32767)&REPT(\"a\",32767)&REPT(\"a\",32767)")
+        )
+    }
 }

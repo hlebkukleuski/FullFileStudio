@@ -168,7 +168,9 @@ internal fun binarizeCropBipolar(pixels: IntArray, w: Int, h: Int): BooleanArray
         if (y > maxL) maxL = y
     }
 
-    if (maxL - minL < 24) return null
+    if (maxL - minL < 24) {
+        return binarizeCropByChromaDistance(pixels, w, h)
+    }
 
     var sumAll = 0L
     for (t in 0..255) sumAll += t.toLong() * hist[t]
@@ -219,6 +221,89 @@ internal fun binarizeCropBipolar(pixels: IntArray, w: Int, h: Int): BooleanArray
         return mask
     }
     return binarizeSauvolaIntegral(luma, w, h, isBackgroundBright)
+        ?: binarizeCropByChromaDistance(pixels, w, h)
+}
+
+/**
+ * Chroma-distance binarizer for colored text on isoluminant colored backgrounds
+ * (e.g. red/orange text on green/blue banners where luma contrast is near zero).
+ */
+private fun binarizeCropByChromaDistance(pixels: IntArray, w: Int, h: Int): BooleanArray? {
+    val total = w * h
+    if (total <= 0) return null
+
+    // Sample border pixels to find median background RGB
+    val borderCap = (2 * w + 2 * h).coerceAtLeast(4)
+    val bR = IntArray(borderCap)
+    val bG = IntArray(borderCap)
+    val bB = IntArray(borderCap)
+    var bN = 0
+    for (x in 0 until w) {
+        val topC = pixels[x]
+        bR[bN] = (topC ushr 16) and 0xFF; bG[bN] = (topC ushr 8) and 0xFF; bB[bN] = topC and 0xFF; bN++
+        if (h > 1) {
+            val botC = pixels[(h - 1) * w + x]
+            bR[bN] = (botC ushr 16) and 0xFF; bG[bN] = (botC ushr 8) and 0xFF; bB[bN] = botC and 0xFF; bN++
+        }
+    }
+    for (y in 1 until h - 1) {
+        val leftC = pixels[y * w]
+        bR[bN] = (leftC ushr 16) and 0xFF; bG[bN] = (leftC ushr 8) and 0xFF; bB[bN] = leftC and 0xFF; bN++
+        if (w > 1) {
+            val rightC = pixels[y * w + (w - 1)]
+            bR[bN] = (rightC ushr 16) and 0xFF; bG[bN] = (rightC ushr 8) and 0xFF; bB[bN] = rightC and 0xFF; bN++
+        }
+    }
+    if (bN == 0) return null
+    bR.sort(0, bN); bG.sort(0, bN); bB.sort(0, bN)
+    val bgR = bR[bN / 2]
+    val bgG = bG[bN / 2]
+    val bgB = bB[bN / 2]
+
+    val dist = IntArray(total)
+    val hist = IntArray(256)
+    var maxDist = 0
+    for (i in 0 until total) {
+        val c = pixels[i]
+        val dr = abs(((c ushr 16) and 0xFF) - bgR)
+        val dg = abs(((c ushr 8) and 0xFF) - bgG)
+        val db = abs((c and 0xFF) - bgB)
+        val d = maxOf(dr, maxOf(dg, db))
+        dist[i] = d
+        hist[d]++
+        if (d > maxDist) maxDist = d
+    }
+    if (maxDist < 28) return null
+
+    var sumAll = 0L
+    for (t in 0..255) sumAll += t.toLong() * hist[t]
+    var sumB = 0L
+    var wB = 0
+    var maxVar = -1.0
+    var threshold = maxDist / 2
+    for (t in 0..255) {
+        wB += hist[t]
+        if (wB == 0) continue
+        val wF = total - wB
+        if (wF == 0) break
+        sumB += t.toLong() * hist[t]
+        val mB = sumB.toDouble() / wB
+        val mF = (sumAll - sumB).toDouble() / wF
+        val betweenVar = wB.toDouble() * wF.toDouble() * (mB - mF) * (mB - mF)
+        if (betweenVar > maxVar) {
+            maxVar = betweenVar
+            threshold = t
+        }
+    }
+    val effThresh = threshold.coerceAtLeast(22)
+    val mask = BooleanArray(total)
+    var fgCount = 0
+    for (i in 0 until total) {
+        val isFg = dist[i] > effThresh
+        mask[i] = isFg
+        if (isFg) fgCount++
+    }
+    return if (fgCount in 3..(total * 82 / 100)) mask else null
 }
 
 private fun binarizeSauvolaIntegral(

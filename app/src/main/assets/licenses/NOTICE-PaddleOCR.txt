@@ -1,31 +1,50 @@
 ========================================================================
-PaddleOCR NOTICE
+PaddleOCR & paddleocr-hebrew NOTICE
 ========================================================================
 
 PaddleOCR
 Copyright (c) 2020-2026 PaddlePaddle Authors. All Rights Reserved.
 
-This product includes software developed at PaddlePaddle
-(https://github.com/PaddlePaddle/PaddleOCR).
+paddleocr-hebrew
+Copyright (c) 2026 paddleocr-hebrew contributors (Rivok Labs).
+
+This product includes software and pre-trained ONNX models developed at
+PaddlePaddle (https://github.com/PaddlePaddle/PaddleOCR) and Hebrew
+recognition weights fine-tuned from PaddleOCR by paddleocr-hebrew
+contributors (https://github.com/RivoksLab/paddleocr-hebrew).
 
 Component Details:
-- Pre-trained PP-OCRv4 detection and recognition ONNX models:
-  det/inference.onnx, rec/inference.onnx
+- Pre-trained PP-OCRv6 detection and recognition ONNX models:
+  det/ppocrv6_tiny_det.onnx, rec/ppocrv6_small_rec.onnx
+- Pre-trained PP-LCNet textline orientation classifier ONNX model:
+  cls/textline_ori.onnx
 - Pre-trained PP-OCRv5 multilingual recognition ONNX models:
-  rec/eslav_ppocrv5_rec.onnx, rec/latin_ppocrv5_rec.onnx
+  rec/eslav_ppocrv5_rec.onnx, rec/latin_ppocrv5_rec.onnx,
+  rec/arabic_ppocrv5_rec.onnx, rec/korean_ppocrv5_rec.onnx,
+  rec/el_ppocrv5_rec.onnx, rec/devanagari_ppocrv5_rec.onnx,
+  rec/th_ppocrv5_rec.onnx
+- Pre-trained paddleocr-hebrew mobile CTC recognition ONNX model:
+  rec/hebrew_ppocrv5_rec.onnx
 - Character dictionary files:
-  ppocrv5_dict.txt, eslav_ppocrv5_dict.txt, latin_ppocrv5_dict.txt,
-  ppocr_keys_v1.txt, multilingual_keys.txt
+  ppocrv6_small_dict.txt, eslav_ppocrv5_dict.txt, latin_ppocrv5_dict.txt,
+  arabic_ppocrv5_dict.txt, hebrew_ppocrv5_dict.txt, korean_ppocrv5_dict.txt,
+  el_ppocrv5_dict.txt, devanagari_ppocrv5_dict.txt, th_ppocrv5_dict.txt
 
 Modification & Asset Demarcation Notice (Apache-2.0 §4(b)):
-- The ONNX inference graphs under assets/models/det/ and assets/models/rec/ were
-  exported and converted to ONNX format from upstream PaddleOCR checkpoints, and
-  assets/models/rec/multilingual_keys.txt along with the embedded dictionary tables
-  in PaddleOcrManager.kt were adapted and combined from upstream PaddleOCR
-  character dictionaries (ppocr/utils/dict/) for FullFileStudio in 2026.
-- These pre-trained model weights and dictionary data assets are standalone
-  data files loaded at runtime via ONNX Runtime and remain licensed under the
-  Apache License, Version 2.0 (separate from FullFileStudio's GPL-3.0-or-later
-  application code).
+- All 11 ONNX inference graphs under assets/models/{det,cls,rec}/ were
+  modified in 2026 via scripts/prepare_paddleocr_onnx.py
+  (optimize_onnx_weight_fp16) from upstream Apache-2.0 PaddleOCR and
+  paddleocr-hebrew exports: eligible FP32 weight tensors were packed into
+  FP16 storage (__w_fp16 initializers) with injected Cast(to=FLOAT) nodes,
+  dead Constant/initializer nodes were pruned, deprecated BatchNormalization
+  spatial attributes were removed, and ONNX IR/opset metadata was normalized
+  for mobile ONNX Runtime.
+- Character dictionaries (*_dict.txt) were extracted from upstream
+  inference.yml / charset_v2f.txt files alongside the embedded fallback
+  tables in OcrModels.kt for FullFileStudio in 2026.
+- These modified pre-trained model weights and dictionary data assets are
+  standalone data files loaded at runtime via ONNX Runtime and remain
+  licensed under the Apache License, Version 2.0 (separate from
+  FullFileStudio's GPL-3.0-or-later application code).
 
 Licensed under the Apache License, Version 2.0.

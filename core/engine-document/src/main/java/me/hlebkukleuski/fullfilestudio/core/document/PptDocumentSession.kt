@@ -298,10 +298,18 @@ class PptDocumentSession(
         return slides.getOrNull(cleanIdx)?.texts?.joinToString("\n") ?: ""
     }
 
+    @Synchronized
     override fun search(query: String, startPage: Int): Long {
-        if (query.isBlank()) return -1L
-        for (i in startPage.coerceAtLeast(0) until pageCount) {
-            if (getPageText(i).contains(query, ignoreCase = true)) return i.toLong()
+        if (query.isBlank() || isClosed || pageCount <= 0) return -1L
+        val pres = presentation
+        val start = startPage.coerceIn(0, pageCount - 1)
+        for (i in start until pageCount) {
+            val plain = if (pres != null) pres.slideText(i) else NativeBoundsTagCodec.stripMarkers(getPageText(i))
+            if (plain.contains(query, ignoreCase = true)) return i.toLong()
+        }
+        for (i in 0 until start) {
+            val plain = if (pres != null) pres.slideText(i) else NativeBoundsTagCodec.stripMarkers(getPageText(i))
+            if (plain.contains(query, ignoreCase = true)) return i.toLong()
         }
         return -1L
     }

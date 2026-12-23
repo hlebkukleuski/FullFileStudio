@@ -34,12 +34,18 @@ object SecurityArena {
     external fun fadviseDontNeedFdNative(fd: Int, offset: Long, len: Long)
     external fun fadviseDontNeedNative(fd: FileDescriptor, offset: Long, len: Long)
     external fun setupSeccompBPF(): Boolean
+    external fun setupHtmlSandboxSeccompBPF(): Boolean
     external fun findSequenceNeonFdNative(fd: Int, startOffset: Long, size: Long, sequence: ByteArray): Long
     external fun findSequenceNeonNative(fd: FileDescriptor, startOffset: Long, size: Long, sequence: ByteArray): Long
 
     fun safeSetupSeccomp(): Boolean {
         if (!isNativeLoaded) return false
         return try { setupSeccompBPF() } catch (_: Throwable) { false }
+    }
+
+    fun safeSetupHtmlSandboxSeccomp(): Boolean {
+        if (!isNativeLoaded) return false
+        return try { setupHtmlSandboxSeccompBPF() } catch (_: Throwable) { false }
     }
 
     fun safeFadviseDontNeed(fd: Int, offset: Long, len: Long) {

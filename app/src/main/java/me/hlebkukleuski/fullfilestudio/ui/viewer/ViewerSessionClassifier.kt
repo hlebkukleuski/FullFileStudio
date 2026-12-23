@@ -303,22 +303,22 @@ internal fun buildOcrSelectionText(ocrChars: List<RecognizedCharUi>, selStartCha
     val maxI = maxOf(selStartChar, selEndChar).coerceIn(0, ocrChars.size - 1)
     return buildString {
         var lastLine = -1
-        var prevRight = -1f
+        var prevChar: RecognizedCharUi? = null
         var prevWasSpace = false
         for (i in minI..maxI) {
             val ch = ocrChars[i]
             val isSpaceToken = ch.text.isBlank()
             if (lastLine != -1 && ch.lineIndex != lastLine) {
                 append('\n')
-                prevRight = -1f
+                prevChar = null
                 prevWasSpace = true
             } else if (lastLine == ch.lineIndex &&
-                prevRight >= 0f &&
+                prevChar != null &&
                 !prevWasSpace &&
                 !isSpaceToken
             ) {
-                val avgH = ch.rect.height().coerceAtLeast(8f)
-                if (ch.rect.left - prevRight > avgH * 0.30f) {
+                val avgH = ch.quad.height().coerceAtLeast(8f)
+                if (orientedGapBetween(prevChar, ch) > avgH * 0.30f) {
                     append(' ')
                     prevWasSpace = true
                 }
@@ -333,7 +333,7 @@ internal fun buildOcrSelectionText(ocrChars: List<RecognizedCharUi>, selStartCha
                 prevWasSpace = false
             }
             lastLine = ch.lineIndex
-            prevRight = ch.rect.right
+            prevChar = ch
         }
     }.trim()
 }

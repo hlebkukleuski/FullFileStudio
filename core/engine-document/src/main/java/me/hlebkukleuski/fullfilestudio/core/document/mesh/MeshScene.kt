@@ -92,6 +92,126 @@ class MeshScene(
         return f
     }
     val hasSurfaceDetail: Boolean get() = vertexColors != null || (uvs != null && triTextures != null && textures.isNotEmpty())
+
+    @Volatile private var flat2dPlanCache: Boolean? = null
+
+    val isFlat2dPlan: Boolean
+        get() {
+            flat2dPlanCache?.let { return it }
+            val rx = (maxX - minX).let { if (it.isFinite() && it > 0f) it else 0f }
+            val ry = (maxY - minY).let { if (it.isFinite() && it > 0f) it else 0f }
+            val rz = (maxZ - minZ).let { if (it.isFinite() && it > 0f) it else 0f }
+            val xy = maxOf(rx, ry)
+            val result = when {
+                xy <= 0f -> false
+                rz < xy * 0.005f -> true
+                isCadDrawing && vertexCount >= 24 -> isCoplanar2dCad(xy)
+                else -> false
+            }
+            flat2dPlanCache = result
+            return result
+        }
+
+    private fun isCoplanar2dCad(xyExtent: Float): Boolean {
+        val totalPts = minOf(vertexCount, vertices.size) / 3
+        if (totalPts < 8) return false
+        val sampleTarget = minOf(totalPts, 2048)
+        val step = maxOf(1, totalPts / sampleTarget)
+        val zs = FloatArray(sampleTarget)
+        var count = 0
+        var p = 0
+        while (p < totalPts && count < sampleTarget) {
+            val z = vertices[p * 3 + 2]
+            if (z.isFinite()) zs[count++] = z
+            p += step
+        }
+        if (count < 8) return false
+        java.util.Arrays.sort(zs, 0, count)
+        val medianZ = zs[count / 2]
+        val tol = xyExtent * 0.005f
+        var inPlane = 0
+        for (i in 0 until count) {
+            if (kotlin.math.abs(zs[i] - medianZ) <= tol) inPlane++
+        }
+        return inPlane * 100 >= count * 98
+    }
+
+    val isCadDrawing: Boolean
+        get() = CAD_MODEL_TYPE_REGEX.containsMatchIn(modelType)
+
+    val isFlat2dDefault: Boolean
+        get() = isCadDrawing && isFlat2dPlan
+
+    @Volatile private var hasSolidTrianglesCache: Boolean? = null
+
+    val hasSolidTriangles: Boolean
+        get() {
+            hasSolidTrianglesCache?.let { return it }
+            val polys = polygonCount
+            var found = false
+            for (p in 0 until polys) {
+                val b = p * 9
+                if (b + 8 >= vertices.size) break
+                if (vertices[b + 6] != vertices[b] || vertices[b + 7] != vertices[b + 1] || vertices[b + 8] != vertices[b + 2]) {
+                    found = true
+                    break
+                }
+            }
+            hasSolidTrianglesCache = found
+            return found
+        }
+
+    val supportsModelColorOverride: Boolean
+        get() = !isCadDrawing && hasSolidTriangles && !hasSurfaceDetail
+
+    companion object {
+        private val CAD_MODEL_TYPE_REGEX = Regex("""\b(?:dwg|dxf)\b""", RegexOption.IGNORE_CASE)
+    }
+}
+
+object MeshColorAdaptation {
+    fun adaptCadColor(argb: Int, isLightTheme: Boolean): Int {
+        val defaultColor = if (isLightTheme) Color.rgb(0x1A, 0x1C, 0x24) else Color.rgb(0xEA, 0xEC, 0xEF)
+        if (argb == 0) return defaultColor
+        val a = (argb ushr 24) and 0xFF
+        val r = (argb ushr 16) and 0xFF
+        val g = (argb ushr 8) and 0xFF
+        val b = argb and 0xFF
+        val maxC = maxOf(r, g, b)
+        val minC = minOf(r, g, b)
+        val luma = (0.2126f * r + 0.7152f * g + 0.0722f * b) / 255f
+        val sat = if (maxC > 0) (maxC - minC).toFloat() / maxC.toFloat() else 0f
+        val effAlpha = if (a == 0) 0xFF else a
+        return if (!isLightTheme) {
+            if (sat < 0.15f && luma < 0.22f) {
+                (effAlpha shl 24) or (defaultColor and 0xFFFFFF)
+            } else if (luma < 0.18f && maxC > 0) {
+                val boost = (0.42f / luma.coerceAtLeast(0.03f)).coerceAtMost(4.5f)
+                Color.argb(
+                    effAlpha,
+                    (r * boost).toInt().coerceIn(0, 255),
+                    (g * boost).toInt().coerceIn(0, 255),
+                    (b * boost).toInt().coerceIn(0, 255)
+                )
+            } else {
+                (effAlpha shl 24) or (argb and 0xFFFFFF)
+            }
+        } else {
+            if (sat < 0.15f && luma > 0.76f) {
+                (effAlpha shl 24) or (defaultColor and 0xFFFFFF)
+            } else if (luma > 0.70f) {
+                val factor = (0.50f / luma).coerceIn(0.45f, 0.85f)
+                Color.argb(
+                    effAlpha,
+                    (r * factor).toInt().coerceIn(0, 255),
+                    (g * factor).toInt().coerceIn(0, 255),
+                    (b * factor).toInt().coerceIn(0, 255)
+                )
+            } else {
+                (effAlpha shl 24) or (argb and 0xFFFFFF)
+            }
+        }
+    }
 }
 
 interface MeshSceneSource {
@@ -255,69 +375,76 @@ object MeshSceneCodec {
             labels.add(MeshLabel(t, x, y, z, h, r, b.int))
         }
         val preview = getBitmap(b)
-        require(vertexCount.toLong() * 4 + polygonCount.toLong() * 4 <= b.remaining()) { "Corrupted mesh scene geometry" }
-        val vertices = FloatArray(vertexCount)
-        b.asFloatBuffer().get(vertices)
-        b.position(b.position() + vertexCount * 4)
-        val colors = IntArray(polygonCount)
-        b.asIntBuffer().get(colors)
-        b.position(b.position() + polygonCount * 4)
-        val corners = polygonCount * 3
-        val vertexColors = if (flags and 4 != 0) {
-            require(corners.toLong() * 4 <= b.remaining()) { "Corrupted mesh scene colors" }
-            IntArray(corners).also {
-                b.asIntBuffer().get(it)
-                b.position(b.position() + corners * 4)
+        val textures = ArrayList<Bitmap>()
+        try {
+            require(vertexCount.toLong() * 4 + polygonCount.toLong() * 4 <= b.remaining()) { "Corrupted mesh scene geometry" }
+            val vertices = FloatArray(vertexCount)
+            b.asFloatBuffer().get(vertices)
+            b.position(b.position() + vertexCount * 4)
+            val colors = IntArray(polygonCount)
+            b.asIntBuffer().get(colors)
+            b.position(b.position() + polygonCount * 4)
+            val corners = polygonCount * 3
+            val vertexColors = if (flags and 4 != 0) {
+                require(corners.toLong() * 4 <= b.remaining()) { "Corrupted mesh scene colors" }
+                IntArray(corners).also {
+                    b.asIntBuffer().get(it)
+                    b.position(b.position() + corners * 4)
+                }
+            } else null
+            var uvs: FloatArray? = null
+            var triTextures: IntArray? = null
+            if (flags and 8 != 0) {
+                require(corners.toLong() * 8 + polygonCount.toLong() * 4 <= b.remaining()) { "Corrupted mesh scene uvs" }
+                uvs = FloatArray(corners * 2).also {
+                    b.asFloatBuffer().get(it)
+                    b.position(b.position() + corners * 8)
+                }
+                triTextures = IntArray(polygonCount).also {
+                    b.asIntBuffer().get(it)
+                    b.position(b.position() + polygonCount * 4)
+                }
             }
-        } else null
-        var uvs: FloatArray? = null
-        var triTextures: IntArray? = null
-        if (flags and 8 != 0) {
-            require(corners.toLong() * 8 + polygonCount.toLong() * 4 <= b.remaining()) { "Corrupted mesh scene uvs" }
-            uvs = FloatArray(corners * 2).also {
-                b.asFloatBuffer().get(it)
-                b.position(b.position() + corners * 8)
-            }
-            triTextures = IntArray(polygonCount).also {
-                b.asIntBuffer().get(it)
-                b.position(b.position() + polygonCount * 4)
-            }
+            val normals = if (flags and 16 != 0) {
+                require(corners.toLong() * 12 <= b.remaining()) { "Corrupted mesh scene normals" }
+                FloatArray(corners * 3).also {
+                    b.asFloatBuffer().get(it)
+                    b.position(b.position() + corners * 12)
+                }
+            } else null
+            val normalTextures = if (flags and 32 != 0) {
+                require(polygonCount.toLong() * 4 <= b.remaining()) { "Corrupted mesh scene normal maps" }
+                IntArray(polygonCount).also {
+                    b.asIntBuffer().get(it)
+                    b.position(b.position() + polygonCount * 4)
+                }
+            } else null
+            val animation = if (flags and 64 != 0) MeshAnimation.decode(b, polygonCount) else null
+            val texCount = b.int
+            require(texCount in 0..4096) { "Corrupted mesh scene textures" }
+            textures.ensureCapacity(texCount)
+            repeat(texCount) { textures.add(getBitmap(b) ?: Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.WHITE) }) }
+            return MeshScene(
+                vertices, vertexCount, colors, minX, maxX, minY, maxY, minZ, maxZ,
+                isYUp = flags and 1 != 0,
+                modelType = modelType,
+                isTruncated = flags and 2 != 0,
+                maxPolygons = maxPolygons,
+                labels = labels,
+                preview = preview,
+                vertexColors = vertexColors,
+                uvs = uvs,
+                triTextures = triTextures,
+                textures = textures,
+                vertexNormals = normals,
+                triNormalTextures = normalTextures,
+                animation = animation
+            )
+        } catch (t: Throwable) {
+            preview?.let { if (!it.isRecycled) it.recycle() }
+            textures.forEach { if (!it.isRecycled) it.recycle() }
+            throw t
         }
-        val normals = if (flags and 16 != 0) {
-            require(corners.toLong() * 12 <= b.remaining()) { "Corrupted mesh scene normals" }
-            FloatArray(corners * 3).also {
-                b.asFloatBuffer().get(it)
-                b.position(b.position() + corners * 12)
-            }
-        } else null
-        val normalTextures = if (flags and 32 != 0) {
-            require(polygonCount.toLong() * 4 <= b.remaining()) { "Corrupted mesh scene normal maps" }
-            IntArray(polygonCount).also {
-                b.asIntBuffer().get(it)
-                b.position(b.position() + polygonCount * 4)
-            }
-        } else null
-        val animation = if (flags and 64 != 0) MeshAnimation.decode(b, polygonCount) else null
-        val texCount = b.int
-        require(texCount in 0..4096) { "Corrupted mesh scene textures" }
-        val textures = ArrayList<Bitmap>(texCount)
-        repeat(texCount) { textures.add(getBitmap(b) ?: Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.WHITE) }) }
-        return MeshScene(
-            vertices, vertexCount, colors, minX, maxX, minY, maxY, minZ, maxZ,
-            isYUp = flags and 1 != 0,
-            modelType = modelType,
-            isTruncated = flags and 2 != 0,
-            maxPolygons = maxPolygons,
-            labels = labels,
-            preview = preview,
-            vertexColors = vertexColors,
-            uvs = uvs,
-            triTextures = triTextures,
-            textures = textures,
-            vertexNormals = normals,
-            triNormalTextures = normalTextures,
-            animation = animation
-        )
     }
 }
 
@@ -330,8 +457,6 @@ class MeshSceneRenderer {
         private val LIGHT_BG = Color.rgb(0xF5, 0xF7, 0xFA)
         private val DARK_HUD = Color.WHITE
         private val LIGHT_HUD = Color.rgb(0x1A, 0x1C, 0x24)
-        private val DARK_LABEL = Color.rgb(0x89, 0xB4, 0xFA)
-        private val LIGHT_LABEL = Color.rgb(0x19, 0x76, 0xD2)
         private const val CPU_FALLBACK_MAX_TRIANGLES = 300_000
         const val CAP_HEIGHT_RATIO = 0.711f
         private val measurePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -411,12 +536,15 @@ class MeshSceneRenderer {
         pitchDeg: Float,
         zoomPermille: Int,
         isLight: Boolean,
-        langOrdinal: Int
+        langOrdinal: Int,
+        panX: Float = 0f,
+        panY: Float = 0f,
+        ortho: Boolean = false
     ) {
         if (width <= 0 || height <= 0) return
         val source = original.framed()
         val zoom = (zoomPermille / 1000f).coerceAtLeast(0.1f)
-        drawLabels(canvas, source, width, height, yawDeg, pitchDeg, zoom, isLight)
+        drawLabels(canvas, source, width, height, yawDeg, pitchDeg, zoom, isLight, panX, panY, ortho)
         drawHud(canvas, source, height.toFloat(), isLight, langOrdinal, source.modelType, source.polygonCount)
     }
 
@@ -429,7 +557,11 @@ class MeshSceneRenderer {
         zoomPermille: Int,
         isLight: Boolean,
         width: Int,
-        height: Int
+        height: Int,
+        panX: Float = 0f,
+        panY: Float = 0f,
+        ortho: Boolean = false,
+        modelColorOverride: Int = 0
     ): Boolean {
         if (!windowContext.isInitialized || !windowRenderer.isCompiled || width <= 0 || height <= 0) return false
         val time = animationTime
@@ -460,7 +592,14 @@ class MeshSceneRenderer {
                 isLightTheme = isLight,
                 minX = scene.minX, maxX = scene.maxX,
                 minY = scene.minY, maxY = scene.maxY,
-                minZ = scene.minZ, maxZ = scene.maxZ
+                minZ = scene.minZ, maxZ = scene.maxZ,
+                panX = panX,
+                panY = panY,
+                ortho = ortho,
+                flipY = false,
+                modelColorOverride = if (scene.supportsModelColorOverride) modelColorOverride else 0,
+                isFlat2dPlanOverride = scene.isFlat2dPlan,
+                isCadDrawing = scene.isCadDrawing
             )
             windowContext.swapBuffers()
         } catch (_: Throwable) {
@@ -483,7 +622,11 @@ class MeshSceneRenderer {
         zoomPermille: Int,
         isLight: Boolean,
         langOrdinal: Int,
-        bitmap: Bitmap
+        bitmap: Bitmap,
+        panX: Float = 0f,
+        panY: Float = 0f,
+        ortho: Boolean = false,
+        modelColorOverride: Int = 0
     ) {
         val time = animationTime
         val source = original.framed()
@@ -509,16 +652,17 @@ class MeshSceneRenderer {
                 dstW = availW
                 dstH = dstW / aspect
             }
-            val left = (width - dstW) / 2f + (yawDeg - 25f) * 4f
-            val top = (height - dstH) / 2f - (pitchDeg + 20f) * 4f
+            val left = (width - dstW) / 2f + panX * width * 0.5f
+            val top = (height - dstH) / 2f + panY * height * 0.5f
             canvas.drawBitmap(preview, null, RectF(left, top, left + dstW, top + dstH), bitmapPaint)
             drawHud(canvas, scene, height, isLight, langOrdinal, "${scene.modelType} (Preview ${preview.width}×${preview.height})", 0)
             return
         }
 
-        if (scene.vertexCount > 0 && renderWithGles(scene, bitmap, yawDeg, pitchDeg, zoom, isLight, stamp)) {
+        val effectiveColorOverride = if (scene.supportsModelColorOverride) modelColorOverride else 0
+        if (scene.vertexCount > 0 && renderWithGles(scene, bitmap, yawDeg, pitchDeg, zoom, isLight, stamp, panX, panY, ortho, effectiveColorOverride)) {
             val canvas = Canvas(bitmap)
-            drawLabels(canvas, scene, bitmap.width, bitmap.height, yawDeg, pitchDeg, zoom, isLight)
+            drawLabels(canvas, scene, bitmap.width, bitmap.height, yawDeg, pitchDeg, zoom, isLight, panX, panY, ortho)
             drawHud(canvas, scene, height, isLight, langOrdinal, scene.modelType, scene.polygonCount)
             return
         }
@@ -528,15 +672,30 @@ class MeshSceneRenderer {
         if (scene.vertexCount > 0 || scene.labels.isNotEmpty()) {
             if (scene.vertexCount > 0) {
                 try {
-                    softwareRasterizer.render(scene, bitmap, yawDeg, pitchDeg, zoom, isLight, CPU_FALLBACK_MAX_TRIANGLES)
+                    softwareRasterizer.render(
+                        scene, bitmap, yawDeg, pitchDeg, zoom, isLight, CPU_FALLBACK_MAX_TRIANGLES,
+                        panX = panX, panY = panY, ortho = ortho, modelColorOverride = effectiveColorOverride
+                    )
                 } catch (_: Throwable) {}
             }
-            drawLabels(canvas, scene, bitmap.width, bitmap.height, yawDeg, pitchDeg, zoom, isLight)
+            drawLabels(canvas, scene, bitmap.width, bitmap.height, yawDeg, pitchDeg, zoom, isLight, panX, panY, ortho)
             drawHud(canvas, scene, height, isLight, langOrdinal, scene.modelType, scene.polygonCount)
         }
     }
 
-    private fun renderWithGles(scene: MeshScene, bitmap: Bitmap, yawDeg: Float, pitchDeg: Float, zoom: Float, isLight: Boolean, stamp: Long): Boolean {
+    private fun renderWithGles(
+        scene: MeshScene,
+        bitmap: Bitmap,
+        yawDeg: Float,
+        pitchDeg: Float,
+        zoom: Float,
+        isLight: Boolean,
+        stamp: Long,
+        panX: Float = 0f,
+        panY: Float = 0f,
+        ortho: Boolean = false,
+        modelColorOverride: Int = 0
+    ): Boolean {
         if (glesUnavailable) return false
         return try {
             var ctx = glesContext
@@ -583,7 +742,14 @@ class MeshSceneRenderer {
                 isLightTheme = isLight,
                 minX = scene.minX, maxX = scene.maxX,
                 minY = scene.minY, maxY = scene.maxY,
-                minZ = scene.minZ, maxZ = scene.maxZ
+                minZ = scene.minZ, maxZ = scene.maxZ,
+                panX = panX,
+                panY = panY,
+                ortho = ortho,
+                flipY = true,
+                modelColorOverride = modelColorOverride,
+                isFlat2dPlanOverride = scene.isFlat2dPlan,
+                isCadDrawing = scene.isCadDrawing
             )
             ctx.readPixelsToBitmap(bitmap)
             true
@@ -594,13 +760,25 @@ class MeshSceneRenderer {
         }
     }
 
-    private fun drawLabels(canvas: Canvas, scene: MeshScene, w: Int, h: Int, yawDeg: Float, pitchDeg: Float, zoom: Float, isLight: Boolean) {
+    private fun drawLabels(
+        canvas: Canvas,
+        scene: MeshScene,
+        w: Int,
+        h: Int,
+        yawDeg: Float,
+        pitchDeg: Float,
+        zoom: Float,
+        isLight: Boolean,
+        panX: Float = 0f,
+        panY: Float = 0f,
+        ortho: Boolean = false
+    ) {
         if (scene.labels.isEmpty()) return
-        val defaultColor = if (isLight) LIGHT_LABEL else DARK_LABEL
         val mv = FloatArray(16)
         val mvp = FloatArray(16)
         me.hlebkukleuski.fullfilestudio.core.document.mesh.MeshCamera.compute(
-            w, h, yawDeg, pitchDeg, zoom, scene.isYUp, scene.minX, scene.maxX, scene.minY, scene.maxY, scene.minZ, scene.maxZ, mv, mvp
+            w, h, yawDeg, pitchDeg, zoom, scene.isYUp, scene.minX, scene.maxX, scene.minY, scene.maxY, scene.minZ, scene.maxZ,
+            mv, mvp, panX = panX, panY = panY, ortho = ortho, flipY = false, isFlat2dPlanOverride = scene.isFlat2dPlan
         )
         val upLen = sqrt(mv[1] * mv[1] + mv[5] * mv[5] + mv[9] * mv[9]).takeIf { it > 0f } ?: 1f
         val ux = mv[1] / upLen / upLen
@@ -610,21 +788,22 @@ class MeshSceneRenderer {
             val cw = mvp[3] * x + mvp[7] * y + mvp[11] * z + mvp[15]
             if (cw <= 1e-6f) return false
             out[0] = ((mvp[0] * x + mvp[4] * y + mvp[8] * z + mvp[12]) / cw + 1f) * 0.5f * w
-            out[1] = ((mvp[1] * x + mvp[5] * y + mvp[9] * z + mvp[13]) / cw + 1f) * 0.5f * h
+            out[1] = (1f - (mvp[1] * x + mvp[5] * y + mvp[9] * z + mvp[13]) / cw) * 0.5f * h
             return true
         }
         val a = FloatArray(2)
         val b = FloatArray(2)
         for (lbl in scene.labels) {
             if (!screen(lbl.x, lbl.y, lbl.z, a)) continue
+            if (a[0] < -w * 1.5f || a[0] > w * 2.5f || a[1] < -h * 1.5f || a[1] > h * 2.5f) continue
             val hh = lbl.height / CAP_HEIGHT_RATIO
             if (!screen(lbl.x + ux * hh, lbl.y + uy * hh, lbl.z + uz * hh, b)) continue
-            val screenX = a[0].coerceIn(-w * 2f, w * 3f)
-            val screenY = a[1].coerceIn(-h * 2f, h * 3f)
+            val screenX = a[0]
+            val screenY = a[1]
             val size = kotlin.math.hypot(b[0] - a[0], b[1] - a[1])
             if (!size.isFinite() || size < 1.5f) continue
             labelPaint.textSize = size.coerceAtMost(4000f)
-            labelPaint.color = if (lbl.color != 0) lbl.color else defaultColor
+            labelPaint.color = MeshColorAdaptation.adaptCadColor(lbl.color, isLight)
             canvas.save()
             canvas.rotate(-lbl.rotationDeg, screenX, screenY)
             canvas.drawText(lbl.text, screenX, screenY, labelPaint)

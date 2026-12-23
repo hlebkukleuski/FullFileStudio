@@ -53,6 +53,14 @@ class WebLinksTest {
     }
 
     @Test
+    fun backslashAuthoritySpoofingIsRejectedAndDisplayHostMatchesWhatwg() {
+        val spoofed = "https://attacker.example\\@trusted.example/path"
+        assertNull("Backslash authority differential must be rejected by normalizeWebUrl", WebLinks.normalizeWebUrl(spoofed))
+        assertFalse("Spoofed backslash URL must not be marked openable", WebLinks.isWebUrl(spoofed))
+        assertEquals("displayHost must resolve WHATWG host (attacker.example), never trusted.example", "attacker.example", WebLinks.displayHost(spoofed))
+    }
+
+    @Test
     fun browserProcessIsDetectedBySuffix() {
         assertTrue(BrowserProcess.isBrowserProcess("me.hlebkukleuski.fullfilestudio:browser"))
         assertFalse(BrowserProcess.isBrowserProcess("me.hlebkukleuski.fullfilestudio"))

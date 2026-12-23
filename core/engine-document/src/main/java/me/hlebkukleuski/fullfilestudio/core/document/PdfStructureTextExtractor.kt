@@ -23,7 +23,10 @@ import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets
 import java.util.Locale
 import java.util.zip.Inflater
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.hypot
 import me.hlebkukleuski.fullfilestudio.core.security.ZeroCacheReadableSource
 
 /**
@@ -54,7 +57,8 @@ internal class PdfStructureTextExtractor(private val source: ZeroCacheReadableSo
         val objNum: Int,
         val pageDict: String,
         val inheritedResourcesDict: String?,
-        val inheritedMediaBox: String? = null
+        val inheritedMediaBox: String? = null,
+        val inheritedRotate: Int = 0
     )
 
     internal class PdfFontCodec(
@@ -62,45 +66,62 @@ internal class PdfStructureTextExtractor(private val source: ZeroCacheReadableSo
         val isTwoByteCid: Boolean,
         val baseCharset: Charset,
         val differences: Map<Int, String>,
-        val isDirectUcs2Cid: Boolean = false
+        val isDirectUcs2Cid: Boolean = false,
+        val codeWidths: Map<Int, Float> = emptyMap(),
+        val defaultCidWidth: Float = -1f,
+        val isMonospace: Boolean = false
     ) {
-        fun decodeLiteralBytes(rawBytes: ByteArray): String {
-            if (rawBytes.isEmpty()) return ""
+        private fun widthEmForCode(code: Int, decoded: String): Float {
+            codeWidths[code]?.let { if (it > 0f) return it }
+            if (defaultCidWidth > 0f) return defaultCidWidth
+            return estimateTextWidthEm(decoded, isMonospace)
+        }
+
+        fun decodeLiteralBytes(rawBytes: ByteArray): String = decodeLiteralWithAdvance(rawBytes).first
+
+        fun decodeLiteralWithAdvance(rawBytes: ByteArray): Pair<String, Float> {
+            if (rawBytes.isEmpty()) return "" to 0f
             if (isTwoByteCid && rawBytes.size >= 2 && rawBytes.size % 2 == 0) {
                 val sb = StringBuilder(rawBytes.size / 2)
+                var adv = 0f
                 var i = 0
                 while (i + 1 < rawBytes.size) {
                     val code = ((rawBytes[i].toInt() and 0xFF) shl 8) or (rawBytes[i + 1].toInt() and 0xFF)
                     val mapped = cmap[code]
                     if (mapped != null) {
                         sb.append(mapped)
+                        adv += widthEmForCode(code, mapped)
                     } else if (isDirectUcs2Cid && code in 0x20..0xD7FF) {
-                        sb.append(code.toChar())
+                        val s = code.toChar().toString()
+                        sb.append(s)
+                        adv += widthEmForCode(code, s)
                     }
                     i += 2
                 }
-                return sb.toString()
+                return sb.toString() to adv
             }
             val sb = StringBuilder(rawBytes.size)
+            var adv = 0f
             for (b in rawBytes) {
                 val code = b.toInt() and 0xFF
                 val mapped = cmap[code] ?: differences[code]
-                if (mapped != null) {
-                    sb.append(mapped)
-                } else {
-                    sb.append(String(byteArrayOf(b), baseCharset))
-                }
+                val s = mapped ?: String(byteArrayOf(b), baseCharset)
+                sb.append(s)
+                adv += widthEmForCode(code, s)
             }
-            return sb.toString()
+            return sb.toString() to adv
         }
 
-        fun decodeHexString(hex: String): String {
+        fun decodeHexString(hex: String): String = decodeHexWithAdvance(hex).first
+
+        fun decodeHexWithAdvance(hex: String): Pair<String, Float> {
             val clean = hex.filter { !it.isWhitespace() }
-            if (clean.isEmpty()) return ""
+            if (clean.isEmpty()) return "" to 0f
             val padded = if (clean.length % 2 == 1) "${clean}0" else clean
             if (cmap.isNotEmpty() || isTwoByteCid) {
                 if ((isTwoByteCid || padded.length % 4 == 0) && padded.length >= 4) {
                     val sb4 = StringBuilder(padded.length / 4)
+                    var adv4 = 0f
                     var hits4 = 0
                     var i = 0
                     while (i + 4 <= padded.length) {
@@ -108,36 +129,39 @@ internal class PdfStructureTextExtractor(private val source: ZeroCacheReadableSo
                         val mapped = cmap[code]
                         if (mapped != null) {
                             sb4.append(mapped)
+                            adv4 += widthEmForCode(code, mapped)
                             hits4++
                         } else if (isDirectUcs2Cid && code in 0x20..0xD7FF) {
-                            sb4.append(code.toChar())
+                            val s = code.toChar().toString()
+                            sb4.append(s)
+                            adv4 += widthEmForCode(code, s)
                         }
                         i += 4
                     }
-                    if (isTwoByteCid || hits4 > 0) return sb4.toString()
+                    if (isTwoByteCid || hits4 > 0) return sb4.toString() to adv4
                 }
                 val sb2 = StringBuilder(padded.length / 2)
+                var adv2 = 0f
                 var i = 0
                 while (i + 2 <= padded.length) {
                     val code = padded.substring(i, i + 2).toIntOrNull(16) ?: 0
                     val mapped = cmap[code] ?: differences[code]
-                    if (mapped != null) {
-                        sb2.append(mapped)
-                    } else {
-                        sb2.append(String(byteArrayOf(code.toByte()), baseCharset))
-                    }
+                    val s = mapped ?: String(byteArrayOf(code.toByte()), baseCharset)
+                    sb2.append(s)
+                    adv2 += widthEmForCode(code, s)
                     i += 2
                 }
-                return sb2.toString()
+                return sb2.toString() to adv2
             }
             val bytes = ByteArray(padded.length / 2)
             for (i in bytes.indices) {
                 bytes[i] = padded.substring(i * 2, i * 2 + 2).toIntOrNull(16)?.toByte() ?: 0x20
             }
             if (bytes.size >= 2 && bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte()) {
-                return String(bytes, 2, bytes.size - 2, StandardCharsets.UTF_16BE)
+                val s = String(bytes, 2, bytes.size - 2, StandardCharsets.UTF_16BE)
+                return s to estimateTextWidthEm(s, isMonospace)
             }
-            return decodeLiteralBytes(bytes)
+            return decodeLiteralWithAdvance(bytes)
         }
     }
 
@@ -169,6 +193,7 @@ internal class PdfStructureTextExtractor(private val source: ZeroCacheReadableSo
         val pageFonts = parseFontMapFromResources(resourcesDict)
         val formXObjects = parseFormXObjectsFromResources(resourcesDict)
         val mediaBox = resolvePageMediaBox(page)
+        val pageRotate = resolvePageRotate(page)
 
         val contentStreams = resolvePageContentStreams(page.pageDict)
         if (contentStreams.isEmpty()) return ""
@@ -185,11 +210,17 @@ internal class PdfStructureTextExtractor(private val source: ZeroCacheReadableSo
         }
 
         val sb = StringBuilder()
-        interpretContentStream(combinedContent, pageFonts, formXObjects, mediaBox, emitBoxes, sb, 0)
+        interpretContentStream(combinedContent, pageFonts, formXObjects, mediaBox, pageRotate, emitBoxes, sb, 0)
         return sb.toString()
             .lines()
             .joinToString("\n") { it.replace(Regex("[ \\t]{2,}"), " ").trimEnd() }
             .trim()
+    }
+
+    private fun resolvePageRotate(page: PageEntry): Int {
+        val raw = PAGE_ROTATE_REGEX.find(page.pageDict)?.groupValues?.get(1)?.toIntOrNull()
+            ?: page.inheritedRotate
+        return ((raw % 360) + 360) % 360
     }
 
     private fun resolvePageMediaBox(page: PageEntry): FloatArray {
@@ -402,7 +433,8 @@ internal class PdfStructureTextExtractor(private val source: ZeroCacheReadableSo
         visited: MutableSet<Int>,
         outPages: MutableList<PageEntry>,
         depth: Int,
-        inheritedMediaBox: String? = null
+        inheritedMediaBox: String? = null,
+        inheritedRotate: Int = 0
     ) {
         if (depth > 32 || outPages.size >= 10_000 || !visited.add(nodeObjNum)) return
         val dict = readObjectText(nodeObjNum) ?: return
@@ -410,15 +442,16 @@ internal class PdfStructureTextExtractor(private val source: ZeroCacheReadableSo
         val localMediaBox = extractBracketArrayAfterKey(dict, "/CropBox")
             ?: extractBracketArrayAfterKey(dict, "/MediaBox")
             ?: inheritedMediaBox
+        val localRotate = PAGE_ROTATE_REGEX.find(dict)?.groupValues?.get(1)?.toIntOrNull() ?: inheritedRotate
 
         if (TYPE_PAGES_NODE_REGEX.containsMatchIn(dict)) {
             val kidsBlock = extractBracketArrayAfterKey(dict, "/Kids") ?: return
             for (m in INDIRECT_REF_REGEX.findAll(kidsBlock)) {
                 val kidNum = m.groupValues[1].toIntOrNull() ?: continue
-                collectPagesTree(kidNum, localResources, visited, outPages, depth + 1, localMediaBox)
+                collectPagesTree(kidNum, localResources, visited, outPages, depth + 1, localMediaBox, localRotate)
             }
         } else if (TYPE_PAGE_ONLY_REGEX.containsMatchIn(dict)) {
-            outPages.add(PageEntry(nodeObjNum, dict, localResources, localMediaBox))
+            outPages.add(PageEntry(nodeObjNum, dict, localResources, localMediaBox, localRotate))
         }
     }
 
@@ -449,21 +482,60 @@ internal class PdfStructureTextExtractor(private val source: ZeroCacheReadableSo
         return result
     }
 
-    private fun parseFormXObjectsFromResources(resourcesDict: String): Map<String, ByteArray> {
-        if (resourcesDict.isEmpty()) return emptyMap()
+    private class ParsedFormXObject(
+        val stream: ByteArray,
+        val matrix: FloatArray,
+        val fonts: Map<String, PdfFontCodec>,
+        val childForms: Map<String, ParsedFormXObject>
+    )
+
+    private fun parseFormXObjectsFromResources(
+        resourcesDict: String,
+        depth: Int = 0,
+        visitedObjs: MutableSet<Int> = HashSet()
+    ): Map<String, ParsedFormXObject> {
+        if (depth > 5 || resourcesDict.isEmpty()) return emptyMap()
         var xobjSub = extractSubDictOrRef(resourcesDict, "/XObject") ?: return emptyMap()
         val refMatch = INDIRECT_REF_EXACT_REGEX.matchEntire(xobjSub.trim())
         if (refMatch != null) {
             xobjSub = readObjectText(refMatch.groupValues[1].toInt()) ?: return emptyMap()
         }
-        val forms = HashMap<String, ByteArray>()
+        val forms = HashMap<String, ParsedFormXObject>()
         for (m in RESOURCE_ENTRY_REF_REGEX.findAll(xobjSub)) {
             if (forms.size >= 32) break
             val name = m.groupValues[1]
             val objNum = m.groupValues[2].toIntOrNull() ?: continue
+            if (!visitedObjs.add(objNum)) continue
             val dictAndStream = readObjectDictAndDecodedStream(objNum) ?: continue
-            if (SUBTYPE_FORM_REGEX.containsMatchIn(dictAndStream.first)) {
-                forms[name] = dictAndStream.second
+            val formDict = dictAndStream.first
+            if (SUBTYPE_FORM_REGEX.containsMatchIn(formDict)) {
+                val rawMatrix = extractBracketArrayAfterKey(formDict, "/Matrix")
+                val matrixNums = rawMatrix?.trim()?.split(Regex("\\s+"))?.mapNotNull { it.toFloatOrNull() }
+                val formMatrix = if (matrixNums != null && matrixNums.size >= 6) {
+                    floatArrayOf(matrixNums[0], matrixNums[1], matrixNums[2], matrixNums[3], matrixNums[4], matrixNums[5])
+                } else {
+                    floatArrayOf(1f, 0f, 0f, 1f, 0f, 0f)
+                }
+                val rawFormRes = extractSubDictOrRef(formDict, "/Resources")
+                val resolvedFormRes = if (rawFormRes != null) {
+                    val trimmed = rawFormRes.trim()
+                    INDIRECT_REF_EXACT_REGEX.matchEntire(trimmed)
+                        ?.let { readObjectText(it.groupValues[1].toInt()) } ?: trimmed
+                } else {
+                    ""
+                }
+                val formFonts = if (resolvedFormRes.isNotEmpty()) parseFontMapFromResources(resolvedFormRes) else emptyMap()
+                val childForms = if (resolvedFormRes.isNotEmpty()) {
+                    parseFormXObjectsFromResources(resolvedFormRes, depth + 1, visitedObjs)
+                } else {
+                    emptyMap()
+                }
+                forms[name] = ParsedFormXObject(
+                    stream = dictAndStream.second,
+                    matrix = formMatrix,
+                    fonts = formFonts,
+                    childForms = childForms
+                )
             }
         }
         return forms
@@ -502,12 +574,91 @@ internal class PdfStructureTextExtractor(private val source: ZeroCacheReadableSo
             baseCharset = try { Charset.forName("MacRoman") } catch (_: Throwable) { StandardCharsets.ISO_8859_1 }
         }
 
+        var baseFontName = BASE_FONT_NAME_REGEX.find(fontDict)?.groupValues?.get(1) ?: ""
+        val codeWidths = HashMap<Int, Float>()
+        var defaultCidWidth = -1f
+
+        val firstChar = FIRST_CHAR_REGEX.find(fontDict)?.groupValues?.get(1)?.toIntOrNull()
+        val widthsArr = extractBracketArrayAfterKey(fontDict, "/Widths")
+        if (firstChar != null && widthsArr != null) {
+            val nums = widthsArr.trim().split(Regex("\\s+")).mapNotNull { it.toFloatOrNull() }
+            for (idx in nums.indices) {
+                if (idx >= 512) break
+                val w = nums[idx]
+                if (w > 0f) codeWidths[firstChar + idx] = w / 1000f
+            }
+        }
+
+        val descArr = extractBracketArrayAfterKey(fontDict, "/DescendantFonts")
+        if (descArr != null) {
+            val cidRef = INDIRECT_REF_REGEX.find(descArr)?.groupValues?.get(1)?.toIntOrNull()
+            val cidDict = if (cidRef != null) readObjectText(cidRef) else descArr
+            if (!cidDict.isNullOrEmpty()) {
+                if (baseFontName.isEmpty()) {
+                    baseFontName = BASE_FONT_NAME_REGEX.find(cidDict)?.groupValues?.get(1) ?: ""
+                }
+                val dw = CID_DW_REGEX.find(cidDict)?.groupValues?.get(1)?.toFloatOrNull()
+                if (dw != null && dw > 0f) {
+                    defaultCidWidth = dw / 1000f
+                }
+                val cidWArr = extractBracketArrayAfterRegexKey(cidDict, CID_W_KEY_REGEX)
+                if (cidWArr != null) {
+                    parseCidFontWidthsArray(cidWArr, codeWidths)
+                }
+            }
+        }
+
+        val isMonospace = isMonospaceFontName(baseFontName)
+
         return PdfFontCodec(
             cmap = cmap,
             isTwoByteCid = isType0Identity,
             baseCharset = baseCharset,
-            differences = differences
+            differences = differences,
+            codeWidths = codeWidths,
+            defaultCidWidth = defaultCidWidth,
+            isMonospace = isMonospace
         )
+    }
+
+    private fun parseCidFontWidthsArray(wBody: String, outWidths: MutableMap<Int, Float>) {
+        var i = 0
+        val len = wBody.length
+        fun skipWs() {
+            while (i < len && wBody[i].isWhitespace()) i++
+        }
+        fun readNum(): Float? {
+            skipWs()
+            if (i >= len) return null
+            val start = i
+            while (i < len && !isPdfDelimiterOrSpace(wBody[i])) i++
+            return if (i > start) wBody.substring(start, i).toFloatOrNull() else null
+        }
+        while (i < len && outWidths.size < 65536) {
+            val firstCid = readNum()?.toInt() ?: break
+            skipWs()
+            if (i >= len) break
+            if (wBody[i] == '[') {
+                val (arrTok, nextPos) = readArrayToken(wBody, i)
+                i = nextPos
+                val vals = arrTok.removeSurrounding("[", "]").trim().split(Regex("\\s+")).mapNotNull { it.toFloatOrNull() }
+                for (k in vals.indices) {
+                    if (outWidths.size >= 65536) break
+                    if (vals[k] > 0f) outWidths[firstCid + k] = vals[k] / 1000f
+                }
+            } else {
+                val lastCid = readNum()?.toInt() ?: break
+                val wVal = readNum() ?: break
+                if (wVal > 0f && lastCid >= firstCid) {
+                    val clampedLast = minOf(lastCid, firstCid + 8192)
+                    val wEm = wVal / 1000f
+                    for (cid in firstCid..clampedLast) {
+                        if (outWidths.size >= 65536) break
+                        outWidths[cid] = wEm
+                    }
+                }
+            }
+        }
     }
 
     private fun parseEncodingDifferences(diffContent: String, out: MutableMap<Int, String>) {
@@ -561,31 +712,96 @@ internal class PdfStructureTextExtractor(private val source: ZeroCacheReadableSo
         return out
     }
 
+    private class GraphicsStateSnapshot(
+        val font: PdfFontCodec,
+        val fontSize: Float,
+        val leading: Float,
+        val charSpacing: Float,
+        val wordSpacing: Float,
+        val horizScale: Float,
+        val ctm: FloatArray
+    )
+
     private class StreamTextState(
         var activeFont: PdfFontCodec,
         var inTextObject: Boolean = false,
-        var lastTmY: Float? = null,
-        var tmX: Float = 0f,
-        var tmY: Float = 0f,
-        var lineStartX: Float = 0f,
-        var lineStartY: Float = 0f,
+        var hasLastTm: Boolean = false,
+        var lastTmE: Float = 0f,
+        var lastTmF: Float = 0f,
+        var lastTmUx: Float = 1f,
+        var lastTmUy: Float = 0f,
+        var lastTmVx: Float = 0f,
+        var lastTmVy: Float = 1f,
+        var lastTmAngleDeg: Float = 0f,
+        var tm: FloatArray = floatArrayOf(1f, 0f, 0f, 1f, 0f, 0f),
+        var tlm: FloatArray = floatArrayOf(1f, 0f, 0f, 1f, 0f, 0f),
+        var lineStartTrm: FloatArray = floatArrayOf(1f, 0f, 0f, 1f, 0f, 0f),
+        var lineStartFontSize: Float = 12f,
         var hasLinePos: Boolean = false,
         var fontSize: Float = 12f,
-        var ctmSx: Float = 1f,
-        var ctmSy: Float = 1f,
-        var ctmTx: Float = 0f,
-        var ctmTy: Float = 0f,
+        var leading: Float = 0f,
+        var charSpacing: Float = 0f,
+        var wordSpacing: Float = 0f,
+        var horizScale: Float = 1f,
+        var ctm: FloatArray = floatArrayOf(1f, 0f, 0f, 1f, 0f, 0f),
+        var rowAdvancePts: Float = 0f,
         val rowBuf: StringBuilder = StringBuilder()
     )
+
+    private fun computeTextAdvancePts(decoded: String, advEm: Float, state: StreamTextState): Float {
+        val charCount = decoded.codePointCount(0, decoded.length)
+        var spaceCount = 0
+        for (i in decoded.indices) {
+            if (decoded[i] == ' ') spaceCount++
+        }
+        return ((advEm * state.fontSize) + charCount * state.charSpacing + spaceCount * state.wordSpacing) * state.horizScale
+    }
+
+    private fun mulPdfMatrix(lhs: FloatArray, rhs: FloatArray): FloatArray = floatArrayOf(
+        lhs[0] * rhs[0] + lhs[1] * rhs[2],
+        lhs[0] * rhs[1] + lhs[1] * rhs[3],
+        lhs[2] * rhs[0] + lhs[3] * rhs[2],
+        lhs[2] * rhs[1] + lhs[3] * rhs[3],
+        lhs[4] * rhs[0] + lhs[5] * rhs[2] + rhs[4],
+        lhs[4] * rhs[1] + lhs[5] * rhs[3] + rhs[5]
+    )
+
+    private fun advanceTmAlongBaseline(state: StreamTextState, deltaTextPts: Float) {
+        if (abs(deltaTextPts) <= 1e-5f) return
+        state.tm = mulPdfMatrix(floatArrayOf(1f, 0f, 0f, 1f, deltaTextPts, 0f), state.tm)
+    }
+
+    private fun applyPageRotateNorm(u: Float, v: Float, pageRotate: Int): Pair<Float, Float> = when (pageRotate) {
+        90 -> (1f - v) to u
+        180 -> (1f - u) to (1f - v)
+        270 -> v to (1f - u)
+        else -> u to v
+    }
+
+    private fun captureLineStart(state: StreamTextState) {
+        if (!state.hasLinePos) {
+            state.lineStartTrm = mulPdfMatrix(state.tm, state.ctm)
+            state.lineStartFontSize = state.fontSize
+            state.rowAdvancePts = 0f
+            state.hasLinePos = true
+        }
+    }
 
     private fun flushPdfRow(
         state: StreamTextState,
         mediaBox: FloatArray,
+        pageRotate: Int,
         emitBoxes: Boolean,
         out: StringBuilder
     ) {
-        val text = state.rowBuf.toString().trim()
+        val rawBuf = state.rowBuf.toString()
         state.rowBuf.setLength(0)
+        val measuredAdvance = state.rowAdvancePts
+        state.rowAdvancePts = 0f
+        val trimmedStart = rawBuf.trimStart()
+        val leadingSpaces = rawBuf.length - trimmedStart.length
+        val text = trimmedStart.trimEnd()
+        val trailingSpaces = trimmedStart.length - text.length
         if (text.isEmpty()) {
             state.hasLinePos = false
             return
@@ -598,33 +814,71 @@ internal class PdfStructureTextExtractor(private val source: ZeroCacheReadableSo
         }
         val mbW = (mediaBox[2] - mediaBox[0]).coerceAtLeast(1f)
         val mbH = (mediaBox[3] - mediaBox[1]).coerceAtLeast(1f)
-        val effFont = (state.fontSize * state.ctmSy).let { if (it > 0.5f) it else 12f }
-        val px = state.lineStartX * state.ctmSx + state.ctmTx
-        val py = state.lineStartY * state.ctmSy + state.ctmTy
-        val estW = (text.length * effFont * 0.50f).coerceIn(effFont * 0.6f, mbW)
-        val nl = ((px - mediaBox[0]) / mbW).coerceIn(0f, 0.99f)
-        val nr = ((px - mediaBox[0] + estW) / mbW).coerceIn(nl + 0.005f, 1f)
-        val nt = ((mediaBox[3] - (py + effFont * 0.90f)) / mbH).coerceIn(0f, 0.99f)
-        val nb = ((mediaBox[3] - (py - effFont * 0.25f)) / mbH).coerceIn(nt + 0.005f, 1f)
+        val trm = state.lineStartTrm
+        val fs = state.lineStartFontSize.coerceAtLeast(0.02f)
+        val baseLen = hypot(trm[0].toDouble(), trm[1].toDouble()).toFloat()
+        val ascLen = hypot(trm[2].toDouble(), trm[3].toDouble()).toFloat()
+        val maxTextW = maxOf(mbW, mbH) / baseLen.coerceAtLeast(0.05f)
+        val singleSpacePts = ((0.28f * fs) + state.charSpacing + state.wordSpacing).coerceAtLeast(0f) * state.horizScale
+        val leadShiftPts = if (leadingSpaces > 0 && measuredAdvance > 0.05f) {
+            (leadingSpaces * singleSpacePts).coerceAtMost(measuredAdvance * 0.5f)
+        } else {
+            0f
+        }
+        val rawWidthPts = if (measuredAdvance > 0.01f) {
+            (measuredAdvance - leadShiftPts - trailingSpaces * singleSpacePts)
+                .coerceAtLeast(fs * 0.35f * state.horizScale)
+        } else {
+            estimateTextWidthEm(text, state.activeFont.isMonospace) * fs * state.horizScale
+        }
+        val estTextW = rawWidthPts.coerceIn(fs * 0.30f, maxTextW)
+        val asc = if (ascLen > 1e-4f) fs * 0.90f else 10.8f
+        val desc = if (ascLen > 1e-4f) -fs * 0.25f else -3.0f
+
+        fun toNorm(tx: Float, ty: Float): Pair<Float, Float> {
+            val px = trm[0] * tx + trm[2] * ty + trm[4]
+            val py = trm[1] * tx + trm[3] * ty + trm[5]
+            val u = (px - mediaBox[0]) / mbW
+            val v = (mediaBox[3] - py) / mbH
+            return applyPageRotateNorm(u, v, pageRotate)
+        }
+
+        val (tlX, tlY) = toNorm(leadShiftPts, asc)
+        val (trX, trY) = toNorm(leadShiftPts + estTextW, asc)
+        val (brX, brY) = toNorm(leadShiftPts + estTextW, desc)
+        val (blX, blY) = toNorm(leadShiftPts, desc)
+
         if (out.isNotEmpty() && !out.endsWith("\n")) out.append('\n')
-        out.append(String.format(Locale.US, "[PDF_BOX:%.4f,%.4f,%.4f,%.4f]%s\n", nl, nt, nr, nb, text))
+        out.append(
+            NativeBoundsTagCodec.formatNormalizedQuadLine(
+                tlX = tlX, tlY = tlY,
+                trX = trX, trY = trY,
+                brX = brX, brY = brY,
+                blX = blX, blY = blY,
+                text = text
+            )
+        ).append('\n')
         state.hasLinePos = false
     }
 
     private fun interpretContentStream(
         streamBytes: ByteArray,
         fonts: Map<String, PdfFontCodec>,
-        formXObjects: Map<String, ByteArray>,
+        formXObjects: Map<String, ParsedFormXObject>,
         mediaBox: FloatArray,
+        pageRotate: Int,
         emitBoxes: Boolean,
         out: StringBuilder,
-        depth: Int
+        depth: Int,
+        initialCtm: FloatArray = floatArrayOf(1f, 0f, 0f, 1f, 0f, 0f)
     ) {
         if (depth > 6 || streamBytes.isEmpty()) return
         val src = String(streamBytes, StandardCharsets.ISO_8859_1)
-        val fontStack = ArrayDeque<PdfFontCodec>()
-        val ctmStack = ArrayDeque<FloatArray>()
-        val state = StreamTextState(activeFont = fonts.values.firstOrNull() ?: DEFAULT_FONT_CODEC)
+        val gStateStack = ArrayDeque<GraphicsStateSnapshot>()
+        val state = StreamTextState(
+            activeFont = fonts.values.firstOrNull() ?: DEFAULT_FONT_CODEC,
+            ctm = initialCtm.copyOf()
+        )
         val operands = ArrayList<String>(8)
 
         var i = 0
@@ -686,140 +940,231 @@ internal class PdfStructureTextExtractor(private val source: ZeroCacheReadableSo
                             fonts = fonts,
                             formXObjects = formXObjects,
                             mediaBox = mediaBox,
+                            pageRotate = pageRotate,
                             emitBoxes = emitBoxes,
                             state = state,
                             out = out,
                             depth = depth,
-                            fontStack = fontStack,
-                            ctmStack = ctmStack
+                            gStateStack = gStateStack
                         )
                         operands.clear()
                     }
                 }
             }
         }
-        flushPdfRow(state, mediaBox, emitBoxes, out)
+        flushPdfRow(state, mediaBox, pageRotate, emitBoxes, out)
     }
 
     private fun handleOperator(
         op: String,
         operands: List<String>,
         fonts: Map<String, PdfFontCodec>,
-        formXObjects: Map<String, ByteArray>,
+        formXObjects: Map<String, ParsedFormXObject>,
         mediaBox: FloatArray,
+        pageRotate: Int,
         emitBoxes: Boolean,
         state: StreamTextState,
         out: StringBuilder,
         depth: Int,
-        fontStack: ArrayDeque<PdfFontCodec>,
-        ctmStack: ArrayDeque<FloatArray>
+        gStateStack: ArrayDeque<GraphicsStateSnapshot>
     ) {
         when (op) {
             "q" -> {
-                fontStack.addLast(state.activeFont)
-                ctmStack.addLast(floatArrayOf(state.ctmSx, state.ctmSy, state.ctmTx, state.ctmTy))
+                gStateStack.addLast(
+                    GraphicsStateSnapshot(
+                        font = state.activeFont,
+                        fontSize = state.fontSize,
+                        leading = state.leading,
+                        charSpacing = state.charSpacing,
+                        wordSpacing = state.wordSpacing,
+                        horizScale = state.horizScale,
+                        ctm = state.ctm.copyOf()
+                    )
+                )
             }
             "Q" -> {
-                if (fontStack.isNotEmpty()) state.activeFont = fontStack.removeLast()
-                if (ctmStack.isNotEmpty()) {
-                    val prev = ctmStack.removeLast()
-                    state.ctmSx = prev[0]; state.ctmSy = prev[1]; state.ctmTx = prev[2]; state.ctmTy = prev[3]
+                if (gStateStack.isNotEmpty()) {
+                    val snap = gStateStack.removeLast()
+                    state.activeFont = snap.font
+                    state.fontSize = snap.fontSize
+                    state.leading = snap.leading
+                    state.charSpacing = snap.charSpacing
+                    state.wordSpacing = snap.wordSpacing
+                    state.horizScale = snap.horizScale
+                    state.ctm = snap.ctm
                 }
             }
             "cm" -> if (operands.size >= 6) {
                 val a = operands[operands.size - 6].toFloatOrNull() ?: 1f
+                val b = operands[operands.size - 5].toFloatOrNull() ?: 0f
+                val c = operands[operands.size - 4].toFloatOrNull() ?: 0f
                 val d = operands[operands.size - 3].toFloatOrNull() ?: 1f
                 val e = operands[operands.size - 2].toFloatOrNull() ?: 0f
                 val f = operands[operands.size - 1].toFloatOrNull() ?: 0f
-                state.ctmTx += e * state.ctmSx
-                state.ctmTy += f * state.ctmSy
-                if (abs(a) > 1e-4f) state.ctmSx *= a
-                if (abs(d) > 1e-4f) state.ctmSy *= d
+                state.ctm = mulPdfMatrix(floatArrayOf(a, b, c, d, e, f), state.ctm)
             }
             "BT" -> {
-                flushPdfRow(state, mediaBox, emitBoxes, out)
+                flushPdfRow(state, mediaBox, pageRotate, emitBoxes, out)
                 state.inTextObject = true
-                state.lastTmY = null
-                state.tmX = 0f
-                state.tmY = 0f
+                state.hasLastTm = false
+                state.tm = floatArrayOf(1f, 0f, 0f, 1f, 0f, 0f)
+                state.tlm = floatArrayOf(1f, 0f, 0f, 1f, 0f, 0f)
                 state.hasLinePos = false
             }
             "ET" -> {
-                flushPdfRow(state, mediaBox, emitBoxes, out)
+                flushPdfRow(state, mediaBox, pageRotate, emitBoxes, out)
                 state.inTextObject = false
             }
             "Tf" -> if (operands.size >= 2) {
                 val rawFontName = operands[operands.size - 2].removePrefix("/")
                 fonts[rawFontName]?.let { state.activeFont = it }
-                operands[operands.size - 1].toFloatOrNull()?.takeIf { it > 0.5f }?.let { state.fontSize = it }
+                operands[operands.size - 1].toFloatOrNull()?.takeIf { it > 0.01f }?.let { state.fontSize = it }
+            }
+            "Tc" -> if (operands.isNotEmpty()) {
+                operands.last().toFloatOrNull()?.let { state.charSpacing = it }
+            }
+            "Tw" -> if (operands.isNotEmpty()) {
+                operands.last().toFloatOrNull()?.let { state.wordSpacing = it }
+            }
+            "Tz" -> if (operands.isNotEmpty()) {
+                operands.last().toFloatOrNull()?.let { state.horizScale = (it / 100f).coerceIn(0.1f, 5.0f) }
+            }
+            "TL" -> if (operands.isNotEmpty()) {
+                operands.last().toFloatOrNull()?.let { state.leading = it }
             }
             "T*" -> if (state.inTextObject) {
-                flushPdfRow(state, mediaBox, emitBoxes, out)
-                state.tmY -= state.fontSize * 1.2f
+                flushPdfRow(state, mediaBox, pageRotate, emitBoxes, out)
+                val dy = if (abs(state.leading) > 0.01f) -state.leading else -state.fontSize * 1.2f
+                state.tlm = mulPdfMatrix(floatArrayOf(1f, 0f, 0f, 1f, 0f, dy), state.tlm)
+                state.tm = state.tlm.copyOf()
             }
             "Td", "TD" -> if (state.inTextObject && operands.size >= 2) {
                 val dx = operands[operands.size - 2].toFloatOrNull() ?: 0f
                 val dy = operands[operands.size - 1].toFloatOrNull() ?: 0f
-                state.tmX += dx
-                state.tmY += dy
+                if (op == "TD") state.leading = -dy
+                val nextTlm = mulPdfMatrix(floatArrayOf(1f, 0f, 0f, 1f, dx, dy), state.tlm)
                 if (abs(dy) > 1.2f) {
-                    flushPdfRow(state, mediaBox, emitBoxes, out)
-                } else if (dx > 1.2f && state.rowBuf.isNotEmpty() && !state.rowBuf.endsWith(" ")) {
-                    state.rowBuf.append(' ')
+                    flushPdfRow(state, mediaBox, pageRotate, emitBoxes, out)
+                } else if (state.hasLinePos) {
+                    val uLen = hypot(state.tlm[0].toDouble(), state.tlm[1].toDouble()).toFloat().coerceAtLeast(1e-4f)
+                    val ux = state.tlm[0] / uLen
+                    val uy = state.tlm[1] / uLen
+                    val effFs = (state.fontSize * uLen).coerceAtLeast(1f)
+                    val gapUser = (nextTlm[4] - state.tm[4]) * ux + (nextTlm[5] - state.tm[5]) * uy
+                    if (gapUser < -effFs * 0.5f || gapUser > effFs * 1.8f) {
+                        flushPdfRow(state, mediaBox, pageRotate, emitBoxes, out)
+                    } else {
+                        if (gapUser > effFs * 0.16f && state.rowBuf.isNotEmpty() && !state.rowBuf.endsWith(" ")) {
+                            state.rowBuf.append(' ')
+                        }
+                        if (gapUser > 0f) {
+                            state.rowAdvancePts += gapUser / uLen
+                        }
+                    }
                 }
+                state.tlm = nextTlm
+                state.tm = nextTlm.copyOf()
             }
             "Tm" -> if (state.inTextObject && operands.size >= 6) {
-                val newX = operands[operands.size - 2].toFloatOrNull()
-                val newY = operands[operands.size - 1].toFloatOrNull()
-                if (newX != null) state.tmX = newX
-                if (newY != null) {
-                    if (state.lastTmY != null && abs(newY - state.lastTmY!!) > 2.0f) {
-                        flushPdfRow(state, mediaBox, emitBoxes, out)
-                    } else if (state.lastTmY != null && state.rowBuf.isNotEmpty() && !state.rowBuf.endsWith(" ")) {
-                        state.rowBuf.append(' ')
+                val a = operands[operands.size - 6].toFloatOrNull() ?: 1f
+                val b = operands[operands.size - 5].toFloatOrNull() ?: 0f
+                val c = operands[operands.size - 4].toFloatOrNull() ?: 0f
+                val d = operands[operands.size - 3].toFloatOrNull() ?: 1f
+                val newX = operands[operands.size - 2].toFloatOrNull() ?: 0f
+                val newY = operands[operands.size - 1].toFloatOrNull() ?: 0f
+                val newAngleDeg = (atan2(b.toDouble(), a.toDouble()) * 180.0 / PI).toFloat()
+                val uLen = hypot(a.toDouble(), b.toDouble()).toFloat().coerceAtLeast(1e-4f)
+                val vLen = hypot(c.toDouble(), d.toDouble()).toFloat().coerceAtLeast(1e-4f)
+                if (state.hasLastTm) {
+                    val ddx = newX - state.lastTmE
+                    val ddy = newY - state.lastTmF
+                    val perp = ddx * state.lastTmVx + ddy * state.lastTmVy
+                    val prevULen = hypot(state.tm[0].toDouble(), state.tm[1].toDouble()).toFloat().coerceAtLeast(1e-4f)
+                    val effFs = (state.fontSize * prevULen).coerceAtLeast(1f)
+                    val gapFromPen = (newX - state.tm[4]) * state.lastTmUx + (newY - state.tm[5]) * state.lastTmUy
+                    var angleDiff = abs(newAngleDeg - state.lastTmAngleDeg) % 360f
+                    if (angleDiff > 180f) angleDiff = 360f - angleDiff
+                    if (angleDiff > 2.0f || abs(perp) > 2.0f || gapFromPen < -effFs * 0.5f || gapFromPen > effFs * 1.8f) {
+                        flushPdfRow(state, mediaBox, pageRotate, emitBoxes, out)
+                    } else {
+                        if (gapFromPen > effFs * 0.16f && state.rowBuf.isNotEmpty() && !state.rowBuf.endsWith(" ")) {
+                            state.rowBuf.append(' ')
+                        }
+                        if (state.hasLinePos && gapFromPen > 0f) {
+                            state.rowAdvancePts += gapFromPen / prevULen
+                        }
                     }
-                    state.tmY = newY
-                    state.lastTmY = newY
                 }
+                state.tm = floatArrayOf(a, b, c, d, newX, newY)
+                state.tlm = state.tm.copyOf()
+                state.lastTmE = newX
+                state.lastTmF = newY
+                state.lastTmUx = a / uLen
+                state.lastTmUy = b / uLen
+                state.lastTmVx = c / vLen
+                state.lastTmVy = d / vLen
+                state.lastTmAngleDeg = newAngleDeg
+                state.hasLastTm = true
             }
             "Tj" -> if (operands.isNotEmpty()) {
-                if (!state.hasLinePos) {
-                    state.lineStartX = state.tmX
-                    state.lineStartY = state.tmY
-                    state.hasLinePos = true
+                val (decoded, advEm) = decodeStringTokenWithAdvance(operands.last(), state.activeFont)
+                if (decoded.isNotEmpty()) {
+                    captureLineStart(state)
+                    state.rowBuf.append(decoded)
+                    val advPts = computeTextAdvancePts(decoded, advEm, state)
+                    state.rowAdvancePts += advPts
+                    advanceTmAlongBaseline(state, advPts)
                 }
-                appendDecodedStringToken(operands.last(), state.activeFont, state.rowBuf)
             }
             "'", "\"" -> if (operands.isNotEmpty()) {
-                flushPdfRow(state, mediaBox, emitBoxes, out)
-                state.lineStartX = state.tmX
-                state.lineStartY = state.tmY
-                state.hasLinePos = true
-                appendDecodedStringToken(operands.last(), state.activeFont, state.rowBuf)
+                if (op == "\"" && operands.size >= 3) {
+                    operands[operands.size - 3].toFloatOrNull()?.let { state.wordSpacing = it }
+                    operands[operands.size - 2].toFloatOrNull()?.let { state.charSpacing = it }
+                }
+                flushPdfRow(state, mediaBox, pageRotate, emitBoxes, out)
+                val dy = if (abs(state.leading) > 0.01f) -state.leading else -state.fontSize * 1.2f
+                state.tlm = mulPdfMatrix(floatArrayOf(1f, 0f, 0f, 1f, 0f, dy), state.tlm)
+                state.tm = state.tlm.copyOf()
+                val (decoded, advEm) = decodeStringTokenWithAdvance(operands.last(), state.activeFont)
+                if (decoded.isNotEmpty()) {
+                    captureLineStart(state)
+                    state.rowBuf.append(decoded)
+                    val advPts = computeTextAdvancePts(decoded, advEm, state)
+                    state.rowAdvancePts += advPts
+                    advanceTmAlongBaseline(state, advPts)
+                }
             }
             "TJ" -> if (operands.isNotEmpty()) {
                 val arr = operands.last()
                 if (arr.startsWith("[") && arr.endsWith("]")) {
-                    if (!state.hasLinePos) {
-                        state.lineStartX = state.tmX
-                        state.lineStartY = state.tmY
-                        state.hasLinePos = true
-                    }
-                    decodeTjArray(arr.substring(1, arr.length - 1), state.activeFont, state.rowBuf)
+                    decodeTjArray(arr.substring(1, arr.length - 1), state, mediaBox, pageRotate, emitBoxes, out)
                 }
             }
             "Do" -> if (operands.isNotEmpty()) {
                 val xName = operands.last().removePrefix("/")
-                val formStream = formXObjects[xName]
-                if (formStream != null) {
-                    flushPdfRow(state, mediaBox, emitBoxes, out)
-                    interpretContentStream(formStream, fonts, formXObjects, mediaBox, emitBoxes, out, depth + 1)
+                val formObj = formXObjects[xName]
+                if (formObj != null) {
+                    flushPdfRow(state, mediaBox, pageRotate, emitBoxes, out)
+                    val formCtm = mulPdfMatrix(formObj.matrix, state.ctm)
+                    val mergedFonts = if (formObj.fonts.isEmpty()) fonts else fonts + formObj.fonts
+                    val mergedForms = if (formObj.childForms.isEmpty()) formXObjects else formXObjects + formObj.childForms
+                    interpretContentStream(
+                        formObj.stream, mergedFonts, mergedForms, mediaBox, pageRotate, emitBoxes, out, depth + 1,
+                        initialCtm = formCtm
+                    )
                 }
             }
         }
     }
 
-    private fun decodeTjArray(inner: String, font: PdfFontCodec, out: StringBuilder) {
+    private fun decodeTjArray(
+        inner: String,
+        state: StreamTextState,
+        mediaBox: FloatArray,
+        pageRotate: Int,
+        emitBoxes: Boolean,
+        out: StringBuilder
+    ) {
         var i = 0
         val len = inner.length
         while (i < len) {
@@ -828,34 +1173,59 @@ internal class PdfStructureTextExtractor(private val source: ZeroCacheReadableSo
                 ch.isWhitespace() -> i++
                 ch == '(' -> {
                     val (lit, nextPos) = readLiteralStringToken(inner, i)
-                    appendDecodedStringToken(lit, font, out)
+                    val (decoded, advEm) = decodeStringTokenWithAdvance(lit, state.activeFont)
+                    if (decoded.isNotEmpty()) {
+                        captureLineStart(state)
+                        state.rowBuf.append(decoded)
+                        val advPts = computeTextAdvancePts(decoded, advEm, state)
+                        state.rowAdvancePts += advPts
+                        advanceTmAlongBaseline(state, advPts)
+                    }
                     i = nextPos
                 }
                 ch == '<' -> {
                     val gt = inner.indexOf('>', i + 1)
                     if (gt < 0) break
-                    appendDecodedStringToken(inner.substring(i, gt + 1), font, out)
+                    val (decoded, advEm) = decodeStringTokenWithAdvance(inner.substring(i, gt + 1), state.activeFont)
+                    if (decoded.isNotEmpty()) {
+                        captureLineStart(state)
+                        state.rowBuf.append(decoded)
+                        val advPts = computeTextAdvancePts(decoded, advEm, state)
+                        state.rowAdvancePts += advPts
+                        advanceTmAlongBaseline(state, advPts)
+                    }
                     i = gt + 1
                 }
                 else -> {
                     val start = i
                     while (i < len && !isPdfDelimiterOrSpace(inner[i])) i++
                     val kern = inner.substring(start, i).toFloatOrNull() ?: 0f
-                    if (kern < -120f && out.isNotEmpty() && !out.endsWith(" ") && !out.endsWith("\n")) {
-                        out.append(' ')
+                    val deltaPts = (-kern / 1000f) * state.fontSize * state.horizScale
+                    if (deltaPts > state.fontSize * 2.2f * state.horizScale && state.rowBuf.isNotEmpty()) {
+                        flushPdfRow(state, mediaBox, pageRotate, emitBoxes, out)
+                        advanceTmAlongBaseline(state, deltaPts)
+                    } else {
+                        if (kern < -120f && state.rowBuf.isNotEmpty() && !state.rowBuf.endsWith(" ") && !state.rowBuf.endsWith("\n")) {
+                            state.rowBuf.append(' ')
+                        }
+                        if (state.hasLinePos) {
+                            state.rowAdvancePts = (state.rowAdvancePts + deltaPts).coerceAtLeast(0f)
+                        }
+                        advanceTmAlongBaseline(state, deltaPts)
                     }
                 }
             }
         }
     }
 
-    private fun appendDecodedStringToken(token: String, font: PdfFontCodec, out: StringBuilder) {
+    private fun decodeStringTokenWithAdvance(token: String, font: PdfFontCodec): Pair<String, Float> {
         if (token.startsWith("(") && token.endsWith(")") && token.length >= 2) {
             val rawBytes = unescapePdfLiteralToBytes(token.substring(1, token.length - 1))
-            out.append(font.decodeLiteralBytes(rawBytes))
+            return font.decodeLiteralWithAdvance(rawBytes)
         } else if (token.startsWith("<") && token.endsWith(">") && token.length >= 2) {
-            out.append(font.decodeHexString(token.substring(1, token.length - 1)))
+            return font.decodeHexWithAdvance(token.substring(1, token.length - 1))
         }
+        return "" to 0f
     }
 
     private fun unescapePdfLiteralToBytes(inner: String): ByteArray {
@@ -1188,6 +1558,16 @@ internal class PdfStructureTextExtractor(private val source: ZeroCacheReadableSo
         val idx = parentDict.indexOf(key)
         if (idx < 0) return null
         val after = parentDict.substring(idx + key.length).trimStart()
+        return resolveBracketArrayFromTail(after)
+    }
+
+    private fun extractBracketArrayAfterRegexKey(parentDict: String, keyRegex: Regex): String? {
+        val m = keyRegex.find(parentDict) ?: return null
+        val after = parentDict.substring(m.range.last + 1).trimStart()
+        return resolveBracketArrayFromTail(after)
+    }
+
+    private fun resolveBracketArrayFromTail(after: String): String? {
         if (after.startsWith("[")) {
             return readArrayToken(after, 0).first.removeSurrounding("[", "]")
         }
@@ -1249,7 +1629,65 @@ internal class PdfStructureTextExtractor(private val source: ZeroCacheReadableSo
         private val INDIRECT_REF_EXACT_REGEX = Regex("^(\\d+)\\s+(\\d+)\\s+R$")
         private val RESOURCE_ENTRY_REF_REGEX = Regex("/([^\\s/<>\\[\\]()]+)\\s+(\\d+)\\s+\\d+\\s+R")
         private val TO_UNICODE_REF_REGEX = Regex("/ToUnicode\\s+(\\d+)\\s+\\d+\\s+R")
+        private val BASE_FONT_NAME_REGEX = Regex("/BaseFont\\s*/([^\\s/<>\\[\\]()]+)")
+        private val FIRST_CHAR_REGEX = Regex("/FirstChar\\s+(\\d+)")
+        private val CID_DW_REGEX = Regex("/DW\\s+(\\d+(?:\\.\\d+)?)")
+        private val CID_W_KEY_REGEX = Regex("/W(?=[\\s\\[])")
+        private val PAGE_ROTATE_REGEX = Regex("/Rotate\\s+(-?\\d+)")
         private val DIFF_TOKEN_REGEX = Regex("/[^\\s/<>\\[\\]()]+|-?\\d+")
+
+        private fun isMonospaceFontName(name: String): Boolean {
+            if (name.isEmpty()) return false
+            val low = name.lowercase(java.util.Locale.ROOT)
+            return low.contains("courier") ||
+                low.contains("mono") ||
+                low.contains("consolas") ||
+                low.contains("menlo") ||
+                low.contains("inconsolata") ||
+                low.contains("fixed") ||
+                low.contains("typewriter")
+        }
+
+        internal fun isWideCjkCodePoint(cp: Int): Boolean =
+            cp in 0x1100..0x115F ||
+                cp in 0x2E80..0x303E ||
+                cp in 0x3041..0x33FF ||
+                cp in 0x3400..0x4DBF ||
+                cp in 0x4E00..0x9FFF ||
+                cp in 0xA000..0xA4CF ||
+                cp in 0xAC00..0xD7AF ||
+                cp in 0xF900..0xFAFF ||
+                cp in 0xFE10..0xFE6F ||
+                cp in 0xFF01..0xFF60 ||
+                cp in 0xFFE0..0xFFE6 ||
+                cp in 0x20000..0x2FA1F
+
+        internal fun estimateTextWidthEm(text: String, isMonospace: Boolean): Float {
+            var widthUnits = 0f
+            var i = 0
+            while (i < text.length) {
+                val cp = text.codePointAt(i)
+                val step = Character.charCount(cp)
+                widthUnits += when {
+                    isWideCjkCodePoint(cp) -> 1.0f
+                    isMonospace -> 0.60f
+                    step == 1 -> {
+                        val ch = text[i]
+                        when {
+                            ch == ' ' -> 0.28f
+                            ch in "ilI1|!.,;:'`jftr()" -> 0.30f
+                            ch in "mwMW@%#ШЩЖЮЫФшщжюыф" -> 0.80f
+                            ch.isUpperCase() -> 0.65f
+                            ch.isDigit() -> 0.56f
+                            else -> 0.52f
+                        }
+                    }
+                    else -> 0.85f
+                }
+                i += step
+            }
+            return widthUnits
+        }
 
         private val DEFAULT_FONT_CODEC = PdfFontCodec(
             cmap = emptyMap(),

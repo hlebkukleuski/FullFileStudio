@@ -107,6 +107,145 @@
     syncMenuState();
   }
 
+  function initScrollspy() {
+    const menu = document.querySelector(".site-menu[data-scrollspy]");
+    if (!menu) return;
+
+    const items = Array.from(menu.querySelectorAll('a[href^="#"]'))
+      .map((link) => {
+        const id = (link.getAttribute("href") || "").slice(1);
+        const section = id ? document.getElementById(id) : null;
+        return section ? { link, section } : null;
+      })
+      .filter(Boolean);
+
+    if (items.length === 0) return;
+
+    const supportsScrollTargetGroup =
+      typeof CSS !== "undefined" &&
+      typeof CSS.supports === "function" &&
+      CSS.supports("scroll-target-group: auto");
+
+    if (supportsScrollTargetGroup) {
+      const headerEl = document.querySelector(".site-header");
+      let ariaRafId = 0;
+      let trailingRafId = 0;
+      const isMenuHiddenPopover = () =>
+        Boolean(
+          headerEl &&
+          !headerEl.classList.contains("is-wide") &&
+          menu.hasAttribute("popover") &&
+          !menu.matches(":popover-open")
+        );
+      const isNearBottom = () =>
+        window.scrollY > 0 &&
+        window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 4;
+      const syncNativeScrollspy = () => {
+        // Chromium drops :target-current while a closed popover menu is display:none;
+        // skip fallback tagging until the popover opens and re-sync on toggle.
+        if (isMenuHiddenPopover()) return;
+        const nearBottom = isNearBottom();
+        const nativeCurrent = menu.querySelector("a:target-current");
+        const firstLink = items[0].link;
+        const lastLink = items[items.length - 1].link;
+        const forceBottom = nearBottom && nativeCurrent !== lastLink;
+        const forceTopFallback = !forceBottom && nativeCurrent === null;
+        const currentLink = forceBottom ? lastLink : (nativeCurrent || firstLink);
+
+        if (forceBottom) {
+          menu.setAttribute("data-scrollspy-bottom", "true");
+        } else {
+          menu.removeAttribute("data-scrollspy-bottom");
+        }
+        items.forEach(({ link }) => {
+          const isFallback = (forceBottom && link === lastLink) || (forceTopFallback && link === firstLink);
+          link.classList.toggle("target-current", isFallback);
+          link.setAttribute("aria-current", link === currentLink ? "true" : "false");
+        });
+      };
+      const scheduleNativeSync = () => {
+        // Immediately release bottom override when scrolling upward so the last tab never sticks.
+        if (menu.hasAttribute("data-scrollspy-bottom") && !isNearBottom()) {
+          menu.removeAttribute("data-scrollspy-bottom");
+          items[items.length - 1].link.classList.remove("target-current");
+        }
+        // Throttle (never cancel) per-frame updates during continuous scrolling so state stays live.
+        if (ariaRafId) return;
+        ariaRafId = window.requestAnimationFrame(() => {
+          ariaRafId = 0;
+          syncNativeScrollspy();
+        });
+      };
+      const scheduleTrailingSync = () => {
+        if (trailingRafId) window.cancelAnimationFrame(trailingRafId);
+        // Double-rAF once on scrollend/resize/hashchange/toggle to catch Chromium's post-scroll :target-current update.
+        trailingRafId = window.requestAnimationFrame(() => {
+          trailingRafId = window.requestAnimationFrame(() => {
+            trailingRafId = 0;
+            syncNativeScrollspy();
+          });
+        });
+      };
+
+      scheduleTrailingSync();
+      menu.addEventListener("toggle", scheduleTrailingSync);
+      document.addEventListener("scrollend", scheduleTrailingSync, { passive: true });
+      window.addEventListener("scrollend", scheduleTrailingSync, { passive: true });
+      window.addEventListener("scroll", scheduleNativeSync, { passive: true });
+      window.addEventListener("resize", scheduleTrailingSync, { passive: true });
+      window.addEventListener("hashchange", scheduleTrailingSync);
+      return;
+    }
+
+    const header = document.querySelector(".site-header");
+    let rafId = 0;
+
+    function updateFallback() {
+      rafId = 0;
+      const headerHeight = header ? header.offsetHeight : 64;
+      const activationLine = headerHeight + Math.min(window.innerHeight * 0.25, 160);
+      const nearBottom =
+        window.scrollY > 0 &&
+        window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 4;
+      let activeIndex = 0;
+
+      if (nearBottom) {
+        activeIndex = items.length - 1;
+      } else {
+        for (let i = 0; i < items.length; i += 1) {
+          if (items[i].section.getBoundingClientRect().top <= activationLine) {
+            activeIndex = i;
+          } else {
+            break;
+          }
+        }
+      }
+
+      items.forEach(({ link }, idx) => {
+        const isActive = idx === activeIndex;
+        link.classList.toggle("target-current", isActive);
+        link.setAttribute("aria-current", isActive ? "true" : "false");
+      });
+    }
+
+    function scheduleUpdate() {
+      if (!rafId) rafId = window.requestAnimationFrame(updateFallback);
+    }
+
+    if ("IntersectionObserver" in window) {
+      const observer = new IntersectionObserver(scheduleUpdate, {
+        rootMargin: "-15% 0px -60% 0px",
+        threshold: 0
+      });
+      items.forEach(({ section }) => observer.observe(section));
+    }
+
+    window.addEventListener("scroll", scheduleUpdate, { passive: true });
+    window.addEventListener("resize", scheduleUpdate, { passive: true });
+    window.addEventListener("hashchange", scheduleUpdate);
+    updateFallback();
+  }
+
   function initTabs() {
     const tabGroups = document.querySelectorAll("[data-tabs]");
     for (const root of tabGroups) {
@@ -208,19 +347,25 @@
       cards.forEach((card) => {
         const cardTitle = card.querySelector("h3")?.textContent.toLowerCase() || "";
         const cardTags = Array.from(card.querySelectorAll(".ext-chip"));
-        let cardHasMatch = cardTitle.includes(query);
+        const titleMatched = cardTitle.includes(query);
+        let cardHasMatch = titleMatched;
+        let chipHits = 0;
 
         cardTags.forEach((chip) => {
           const text = chip.textContent.toLowerCase();
           const keywords = (chip.getAttribute("data-keywords") || "").toLowerCase();
           const hit = text.includes(query) || keywords.includes(query);
           chip.classList.toggle("is-match", hit);
-          chip.classList.toggle("is-dim", !hit);
+          chip.classList.toggle("is-dim", !hit && !titleMatched);
           if (hit) {
             cardHasMatch = true;
+            chipHits += 1;
             matches += 1;
           }
         });
+        if (titleMatched && chipHits === 0) {
+          matches += cardTags.length;
+        }
 
         card.hidden = !cardHasMatch;
       });
@@ -613,6 +758,7 @@
         .then(renderSponsors)
         .catch(() => {
           empty.textContent = "The sponsor wall is temporarily unavailable.";
+          list.replaceChildren(empty);
         });
     }
 
@@ -669,6 +815,7 @@
 
   document.addEventListener("DOMContentLoaded", () => {
     initNavbar();
+    initScrollspy();
     initTabs();
     initFormatFilter();
     initReleaseVerification();

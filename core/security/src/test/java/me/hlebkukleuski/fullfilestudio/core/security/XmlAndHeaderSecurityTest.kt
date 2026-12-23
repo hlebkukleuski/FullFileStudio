@@ -295,4 +295,182 @@ class XmlAndHeaderSecurityTest {
         val lfhReport = MaliciousHeaderSanitizer.inspect(ByteBuffer.wrap(truncatedCdZip), DetectedFormat.DOCX)
         assertFalse("LFH streaming fallback must still catch XXE when ZIP Central Directory is missing", lfhReport.isSafe)
     }
+
+    @Test
+    fun stage2SanitizerBlocksSpoofedEocdCommentUtf8BomAndLeadingCommentXxe() {
+        // SEC-4 (a): Spoofed EOCD embedded inside a ZIP comment with cdOffset=0, cdSize=46 must NOT bypass scan
+        val realZip = ByteArrayOutputStream().also { baos ->
+            ZipOutputStream(baos).use { zos ->
+                zos.putNextEntry(ZipEntry("word/document.xml"))
+                zos.write("<!DOCTYPE doc [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><doc>&xxe;</doc>".toByteArray(StandardCharsets.UTF_8))
+                zos.closeEntry()
+            }
+        }.toByteArray()
+        // Append a spoofed 22-byte EOCD inside the real ZIP comment (updating real EOCD commentLen = 22)
+        val fakeEocd = ByteArray(22).also { b ->
+            b[0] = 0x50; b[1] = 0x4B; b[2] = 0x05; b[3] = 0x06
+            b[12] = 46; b[16] = 0 // cdSize=46, cdOffset=0 (invalid PK\x01\x02 at 0), commentLen=0
+        }
+        val spoofedBytes = realZip.copyOf(realZip.size + fakeEocd.size)
+        // Patch real EOCD commentLen (last 2 bytes of realZip) to 22 so real ZIP remains valid
+        spoofedBytes[realZip.size - 2] = 22
+        spoofedBytes[realZip.size - 1] = 0
+        System.arraycopy(fakeEocd, 0, spoofedBytes, realZip.size, fakeEocd.size)
+        val spoofFile = tempFolder.newFile("spoofed_eocd.docx").apply { writeBytes(spoofedBytes) }
+        ParcelFileDescriptor.open(spoofFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+            val hdr = ByteBuffer.wrap(spoofedBytes.copyOfRange(0, minOf(4096, spoofedBytes.size)))
+            val rep = MaliciousHeaderSanitizer.inspectDescriptor(pfd.fileDescriptor, hdr, DetectedFormat.DOCX)
+            assertFalse("Spoofed EOCD in ZIP comment must not bypass XXE detection", rep.isSafe)
+        }
+
+        // SEC-4 (b): UTF-8 BOM + > 1 KB leading XML comment before XXE in .dae / PLAINTEXT
+        val bomCommentXxe = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()) +
+            ("<!-- " + "pad".repeat(400) + " --><!DOCTYPE COLLADA [<!ENTITY leak SYSTEM \"file:///etc/passwd\">]><COLLADA>&leak;</COLLADA>")
+                .toByteArray(StandardCharsets.UTF_8)
+        val daeFile = tempFolder.newFile("bom_comment.dae").apply { writeBytes(bomCommentXxe) }
+        ParcelFileDescriptor.open(daeFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+            val hdr = ByteBuffer.wrap(bomCommentXxe.copyOfRange(0, minOf(4096, bomCommentXxe.size)))
+            val rep = MaliciousHeaderSanitizer.inspectDescriptor(pfd.fileDescriptor, hdr, DetectedFormat.UNKNOWN)
+            assertFalse("UTF-8 BOM + long leading comment XXE must be caught by inspectDescriptor", rep.isSafe)
+        }
+    }
+
+    @Test
+    fun headerSanitizerBlocksDisguisedNonXmlNamedZipEntryAndPreambleSfxZipXxe() {
+        // 1. Disguised .bin entry with matching CD & LFH name containing XML XXE payload
+        val disguisedZip = ByteArrayOutputStream().also { baos ->
+            ZipOutputStream(baos).use { zos ->
+                zos.putNextEntry(ZipEntry("data/payload.bin"))
+                zos.write("<?xml version=\"1.0\"?><!DOCTYPE x [<!ENTITY steal SYSTEM \"file:///etc/passwd\">]><x>&steal;</x>".toByteArray(StandardCharsets.UTF_8))
+                zos.closeEntry()
+            }
+        }.toByteArray()
+        val disguisedFile = tempFolder.newFile("disguised_bin_xxe.zip").apply { writeBytes(disguisedZip) }
+        ParcelFileDescriptor.open(disguisedFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+            val hdr = ByteBuffer.wrap(disguisedZip.copyOfRange(0, minOf(4096, disguisedZip.size)))
+            val rep = MaliciousHeaderSanitizer.inspectDescriptor(pfd.fileDescriptor, hdr, DetectedFormat.ZIP)
+            assertFalse("Disguised .bin XML entry with XXE must be blocked in CD scan", rep.isSafe)
+        }
+
+        // 2. Benign binary .bin entry in ZIP must remain allowed
+        val benignZip = ByteArrayOutputStream().also { baos ->
+            ZipOutputStream(baos).use { zos ->
+                zos.putNextEntry(ZipEntry("assets/image.bin"))
+                zos.write(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01, 0x02))
+                zos.closeEntry()
+            }
+        }.toByteArray()
+        val benignFile = tempFolder.newFile("benign_bin.zip").apply { writeBytes(benignZip) }
+        ParcelFileDescriptor.open(benignFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+            val hdr = ByteBuffer.wrap(benignZip.copyOfRange(0, minOf(4096, benignZip.size)))
+            val rep = MaliciousHeaderSanitizer.inspectDescriptor(pfd.fileDescriptor, hdr, DetectedFormat.ZIP)
+            assertTrue("Benign binary .bin entry in ZIP must remain allowed", rep.isSafe)
+        }
+
+        // 3. Prepended-preamble (SFX) ZIP containing XXE in word/document.xml
+        val innerZip = ByteArrayOutputStream().also { baos ->
+            ZipOutputStream(baos).use { zos ->
+                zos.putNextEntry(ZipEntry("word/document.xml"))
+                zos.write("<!DOCTYPE doc [<!ENTITY pwn SYSTEM \"file:///etc/passwd\">]><doc>&pwn;</doc>".toByteArray(StandardCharsets.UTF_8))
+                zos.closeEntry()
+            }
+        }.toByteArray()
+        val sfxZip = "PREAMBLE_STUB_BYTES_12345".toByteArray(StandardCharsets.US_ASCII) + innerZip
+        val sfxFile = tempFolder.newFile("sfx_xxe.docx").apply { writeBytes(sfxZip) }
+        ParcelFileDescriptor.open(sfxFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+            val hdr = ByteBuffer.wrap(sfxZip.copyOfRange(0, minOf(4096, sfxZip.size)))
+            val rep = MaliciousHeaderSanitizer.inspectDescriptor(pfd.fileDescriptor, hdr, DetectedFormat.DOCX)
+            assertFalse("Prepended-preamble SFX ZIP containing XXE must be blocked", rep.isSafe)
+        }
+
+        // 4. Disguised .bin entry padded with 600 leading spaces (> 512-byte peek window) before XXE must be blocked
+        val paddedDisguisedZip = ByteArrayOutputStream().also { baos ->
+            ZipOutputStream(baos).use { zos ->
+                zos.putNextEntry(ZipEntry("data/padded.bin"))
+                zos.write((" ".repeat(600) + "<!DOCTYPE x [<!ENTITY steal SYSTEM \"file:///etc/passwd\">]><x>&steal;</x>").toByteArray(StandardCharsets.UTF_8))
+                zos.closeEntry()
+            }
+        }.toByteArray()
+        val paddedFile = tempFolder.newFile("padded_disguised_xxe.zip").apply { writeBytes(paddedDisguisedZip) }
+        ParcelFileDescriptor.open(paddedFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+            val hdr = ByteBuffer.wrap(paddedDisguisedZip.copyOfRange(0, minOf(4096, paddedDisguisedZip.size)))
+            val rep = MaliciousHeaderSanitizer.inspectDescriptor(pfd.fileDescriptor, hdr, DetectedFormat.ZIP)
+            assertFalse("Whitespace-padded (>512B) disguised .bin XXE entry must be blocked", rep.isSafe)
+        }
+
+        // 5. Prepended-preamble SFX ZIP with a hidden LFH entry omitted from Central Directory must be caught via effectiveBaseOffset stream cross-check
+        val hiddenLfhBytes = ByteArrayOutputStream().also { baos ->
+            ZipOutputStream(baos).use { zos ->
+                zos.putNextEntry(ZipEntry("hidden.xml"))
+                zos.write("<!DOCTYPE h [<!ENTITY pwn SYSTEM \"file:///etc/passwd\">]><h>&pwn;</h>".toByteArray(StandardCharsets.UTF_8))
+                zos.closeEntry()
+            }
+        }.toByteArray()
+        // Extract just the LFH+data portion (before CD PK\x01\x02) of hiddenLfhBytes
+        var hiddenCdPos = -1
+        for (i in 0 until hiddenLfhBytes.size - 4) {
+            if (hiddenLfhBytes[i] == 0x50.toByte() && hiddenLfhBytes[i + 1] == 0x4B.toByte() &&
+                hiddenLfhBytes[i + 2] == 0x01.toByte() && hiddenLfhBytes[i + 3] == 0x02.toByte()
+            ) {
+                hiddenCdPos = i
+                break
+            }
+        }
+        assertTrue(hiddenCdPos > 0)
+        val hiddenLocalOnly = hiddenLfhBytes.copyOfRange(0, hiddenCdPos)
+        val benignInnerZip = ByteArrayOutputStream().also { baos ->
+            ZipOutputStream(baos).use { zos ->
+                zos.putNextEntry(ZipEntry("ok.txt"))
+                zos.write("hello".toByteArray(StandardCharsets.UTF_8))
+                zos.closeEntry()
+            }
+        }.toByteArray()
+        // Patch benignInnerZip's CD localHeaderOff and EOCD cdOffset by +hiddenLocalOnly.size so the ZIP's
+        // base starts at hiddenLocalOnly (after SFX_STUB_HEADER), leaving hiddenLocalOnly omitted from CD!
+        var bCdPos = -1
+        var bEocdPos = -1
+        for (i in 0 until benignInnerZip.size - 4) {
+            if (bCdPos < 0 && benignInnerZip[i] == 0x50.toByte() && benignInnerZip[i + 1] == 0x4B.toByte() &&
+                benignInnerZip[i + 2] == 0x01.toByte() && benignInnerZip[i + 3] == 0x02.toByte()
+            ) bCdPos = i
+            if (benignInnerZip[i] == 0x50.toByte() && benignInnerZip[i + 1] == 0x4B.toByte() &&
+                benignInnerZip[i + 2] == 0x05.toByte() && benignInnerZip[i + 3] == 0x06.toByte()
+            ) bEocdPos = i
+        }
+        assertTrue(bCdPos > 0 && bEocdPos > bCdPos)
+        val patchedBenign = benignInnerZip.copyOf()
+        val pbb = ByteBuffer.wrap(patchedBenign).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        pbb.putInt(bCdPos + 42, pbb.getInt(bCdPos + 42) + hiddenLocalOnly.size)
+        pbb.putInt(bEocdPos + 16, pbb.getInt(bEocdPos + 16) + hiddenLocalOnly.size)
+        val sfxHiddenZip = "SFX_STUB_HEADER".toByteArray(StandardCharsets.US_ASCII) + hiddenLocalOnly + patchedBenign
+        val sfxHiddenFile = tempFolder.newFile("sfx_hidden_lfh.zip").apply { writeBytes(sfxHiddenZip) }
+        ParcelFileDescriptor.open(sfxHiddenFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+            val hdr = ByteBuffer.wrap(sfxHiddenZip.copyOfRange(0, minOf(4096, sfxHiddenZip.size)))
+            val rep = MaliciousHeaderSanitizer.inspectDescriptor(pfd.fileDescriptor, hdr, DetectedFormat.ZIP)
+            assertFalse("SFX ZIP with hidden LFH entry omitted from CD must be blocked", rep.isSafe)
+        }
+    }
+
+    @Test
+    fun gzipXmlSanitizerAllowsCleanPayloadAndBlocksXxeBeforeRoot() {
+        val cleanXml = ("<?xml version=\"1.0\"?><root>" + "ok ".repeat(10_000) + "</root>")
+            .toByteArray(StandardCharsets.UTF_8)
+        val cleanGz = tempFolder.newFile("clean.xml.gz")
+        java.util.zip.GZIPOutputStream(FileOutputStream(cleanGz)).use { it.write(cleanXml) }
+        ParcelFileDescriptor.open(cleanGz, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+            val hdr = ByteBuffer.wrap(cleanGz.inputStream().use { it.readNBytes(4096) })
+            val rep = MaliciousHeaderSanitizer.inspectDescriptor(pfd.fileDescriptor, hdr, DetectedFormat.UNKNOWN)
+            assertTrue("Clean gzipped XML must pass", rep.isSafe)
+        }
+
+        val evilXml = """<?xml version="1.0"?><!DOCTYPE root [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><root>&xxe;</root>"""
+            .toByteArray(StandardCharsets.UTF_8)
+        val evilGz = tempFolder.newFile("evil.xml.gz")
+        java.util.zip.GZIPOutputStream(FileOutputStream(evilGz)).use { it.write(evilXml) }
+        ParcelFileDescriptor.open(evilGz, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+            val hdr = ByteBuffer.wrap(evilGz.inputStream().use { it.readNBytes(4096) })
+            val rep = MaliciousHeaderSanitizer.inspectDescriptor(pfd.fileDescriptor, hdr, DetectedFormat.UNKNOWN)
+            assertFalse("Gzipped XML with XXE must be blocked", rep.isSafe)
+        }
+    }
 }

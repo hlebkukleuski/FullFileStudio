@@ -63,7 +63,7 @@ object IsolatedMediaWorker {
     @Suppress("UNUSED_PARAMETER")
     fun extractEmbeddedSubtitles(fd: FileDescriptor, extensionHint: String): ByteArray? {
         val src = ZeroCacheReadableSource(fd)
-        if (src.size <= 0L) return ByteArray(0)
+        if (src.size <= 0L) return null
         val tracks = extractEmbeddedSubtitlesFromSource(src)
         if (tracks.isEmpty()) return ByteArray(0)
         return SubtitleTrackCodec.encode(tracks)
@@ -72,7 +72,9 @@ object IsolatedMediaWorker {
     fun parseExternalSubtitles(fd: FileDescriptor, nameHint: String): ByteArray? {
         val src = ZeroCacheReadableSource(fd)
         val totalSize = src.size
-        if (totalSize <= 0L || totalSize > MAX_EXTERNAL_SUBTITLE_BYTES) return ByteArray(0)
+        // Return null for non-seekable/unknown-size streams so caller falls back to openInputStream().
+        if (totalSize <= 0L) return null
+        if (totalSize > MAX_EXTERNAL_SUBTITLE_BYTES) return ByteArray(0)
         val len = totalSize.toInt()
         val buf = ByteArray(len)
         var off = 0
@@ -132,17 +134,21 @@ object IsolatedMediaWorker {
             val samples = HashMap<Int, ArrayList<Pair<Long, ByteArray>>>()
             val buf = ByteBuffer.allocate(512 * 1024)
             var count = 0
-            while (count < 200_000) {
+            var totalSampleBytes = 0L
+            val maxTotalSampleBytes = 32L * 1024L * 1024L
+            while (count < 200_000 && totalSampleBytes < maxTotalSampleBytes) {
                 val ti = ex.sampleTrackIndex
                 if (ti < 0) break
                 buf.clear()
                 val n = try { ex.readSampleData(buf, 0) } catch (_: Exception) { -1 }
                 val pts = ex.sampleTime
                 if (n >= 0) {
+                    if (totalSampleBytes + n > maxTotalSampleBytes) break
                     val bytes = ByteArray(n)
                     buf.position(0)
                     buf.get(bytes, 0, n)
                     samples.getOrPut(ti) { ArrayList() }.add(pts to bytes)
+                    totalSampleBytes += n
                     count++
                 }
                 if (!ex.advance()) break
@@ -153,7 +159,9 @@ object IsolatedMediaWorker {
                 val mime = t.second.getString(MediaFormat.KEY_MIME) ?: continue
                 val track = SubtitleTrackParser.fromSamples(mime, list, durUs / 1000L) ?: continue
                 val lang = t.second.getString(MediaFormat.KEY_LANGUAGE)?.takeIf { it.isNotBlank() && it != "und" }
-                out.add(EmbeddedSubtitle("#${n + 1}", lang, track))
+                val isDef = t.second.containsKey(MediaFormat.KEY_IS_DEFAULT) && t.second.getInteger(MediaFormat.KEY_IS_DEFAULT) != 0
+                val isForced = t.second.containsKey(MediaFormat.KEY_IS_FORCED_SUBTITLE) && t.second.getInteger(MediaFormat.KEY_IS_FORCED_SUBTITLE) != 0
+                out.add(EmbeddedSubtitle("#${n + 1}", lang, track, isDefault = isDef, isForced = isForced))
             }
             out
         } catch (ce: CancellationException) {

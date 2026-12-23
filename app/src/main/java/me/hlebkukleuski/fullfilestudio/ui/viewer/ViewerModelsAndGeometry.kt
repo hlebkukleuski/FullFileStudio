@@ -29,8 +29,12 @@ import androidx.compose.ui.platform.PlatformTextInputMethodRequest
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextLayoutResult
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.sin
+import me.hlebkukleuski.fullfilestudio.ocr.OcrQuad
+import me.hlebkukleuski.fullfilestudio.ocr.OcrResultPayload
 
 internal const val BASE_REFLOW_FONT_SIZE_SP = 17f
 internal const val MAX_SEARCH_MATCHES = 200
@@ -73,6 +77,10 @@ internal data class TileRenderRequest(
     val illustrationOnlyIndex: Int = -1,
     val yawDeg: Float = 0f,
     val pitchDeg: Float = 0f,
+    val panX: Float = 0f,
+    val panY: Float = 0f,
+    val isOrtho2d: Boolean = false,
+    val modelColorOverride: Int = 0,
     val stateTrigger: Int = 0,
     val bufferWidth: Int = 1080,
     val bufferHeight: Int = 1920,
@@ -129,7 +137,10 @@ internal data class StructuredReflowDocument(
 internal data class RecognizedLineUi(
     val text: String,
     val rect: Rect,
-    val normRect: RectF = RectF()
+    val normRect: RectF = RectF(),
+    val quad: OcrQuad = OcrQuad.fromRect(rect),
+    val normQuad: OcrQuad = OcrQuad.fromRectF(normRect),
+    val isRtl: Boolean = false
 )
 
 @Immutable
@@ -137,7 +148,10 @@ internal data class RecognizedCharUi(
     val text: String,
     val lineIndex: Int,
     val rect: RectF,
-    val normRect: RectF = RectF()
+    val normRect: RectF = RectF(),
+    val quad: OcrQuad = OcrQuad.fromRectF(rect),
+    val normQuad: OcrQuad = OcrQuad.fromRectF(normRect),
+    val isRtl: Boolean = false
 ) {
     val char: Char get() = text.firstOrNull() ?: ' '
 }
@@ -224,6 +238,123 @@ internal fun projectNormRectToScreen(
         screenOffsetX + (livePageBoundsBuf.left + normRect.right * pw) * screenScaleX,
         screenOffsetY + (livePageBoundsBuf.top + normRect.bottom * ph) * screenScaleY
     )
+}
+
+internal fun normalizeQuadToPage(bmpQuad: OcrQuad, pageBounds: RectF): OcrQuad {
+    val pw = pageBounds.width().coerceAtLeast(1f)
+    val ph = pageBounds.height().coerceAtLeast(1f)
+    val ox = pageBounds.left
+    val oy = pageBounds.top
+    return OcrQuad(
+        tlX = (bmpQuad.tlX - ox) / pw, tlY = (bmpQuad.tlY - oy) / ph,
+        trX = (bmpQuad.trX - ox) / pw, trY = (bmpQuad.trY - oy) / ph,
+        brX = (bmpQuad.brX - ox) / pw, brY = (bmpQuad.brY - oy) / ph,
+        blX = (bmpQuad.blX - ox) / pw, blY = (bmpQuad.blY - oy) / ph
+    )
+}
+
+internal fun projectNormQuadToScreen(
+    normQuad: OcrQuad,
+    livePageBoundsBuf: RectF,
+    screenScaleX: Float,
+    screenScaleY: Float,
+    screenOffsetX: Float = 0f,
+    screenOffsetY: Float = 0f
+): OcrQuad {
+    val pw = livePageBoundsBuf.width()
+    val ph = livePageBoundsBuf.height()
+    val ox = livePageBoundsBuf.left
+    val oy = livePageBoundsBuf.top
+    return OcrQuad(
+        tlX = screenOffsetX + (ox + normQuad.tlX * pw) * screenScaleX,
+        tlY = screenOffsetY + (oy + normQuad.tlY * ph) * screenScaleY,
+        trX = screenOffsetX + (ox + normQuad.trX * pw) * screenScaleX,
+        trY = screenOffsetY + (oy + normQuad.trY * ph) * screenScaleY,
+        brX = screenOffsetX + (ox + normQuad.brX * pw) * screenScaleX,
+        brY = screenOffsetY + (oy + normQuad.brY * ph) * screenScaleY,
+        blX = screenOffsetX + (ox + normQuad.blX * pw) * screenScaleX,
+        blY = screenOffsetY + (oy + normQuad.blY * ph) * screenScaleY
+    )
+}
+
+internal fun mapOcrPayloadToUi(
+    payload: OcrResultPayload,
+    pageBounds: RectF
+): Pair<List<RecognizedLineUi>, List<RecognizedCharUi>> {
+    val lines = payload.lines.map { line ->
+        val normQuad = normalizeQuadToPage(line.quad, pageBounds)
+        RecognizedLineUi(
+            text = line.text,
+            rect = line.rect,
+            normRect = normQuad.boundingRectF(),
+            quad = line.quad,
+            normQuad = normQuad,
+            isRtl = line.isRtl
+        )
+    }
+    val chars = payload.chars.map { ch ->
+        val normQuad = normalizeQuadToPage(ch.quad, pageBounds)
+        RecognizedCharUi(
+            text = ch.text,
+            lineIndex = ch.lineIndex,
+            rect = ch.quad.boundingRectF(),
+            normRect = normQuad.boundingRectF(),
+            quad = ch.quad,
+            normQuad = normQuad,
+            isRtl = ch.isRtl
+        )
+    }
+    return lines to chars
+}
+
+/**
+ * Signed inter-character gap between two logically consecutive glyphs on the same line,
+ * respecting LTR vs RTL run direction (and avoiding false gap injection at Bidi transitions).
+ */
+internal fun orientedGapBetween(prev: RecognizedCharUi, next: RecognizedCharUi): Float = when {
+    prev.isRtl && next.isRtl -> next.quad.orientedGapTo(prev.quad)
+    !prev.isRtl && !next.isRtl -> prev.quad.orientedGapTo(next.quad)
+    else -> 0f
+}
+
+internal fun orientedStartHandleAnchor(quad: OcrQuad, isRtl: Boolean = false): Offset =
+    if (isRtl) Offset(quad.brX, quad.brY) else Offset(quad.blX, quad.blY)
+
+internal fun orientedEndHandleAnchor(quad: OcrQuad, isRtl: Boolean = false): Offset =
+    if (isRtl) Offset(quad.blX, quad.blY) else Offset(quad.brX, quad.brY)
+
+internal fun orientedStartHandleCenter(quad: OcrQuad, radiusPx: Float, isRtl: Boolean = false): Offset {
+    val a = quad.angleRad()
+    val cosA = cos(a)
+    val sinA = sin(a)
+    return if (isRtl) {
+        Offset(
+            x = quad.brX + radiusPx * cosA - radiusPx * sinA,
+            y = quad.brY + radiusPx * sinA + radiusPx * cosA
+        )
+    } else {
+        Offset(
+            x = quad.blX + (-radiusPx) * cosA - radiusPx * sinA,
+            y = quad.blY + (-radiusPx) * sinA + radiusPx * cosA
+        )
+    }
+}
+
+internal fun orientedEndHandleCenter(quad: OcrQuad, radiusPx: Float, isRtl: Boolean = false): Offset {
+    val a = quad.angleRad()
+    val cosA = cos(a)
+    val sinA = sin(a)
+    return if (isRtl) {
+        Offset(
+            x = quad.blX + (-radiusPx) * cosA - radiusPx * sinA,
+            y = quad.blY + (-radiusPx) * sinA + radiusPx * cosA
+        )
+    } else {
+        Offset(
+            x = quad.brX + radiusPx * cosA - radiusPx * sinA,
+            y = quad.brY + radiusPx * sinA + radiusPx * cosA
+        )
+    }
 }
 
 internal fun clampCanvasOffset(
@@ -436,83 +567,113 @@ internal fun findCharIndexAt(
     targetX: Float,
     targetY: Float,
     chars: List<RecognizedCharUi>,
-    rectResolver: (RecognizedCharUi) -> RectF = { it.rect },
+    rectResolver: ((RecognizedCharUi) -> RectF)? = null,
+    quadResolver: ((RecognizedCharUi) -> OcrQuad)? = null,
     maxDistance: Float = Float.MAX_VALUE,
     preferredLineIndex: Int = -1
 ): Int {
     if (chars.isEmpty()) return -1
-    val resolvedRects = Array(chars.size) { idx -> rectResolver(chars[idx]) }
-    val tolerantLineChars = chars.indices.filter { idx ->
-        val r = resolvedRects[idx]
-        val padY = (r.height() * 0.45f).coerceIn(8f, 28f)
-        targetY >= r.top - padY && targetY <= r.bottom + padY
+    val resolvedQuads = Array(chars.size) { idx ->
+        when {
+            quadResolver != null -> quadResolver(chars[idx])
+            rectResolver != null -> OcrQuad.fromRectF(rectResolver(chars[idx]))
+            else -> chars[idx].quad
+        }
     }
+
+    val localU = FloatArray(chars.size)
+    val localV = FloatArray(chars.size)
+    val lenU = FloatArray(chars.size)
+    val lenV = FloatArray(chars.size)
+    val duArr = FloatArray(chars.size)
+    val dvArr = FloatArray(chars.size)
+    val scratch = FloatArray(4)
+
+    val tolerantLineChars = ArrayList<Int>(chars.size.coerceAtMost(64))
     val lineDistance = HashMap<Int, Float>()
-    for (idx in tolerantLineChars) {
-        val r = resolvedRects[idx]
-        val dy = when {
-            targetY < r.top -> r.top - targetY
-            targetY > r.bottom -> targetY - r.bottom
+
+    for (idx in chars.indices) {
+        resolvedQuads[idx].projectPointLocal(targetX, targetY, scratch)
+        val u = scratch[0]
+        val v = scratch[1]
+        val lu = scratch[2]
+        val lv = scratch[3]
+        localU[idx] = u
+        localV[idx] = v
+        lenU[idx] = lu
+        lenV[idx] = lv
+
+        val du = when {
+            u < 0f -> -u
+            u > lu -> u - lu
             else -> 0f
         }
-        val line = chars[idx].lineIndex
-        val prev = lineDistance[line]
-        if (prev == null || dy < prev) lineDistance[line] = dy
+        val dv = when {
+            v < 0f -> -v
+            v > lv -> v - lv
+            else -> 0f
+        }
+        duArr[idx] = du
+        dvArr[idx] = dv
+
+        val padV = (lv * 0.45f).coerceIn(8f, 28f)
+        if (dv <= padV) {
+            tolerantLineChars.add(idx)
+            val line = chars[idx].lineIndex
+            val prev = lineDistance[line]
+            if (prev == null || dv < prev) lineDistance[line] = dv
+        }
     }
+
+    // Direct hit when touch lands inside an oriented character quad
+    var bestInsideIdx = -1
+    var bestInsideScore = Float.MAX_VALUE
+    for (idx in tolerantLineChars) {
+        if (duArr[idx] == 0f && dvArr[idx] == 0f) {
+            val score = if (chars[idx].lineIndex == preferredLineIndex) 0f else abs(localV[idx] - lenV[idx] * 0.5f)
+            if (score < bestInsideScore) {
+                bestInsideScore = score
+                bestInsideIdx = idx
+            }
+        }
+    }
+    if (bestInsideIdx >= 0) return bestInsideIdx
+
     val bestDistance = lineDistance.values.minOrNull()
     val nearestLines = if (bestDistance == null) emptySet() else lineDistance.filterValues { it <= bestDistance + 0.5f }.keys
-    val lineChars = if (preferredLineIndex >= 0 && preferredLineIndex in lineDistance.keys && (lineDistance[preferredLineIndex] ?: Float.MAX_VALUE) <= (bestDistance ?: 0f) + 0.5f) {
+    val lineChars = if (preferredLineIndex >= 0 &&
+        preferredLineIndex in lineDistance.keys &&
+        (lineDistance[preferredLineIndex] ?: Float.MAX_VALUE) <= (bestDistance ?: 0f) + 0.5f
+    ) {
         tolerantLineChars.filter { chars[it].lineIndex == preferredLineIndex }
     } else {
         tolerantLineChars.filter { chars[it].lineIndex in nearestLines }
     }
-    if (lineChars.isNotEmpty()) {
-        val insideChar = lineChars.firstOrNull { idx ->
-            val r = resolvedRects[idx]
-            targetX >= r.left && targetX <= r.right
-        }
-        if (insideChar != null) return insideChar
 
+    if (lineChars.isNotEmpty()) {
         if (preferredLineIndex >= 0) {
             val sameLineClosest = lineChars
                 .filter { idx -> chars[idx].lineIndex == preferredLineIndex }
-                .minByOrNull { idx -> abs(resolvedRects[idx].centerX() - targetX) }
+                .minByOrNull { idx -> abs(localU[idx] - lenU[idx] * 0.5f) }
             if (sameLineClosest != null) {
-                val dist = abs(resolvedRects[sameLineClosest].centerX() - targetX)
+                val dist = hypot(duArr[sameLineClosest], dvArr[sameLineClosest])
                 if (dist <= maxDistance) return sameLineClosest
             }
         }
 
         val closestInLine = lineChars.minByOrNull { idx ->
-            val r = resolvedRects[idx]
-            val dx = when {
-                targetX < r.left -> r.left - targetX
-                targetX > r.right -> targetX - r.right
-                else -> 0f
-            }
-            val dy = abs(r.centerY() - targetY) * 1.5f
-            dx + dy
+            duArr[idx] + abs(localV[idx] - lenV[idx] * 0.5f) * 1.5f
         }
-        if (closestInLine != null) {
-            val r = resolvedRects[closestInLine]
-            val dx = maxOf(0f, maxOf(r.left - targetX, targetX - r.right))
-            val dy = maxOf(0f, maxOf(r.top - targetY, targetY - r.bottom))
-            if (hypot(dx, dy) <= maxDistance) {
-                return closestInLine
-            }
+        if (closestInLine != null && hypot(duArr[closestInLine], dvArr[closestInLine]) <= maxDistance) {
+            return closestInLine
         }
     }
+
     val closestChar = chars.indices.minByOrNull { idx ->
-        val r = resolvedRects[idx]
-        val dy = if (targetY < r.top) r.top - targetY else if (targetY > r.bottom) targetY - r.bottom else 0f
-        val dx = if (targetX < r.left) r.left - targetX else if (targetX > r.right) targetX - r.right else 0f
-        dy * 3f + dx
+        dvArr[idx] * 3f + duArr[idx]
     } ?: return -1
 
-    val r = resolvedRects[closestChar]
-    val dx = maxOf(0f, maxOf(r.left - targetX, targetX - r.right))
-    val dy = maxOf(0f, maxOf(r.top - targetY, targetY - r.bottom))
-    return if (hypot(dx, dy) <= maxDistance) closestChar else -1
+    return if (hypot(duArr[closestChar], dvArr[closestChar]) <= maxDistance) closestChar else -1
 }
 
 internal fun findWordRangeAt(index: Int, chars: List<RecognizedCharUi>): IntRange {
@@ -522,16 +683,16 @@ internal fun findWordRangeAt(index: Int, chars: List<RecognizedCharUi>): IntRang
     val lineIdx = target.lineIndex
     var start = index
     while (start > 0 && chars[start - 1].lineIndex == lineIdx && chars[start - 1].text.isNotBlank()) {
-        val gap = chars[start].normRect.left - chars[start - 1].normRect.right
-        val maxAllowedGap = chars[start].normRect.height().coerceAtLeast(0.005f) * 0.30f
-        if (gap > maxAllowedGap) break
+        val gap = orientedGapBetween(chars[start - 1], chars[start])
+        val lineH = max(chars[start].quad.height(), chars[start - 1].quad.height()).coerceAtLeast(0.005f)
+        if (gap > lineH * 0.30f) break
         start--
     }
     var end = index
     while (end < chars.lastIndex && chars[end + 1].lineIndex == lineIdx && chars[end + 1].text.isNotBlank()) {
-        val gap = chars[end + 1].normRect.left - chars[end].normRect.right
-        val maxAllowedGap = chars[end].normRect.height().coerceAtLeast(0.005f) * 0.30f
-        if (gap > maxAllowedGap) break
+        val gap = orientedGapBetween(chars[end], chars[end + 1])
+        val lineH = max(chars[end].quad.height(), chars[end + 1].quad.height()).coerceAtLeast(0.005f)
+        if (gap > lineH * 0.30f) break
         end++
     }
     return start..end

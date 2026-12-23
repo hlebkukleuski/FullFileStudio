@@ -20,12 +20,16 @@ package me.hlebkukleuski.fullfilestudio.ui.viewer
 import me.hlebkukleuski.fullfilestudio.ui.components.AdaptiveButtonLabel
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.DropdownMenu
 import me.hlebkukleuski.fullfilestudio.ui.settings.SettingsLauncherButton
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -43,9 +47,9 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedButton
@@ -61,7 +65,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -99,8 +109,14 @@ fun ViewerTopToolbar(
     onCopyAllText: () -> Unit,
     onCopyFile: (() -> Unit)?,
     onReset3dCamera: () -> Unit,
+    is3d2dMode: Boolean = false,
+    onToggle3dViewMode: ((Boolean) -> Unit)? = null,
+    supportsModelColor: Boolean = false,
+    selectedModelColor: Int = 0,
+    onSelectModelColor: ((Int) -> Unit)? = null,
     onOpenSettingsRequest: () -> Unit,
     onOpenFileRequest: () -> Unit,
+    onNavigateBack: (() -> Unit)? = null,
     stateChangeTrigger: Int,
     onResourcesProvided: () -> Unit,
     onAttachCompanionFolder: (() -> Unit)? = null,
@@ -121,64 +137,107 @@ fun ViewerTopToolbar(
             .fillMaxWidth()
             .zIndex(10f)
             .background(palette.surface)
-            .padding(horizontal = 16.dp, vertical = 8.dp)
+            .padding(horizontal = 12.dp, vertical = 8.dp)
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            SettingsLauncherButton(
-                onClick = onOpenSettingsRequest,
-                modifier = Modifier.height(TOOLBAR_BUTTON_HEIGHT),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
-            )
-
-            if (is3D) {
-                Button(
-                    onClick = onReset3dCamera,
-                    modifier = Modifier.weight(1f).height(TOOLBAR_BUTTON_HEIGHT),
-                    contentPadding = TOOLBAR_BUTTON_PADDING
-                ) {
-                    AdaptiveButtonLabel(strings.reset3dButton, color = LocalContentColor.current)
-                }
-            } else if (isSearchSupported) {
-                Button(
-                    onClick = onToggleSearchVisible,
-                    modifier = Modifier.weight(1f).height(TOOLBAR_BUTTON_HEIGHT),
-                    contentPadding = TOOLBAR_BUTTON_PADDING
-                ) {
-                    Icon(
-                        imageVector = if (isSearchVisible) AppIcons.Close else AppIcons.Search,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(Modifier.width(4.dp))
-                    AdaptiveButtonLabel(
-                        text = if (isSearchVisible) strings.closeSearchButton else strings.searchButton,
-                        color = LocalContentColor.current,
-                        modifier = Modifier.weight(1f, fill = false)
-                    )
-                }
-            }
-
-            if (canShowQuickCopy || canCopyAllText || onCopyFile != null) {
-                ViewerCopyMenuButton(
-                    canCopyPageText = canShowQuickCopy,
-                    onCopyPageText = onQuickCopyOrSelectAll,
-                    canCopyAllText = canCopyAllText,
-                    onCopyAllText = onCopyAllText,
-                    onCopyFile = onCopyFile,
-                    modifier = Modifier.weight(1f)
-                )
-            }
-
-            Button(
-                onClick = onOpenFileRequest,
-                modifier = Modifier.weight(1f).height(TOOLBAR_BUTTON_HEIGHT),
-                contentPadding = TOOLBAR_BUTTON_PADDING
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val isCompactWidth = maxWidth < 400.dp
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                AdaptiveButtonLabel(strings.changeFileButton, color = LocalContentColor.current)
+                if (onNavigateBack != null) {
+                    OutlinedButton(
+                        onClick = onNavigateBack,
+                        modifier = Modifier.size(TOOLBAR_BUTTON_HEIGHT),
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(0.dp),
+                        border = BorderStroke(1.dp, palette.border),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = palette.surfaceElevated,
+                            contentColor = palette.primaryText
+                        )
+                    ) {
+                        Icon(
+                            imageVector = AppIcons.ArrowBack,
+                            contentDescription = strings.backButton,
+                            tint = palette.primaryText,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+
+                SettingsLauncherButton(
+                    onClick = onOpenSettingsRequest,
+                    modifier = Modifier.size(TOOLBAR_BUTTON_HEIGHT),
+                    contentPadding = PaddingValues(0.dp)
+                )
+
+                if (is3D) {
+                    Button(
+                        onClick = onReset3dCamera,
+                        modifier = Modifier.weight(1f).height(TOOLBAR_BUTTON_HEIGHT),
+                        contentPadding = TOOLBAR_BUTTON_PADDING
+                    ) {
+                        AdaptiveButtonLabel(
+                            if (is3d2dMode) strings.reset2dButton else strings.reset3dButton,
+                            color = LocalContentColor.current
+                        )
+                    }
+                } else if (isSearchSupported) {
+                    if (isCompactWidth) {
+                        Button(
+                            onClick = onToggleSearchVisible,
+                            modifier = Modifier.size(TOOLBAR_BUTTON_HEIGHT),
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(0.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (isSearchVisible) AppIcons.Close else AppIcons.Search,
+                                contentDescription = if (isSearchVisible) strings.closeSearchButton else strings.searchButton,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    } else {
+                        Button(
+                            onClick = onToggleSearchVisible,
+                            modifier = Modifier.weight(1f).height(TOOLBAR_BUTTON_HEIGHT),
+                            contentPadding = TOOLBAR_BUTTON_PADDING
+                        ) {
+                            Icon(
+                                imageVector = if (isSearchVisible) AppIcons.Close else AppIcons.Search,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            AdaptiveButtonLabel(
+                                text = if (isSearchVisible) strings.closeSearchButton else strings.searchButton,
+                                color = LocalContentColor.current,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                        }
+                    }
+                }
+
+                if (canShowQuickCopy || canCopyAllText || onCopyFile != null) {
+                    ViewerCopyMenuButton(
+                        canCopyPageText = canShowQuickCopy,
+                        onCopyPageText = onQuickCopyOrSelectAll,
+                        canCopyAllText = canCopyAllText,
+                        onCopyAllText = onCopyAllText,
+                        onCopyFile = onCopyFile,
+                        iconOnly = isCompactWidth,
+                        modifier = if (isCompactWidth) Modifier.size(TOOLBAR_BUTTON_HEIGHT) else Modifier.weight(1f)
+                    )
+                }
+
+                Button(
+                    onClick = onOpenFileRequest,
+                    modifier = Modifier.weight(1f).height(TOOLBAR_BUTTON_HEIGHT),
+                    contentPadding = TOOLBAR_BUTTON_PADDING
+                ) {
+                    AdaptiveButtonLabel(strings.changeFileButton, color = LocalContentColor.current)
+                }
             }
         }
 
@@ -200,6 +259,15 @@ fun ViewerTopToolbar(
             onApplied = onResourcesProvided,
             onOpenFolderPicker = onAttachCompanionFolder
         )
+        if (is3D && (onToggle3dViewMode != null || (supportsModelColor && onSelectModelColor != null))) {
+            Cad3dViewportControlBar(
+                is2dMode = is3d2dMode,
+                onToggle2dMode = onToggle3dViewMode,
+                supportsModelColor = supportsModelColor,
+                selectedModelColor = selectedModelColor,
+                onSelectModelColor = onSelectModelColor
+            )
+        }
         if (is3D && animDuration > 0f) {
             AnimationPlaybackBar(
                 duration = animDuration,
@@ -214,6 +282,121 @@ fun ViewerTopToolbar(
         }
     }
     HorizontalDivider(color = palette.border)
+}
+
+private val MODEL_COLOR_SWATCHES = intArrayOf(
+    0,
+    0xFFF4F6F9.toInt(),
+    0xFF475569.toInt(),
+    0xFF2563EB.toInt(),
+    0xFF10B981.toInt(),
+    0xFFF97316.toInt(),
+    0xFFEF4444.toInt(),
+    0xFFEAB308.toInt(),
+    0xFF8B5CF6.toInt(),
+    0xFF06B6D4.toInt()
+)
+
+@Composable
+private fun Cad3dViewportControlBar(
+    is2dMode: Boolean,
+    onToggle2dMode: ((Boolean) -> Unit)?,
+    supportsModelColor: Boolean,
+    selectedModelColor: Int,
+    onSelectModelColor: ((Int) -> Unit)?
+) {
+    val palette = LocalAppPalette.current
+    val strings = LocalAppStrings.current
+    val defaultPreviewColor = if (palette.isDark) Color(0xFFD0D6E0) else Color(0xFFACB4C2)
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (onToggle2dMode != null) {
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(palette.surfaceElevated)
+                    .border(1.dp, palette.border, RoundedCornerShape(10.dp))
+                    .padding(2.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                val modes = listOf(true to strings.viewMode2d, false to strings.viewMode3d)
+                for ((mode2d, label) in modes) {
+                    val active = is2dMode == mode2d
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (active) palette.accent else Color.Transparent)
+                            .clickable(role = Role.RadioButton) {
+                                if (!active) onToggle2dMode(mode2d)
+                            }
+                            .semantics { selected = active }
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = label,
+                            color = if (active) (if (palette.isDark) Color(0xFF121212) else Color.White) else palette.secondaryText,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+        }
+
+        if (supportsModelColor && onSelectModelColor != null) {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                for (argb in MODEL_COLOR_SWATCHES) {
+                    val isSelected = selectedModelColor == argb
+                    val fillColor = if (argb == 0) defaultPreviewColor else Color(argb)
+                    val hexLabel = String.format(java.util.Locale.ROOT, "#%06X", argb and 0xFFFFFF)
+                    val desc = if (argb == 0) "${strings.modelColorLabel}: ${strings.modelColorDefault}" else "${strings.modelColorLabel} $hexLabel"
+                    Box(
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .border(
+                                width = if (isSelected) 2.dp else 1.dp,
+                                color = if (isSelected) palette.primaryText else palette.border,
+                                shape = CircleShape
+                            )
+                            .padding(3.dp)
+                            .clip(CircleShape)
+                            .background(fillColor)
+                            .border(0.75.dp, palette.border.copy(alpha = 0.65f), CircleShape)
+                            .clickable(role = Role.RadioButton) { onSelectModelColor(argb) }
+                            .semantics {
+                                selected = isSelected
+                                contentDescription = desc
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (argb == 0) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(if (palette.isDark) Color(0xFF1E222B) else Color.White)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -234,7 +417,8 @@ fun PresentationFloatingControlRail(
     onNextSlideOrStep: () -> Unit,
     onZoomDelta: (Float) -> Unit,
     onResetZoom: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onNavigateBack: (() -> Unit)? = null
 ) {
     val palette = LocalAppPalette.current
     val strings = LocalAppStrings.current
@@ -242,7 +426,6 @@ fun PresentationFloatingControlRail(
     Column(
         modifier = modifier
             .padding(end = 8.dp, top = 8.dp, bottom = 8.dp)
-            .systemGestureExclusion()
             .background(palette.surface.copy(alpha = 0.92f), RoundedCornerShape(16.dp))
             .border(1.dp, palette.border, RoundedCornerShape(16.dp))
             .verticalScroll(rememberScrollState())
@@ -250,94 +433,191 @@ fun PresentationFloatingControlRail(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(5.dp)
     ) {
-        Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-            SettingsLauncherButton(
-                onClick = onOpenSettingsRequest,
-                shape = CircleShape,
-                modifier = Modifier.size(48.dp),
-                contentPadding = PaddingValues(0.dp)
-            )
-
-            Button(
-                onClick = onOpenFileRequest,
-                shape = CircleShape,
-                modifier = Modifier.size(48.dp),
-                contentPadding = PaddingValues(0.dp)
-            ) {
-                Icon(
-                    imageVector = AppIcons.FolderOpen,
-                    contentDescription = strings.changeFileButton,
-                    modifier = Modifier.size(18.dp)
-                )
-            }
-        }
-
-        Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-            Button(
-                onClick = onToggleSearch,
-                shape = CircleShape,
-                modifier = Modifier.size(48.dp),
-                contentPadding = PaddingValues(0.dp)
-            ) {
-                Icon(
-                    imageVector = if (isSearchVisible) AppIcons.Close else AppIcons.Search,
-                    contentDescription = if (isSearchVisible) strings.closeSearchButton else strings.searchButton,
-                    modifier = Modifier.size(18.dp)
-                )
-            }
-
-            if (hasSpeakerNotes) {
+        if (onNavigateBack != null) {
+            Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                 OutlinedButton(
-                    onClick = onOpenSpeakerNotes,
+                    onClick = onNavigateBack,
+                    shape = CircleShape,
+                    modifier = Modifier.size(48.dp),
+                    contentPadding = PaddingValues(0.dp),
+                    border = BorderStroke(1.dp, palette.border),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = palette.surfaceElevated,
+                        contentColor = palette.primaryText
+                    )
+                ) {
+                    Icon(
+                        imageVector = AppIcons.ArrowBack,
+                        contentDescription = strings.backButton,
+                        tint = palette.primaryText,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+
+                SettingsLauncherButton(
+                    onClick = onOpenSettingsRequest,
+                    shape = CircleShape,
+                    modifier = Modifier.size(48.dp),
+                    contentPadding = PaddingValues(0.dp)
+                )
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                Button(
+                    onClick = onOpenFileRequest,
                     shape = CircleShape,
                     modifier = Modifier.size(48.dp),
                     contentPadding = PaddingValues(0.dp)
                 ) {
                     Icon(
-                        imageVector = AppIcons.Description,
-                        contentDescription = strings.slideNotesButton,
-                        tint = palette.primaryText,
+                        imageVector = AppIcons.FolderOpen,
+                        contentDescription = strings.changeFileButton,
                         modifier = Modifier.size(18.dp)
                     )
                 }
-            } else if (activeSlideTotalAnimSteps > 0) {
-                OutlinedButton(
-                    onClick = onAdvanceAnimStep,
+
+                Button(
+                    onClick = onToggleSearch,
                     shape = CircleShape,
                     modifier = Modifier.size(48.dp),
                     contentPadding = PaddingValues(0.dp)
                 ) {
-                    if (currentSlideAnimStep == 0) {
-                        Icon(
-                            imageVector = AppIcons.Play,
-                            contentDescription = strings.animationStepLabel,
-                            tint = palette.accent,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    } else {
-                        Text("$currentSlideAnimStep", color = palette.accent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    Icon(
+                        imageVector = if (isSearchVisible) AppIcons.Close else AppIcons.Search,
+                        contentDescription = if (isSearchVisible) strings.closeSearchButton else strings.searchButton,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+
+            if (hasSpeakerNotes || activeSlideTotalAnimSteps > 0) {
+                Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    if (hasSpeakerNotes) {
+                        OutlinedButton(
+                            onClick = onOpenSpeakerNotes,
+                            shape = CircleShape,
+                            modifier = Modifier.size(48.dp),
+                            contentPadding = PaddingValues(0.dp)
+                        ) {
+                            Icon(
+                                imageVector = AppIcons.Description,
+                                contentDescription = strings.slideNotesButton,
+                                tint = palette.primaryText,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                    if (activeSlideTotalAnimSteps > 0) {
+                        OutlinedButton(
+                            onClick = onAdvanceAnimStep,
+                            shape = CircleShape,
+                            modifier = Modifier.size(48.dp),
+                            contentPadding = PaddingValues(0.dp)
+                        ) {
+                            if (currentSlideAnimStep == 0) {
+                                Icon(
+                                    imageVector = AppIcons.Play,
+                                    contentDescription = strings.animationStepLabel,
+                                    tint = palette.accent,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            } else {
+                                Text("$currentSlideAnimStep", color = palette.accent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
                     }
                 }
             }
-        }
-
-        if (hasSpeakerNotes && activeSlideTotalAnimSteps > 0) {
+        } else {
             Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                OutlinedButton(
-                    onClick = onAdvanceAnimStep,
+                SettingsLauncherButton(
+                    onClick = onOpenSettingsRequest,
+                    shape = CircleShape,
+                    modifier = Modifier.size(48.dp),
+                    contentPadding = PaddingValues(0.dp)
+                )
+
+                Button(
+                    onClick = onOpenFileRequest,
                     shape = CircleShape,
                     modifier = Modifier.size(48.dp),
                     contentPadding = PaddingValues(0.dp)
                 ) {
-                    if (currentSlideAnimStep == 0) {
+                    Icon(
+                        imageVector = AppIcons.FolderOpen,
+                        contentDescription = strings.changeFileButton,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                Button(
+                    onClick = onToggleSearch,
+                    shape = CircleShape,
+                    modifier = Modifier.size(48.dp),
+                    contentPadding = PaddingValues(0.dp)
+                ) {
+                    Icon(
+                        imageVector = if (isSearchVisible) AppIcons.Close else AppIcons.Search,
+                        contentDescription = if (isSearchVisible) strings.closeSearchButton else strings.searchButton,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+
+                if (hasSpeakerNotes) {
+                    OutlinedButton(
+                        onClick = onOpenSpeakerNotes,
+                        shape = CircleShape,
+                        modifier = Modifier.size(48.dp),
+                        contentPadding = PaddingValues(0.dp)
+                    ) {
                         Icon(
-                            imageVector = AppIcons.Play,
-                            contentDescription = strings.animationStepLabel,
-                            tint = palette.accent,
+                            imageVector = AppIcons.Description,
+                            contentDescription = strings.slideNotesButton,
+                            tint = palette.primaryText,
                             modifier = Modifier.size(18.dp)
                         )
-                    } else {
-                        Text("$currentSlideAnimStep", color = palette.accent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    }
+                } else if (activeSlideTotalAnimSteps > 0) {
+                    OutlinedButton(
+                        onClick = onAdvanceAnimStep,
+                        shape = CircleShape,
+                        modifier = Modifier.size(48.dp),
+                        contentPadding = PaddingValues(0.dp)
+                    ) {
+                        if (currentSlideAnimStep == 0) {
+                            Icon(
+                                imageVector = AppIcons.Play,
+                                contentDescription = strings.animationStepLabel,
+                                tint = palette.accent,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        } else {
+                            Text("$currentSlideAnimStep", color = palette.accent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+
+            if (hasSpeakerNotes && activeSlideTotalAnimSteps > 0) {
+                Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    OutlinedButton(
+                        onClick = onAdvanceAnimStep,
+                        shape = CircleShape,
+                        modifier = Modifier.size(48.dp),
+                        contentPadding = PaddingValues(0.dp)
+                    ) {
+                        if (currentSlideAnimStep == 0) {
+                            Icon(
+                                imageVector = AppIcons.Play,
+                                contentDescription = strings.animationStepLabel,
+                                tint = palette.accent,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        } else {
+                            Text("$currentSlideAnimStep", color = palette.accent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
                     }
                 }
             }
@@ -456,6 +736,7 @@ fun ViewerBottomControlBar(
     onPrevPage: () -> Unit,
     onNextPage: () -> Unit,
     onToggleHtmlBrowserMode: () -> Unit,
+    onOpenHtmlJsSandbox: (() -> Unit)? = null,
     onZoomIn: () -> Unit,
     onZoomOut: () -> Unit,
     onResetZoom: () -> Unit
@@ -577,12 +858,13 @@ fun ViewerBottomControlBar(
             itemVerticalAlignment = Alignment.CenterVertically
         ) {
             if (isHtmlSession) {
+                val htmlButtonMaxWidth = if (onOpenHtmlJsSandbox != null) 140.dp else 180.dp
                 OutlinedButton(
                     onClick = onToggleHtmlBrowserMode,
                     shape = RoundedCornerShape(12.dp),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
                     modifier = Modifier
-                        .widthIn(min = 48.dp, max = 180.dp)
+                        .widthIn(min = 48.dp, max = htmlButtonMaxWidth)
                         .height(48.dp)
                 ) {
                     Icon(
@@ -600,46 +882,77 @@ fun ViewerBottomControlBar(
                         modifier = Modifier.weight(1f, fill = false)
                     )
                 }
+
+                if (onOpenHtmlJsSandbox != null) {
+                    OutlinedButton(
+                        onClick = onOpenHtmlJsSandbox,
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                        modifier = Modifier
+                            .widthIn(min = 48.dp, max = htmlButtonMaxWidth)
+                            .height(48.dp)
+                    ) {
+                        Icon(
+                            imageVector = AppIcons.Lock,
+                            contentDescription = null,
+                            tint = palette.accent,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        AdaptiveButtonLabel(
+                            text = strings.openHtmlJsSandboxButton,
+                            color = palette.accent,
+                            fontWeight = FontWeight.SemiBold,
+                            maxFontSize = 12.sp,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                    }
+                }
             }
 
-            Button(
-                onClick = onZoomIn,
-                shape = CircleShape,
-                modifier = Modifier.size(48.dp),
-                contentPadding = PaddingValues(0.dp)
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(
-                    imageVector = AppIcons.Add,
-                    contentDescription = strings.zoomInAction,
-                    modifier = Modifier.size(20.dp)
-                )
-            }
+                Button(
+                    onClick = onZoomIn,
+                    shape = CircleShape,
+                    modifier = Modifier.size(48.dp),
+                    contentPadding = PaddingValues(0.dp)
+                ) {
+                    Icon(
+                        imageVector = AppIcons.Add,
+                        contentDescription = strings.zoomInAction,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
 
-            TextButton(
-                onClick = onResetZoom,
-                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-            ) {
-                Text(
-                    text = "${zoomPercentDisplay}%",
-                    color = palette.accent,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1
-                )
-            }
+                TextButton(
+                    onClick = onResetZoom,
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                ) {
+                    Text(
+                        text = "${zoomPercentDisplay}%",
+                        color = palette.accent,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1
+                    )
+                }
 
-            Button(
-                onClick = onZoomOut,
-                shape = CircleShape,
-                modifier = Modifier.size(48.dp),
-                contentPadding = PaddingValues(0.dp)
-            ) {
-                Icon(
-                    imageVector = AppIcons.Remove,
-                    contentDescription = strings.zoomOutAction,
-                    modifier = Modifier.size(20.dp)
-                )
+                Button(
+                    onClick = onZoomOut,
+                    shape = CircleShape,
+                    modifier = Modifier.size(48.dp),
+                    contentPadding = PaddingValues(0.dp)
+                ) {
+                    Icon(
+                        imageVector = AppIcons.Remove,
+                        contentDescription = strings.zoomOutAction,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
             }
         }
     }
@@ -652,7 +965,8 @@ private fun ViewerCopyMenuButton(
     canCopyAllText: Boolean,
     onCopyAllText: () -> Unit,
     onCopyFile: (() -> Unit)?,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    iconOnly: Boolean = false
 ) {
     val palette = LocalAppPalette.current
     val strings = LocalAppStrings.current
@@ -661,22 +975,24 @@ private fun ViewerCopyMenuButton(
         OutlinedButton(
             onClick = { expanded = true },
             shape = RoundedCornerShape(12.dp),
-            contentPadding = TOOLBAR_BUTTON_PADDING,
+            contentPadding = if (iconOnly) PaddingValues(0.dp) else TOOLBAR_BUTTON_PADDING,
             modifier = Modifier.fillMaxWidth().height(TOOLBAR_BUTTON_HEIGHT)
         ) {
             Icon(
                 imageVector = AppIcons.ContentCopy,
-                contentDescription = null,
+                contentDescription = if (iconOnly) strings.copyActionButton else null,
                 tint = palette.accent,
-                modifier = Modifier.size(16.dp)
+                modifier = Modifier.size(if (iconOnly) 18.dp else 16.dp)
             )
-            Spacer(Modifier.width(4.dp))
-            AdaptiveButtonLabel(
-                text = strings.copyActionButton,
-                color = palette.accent,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.weight(1f, fill = false)
-            )
+            if (!iconOnly) {
+                Spacer(Modifier.width(4.dp))
+                AdaptiveButtonLabel(
+                    text = strings.copyActionButton,
+                    color = palette.accent,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+            }
         }
         DropdownMenu(
             expanded = expanded,
@@ -706,7 +1022,7 @@ private fun ViewerCopyMenuButton(
             if (onCopyFile != null) {
                 DropdownMenuItem(
                     text = { Text(strings.copyFileAction, color = palette.primaryText) },
-                    leadingIcon = { Icon(AppIcons.FolderOpen, contentDescription = null, tint = palette.secondaryText, modifier = Modifier.size(18.dp)) },
+                    leadingIcon = { Icon(AppIcons.Share, contentDescription = null, tint = palette.secondaryText, modifier = Modifier.size(18.dp)) },
                     onClick = {
                         expanded = false
                         onCopyFile()

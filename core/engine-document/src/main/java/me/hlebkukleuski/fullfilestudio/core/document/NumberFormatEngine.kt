@@ -39,7 +39,8 @@ object ExcelNumberFormat {
         val color: Int? = null,
         val fillAt: Int = -1,
         val fillChar: Char = ' ',
-        val general: Boolean = false
+        val general: Boolean = false,
+        val isDate: Boolean = false
     )
 
     @Volatile
@@ -82,6 +83,7 @@ object ExcelNumberFormat {
         val condValue: Double,
         val locale: Locale?,
         val isDate: Boolean,
+        val hasCalendarDate: Boolean,
         val hasAt: Boolean,
         val isGeneral: Boolean,
         val systemDate: Int
@@ -184,6 +186,11 @@ object ExcelNumberFormat {
     fun isDateTime(numFmtId: Int, custom: String?): Boolean {
         val sections = sections(code(numFmtId, custom))
         return sections.firstOrNull()?.isDate == true
+    }
+
+    fun isCalendarDate(numFmtId: Int, custom: String?): Boolean {
+        val sections = sections(code(numFmtId, custom))
+        return sections.firstOrNull()?.hasCalendarDate == true
     }
 
     fun isText(numFmtId: Int, custom: String?): Boolean {
@@ -440,9 +447,24 @@ object ExcelNumberFormat {
                 i++
             }
             val isDate = toks.any { it.type == T_DATE } || systemDate != 0
+            val hasCalendarDate = systemDate == 1 || toks.any { tok ->
+                tok.type == T_DATE && (
+                    tok.text.startsWith("y") ||
+                        tok.text.startsWith("d") ||
+                        (tok.text.startsWith("m") && tok.text.length >= 3) ||
+                        (tok.text.startsWith("m") && toks.none { other ->
+                            other.type == T_DATE && (
+                                other.text.startsWith("h") ||
+                                    other.text.startsWith("s") ||
+                                    other.text.startsWith("[h") ||
+                                    other.text.startsWith("[s")
+                                )
+                        })
+                    )
+            }
             out.add(
                 Section(
-                    toks, color, condOp, condValue, locale, isDate,
+                    toks, color, condOp, condValue, locale, isDate, hasCalendarDate,
                     toks.any { it.type == T_AT },
                     toks.any { it.type == T_GENERAL },
                     systemDate
@@ -455,7 +477,7 @@ object ExcelNumberFormat {
     private fun render(sec: Section, value: Double, date1904: Boolean, signed: Boolean): Result {
         if (sec.isDate) {
             val text = if (sec.systemDate == 1) systemLongDate(value, date1904, sec.locale) else renderDate(sec, value, date1904)
-            return Result(text, sec.color)
+            return Result(text, sec.color, isDate = sec.hasCalendarDate)
         }
         if (sec.isGeneral && sec.tokens.none { it.type == T_DIGIT }) {
             val sb = StringBuilder()
@@ -809,6 +831,15 @@ object ExcelNumberFormat {
         }
         val secs = (msOfDay / 1000L).toInt()
         return DateParts(y, m, d, wd, secs / 3600, (secs % 3600) / 60, secs % 60, (msOfDay % 1000L).toInt(), value * 86400.0)
+    }
+
+    /**
+     * Converts an Excel serial date/time number into `[year, month, day, hour, minute, second]`,
+     * honoring both 1900 (including Lotus 1-2-3 leap-day quirk) and 1904 epochs.
+     */
+    fun serialToDateTimeParts(value: Double, date1904: Boolean = false): IntArray? {
+        val p = dateParts(value, date1904, 0) ?: return null
+        return intArrayOf(p.year, p.month, p.day, p.hour, p.minute, p.second)
     }
 
     private fun monthName(locale: Locale, month: Int, style: Int, standalone: Boolean): String {

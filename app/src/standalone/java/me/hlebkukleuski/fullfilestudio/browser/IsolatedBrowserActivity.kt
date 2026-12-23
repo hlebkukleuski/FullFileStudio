@@ -27,13 +27,14 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.setValue
+import androidx.compose.runtime.SideEffect
 import androidx.core.net.toUri
+import androidx.core.view.WindowCompat
 import me.hlebkukleuski.fullfilestudio.data.settings.AppSettingsManager
 import me.hlebkukleuski.fullfilestudio.data.settings.AppThemeMode
 import me.hlebkukleuski.fullfilestudio.ui.browser.IsolatedBrowserScreen
 import me.hlebkukleuski.fullfilestudio.ui.theme.FullFileStudioTheme
+import me.hlebkukleuski.fullfilestudio.ui.theme.LocalAppPalette
 import me.hlebkukleuski.fullfilestudio.ui.theme.LocalAppStrings
 
 class IsolatedBrowserActivity : ComponentActivity() {
@@ -49,6 +50,12 @@ class IsolatedBrowserActivity : ComponentActivity() {
         }
         enableEdgeToEdge()
         val settingsManager = AppSettingsManager(this)
+        intent?.getStringExtra(EXTRA_THEME_MODE)?.let { modeId ->
+            settingsManager.setThemeMode(AppThemeMode.fromId(modeId))
+        }
+        intent?.getStringExtra(EXTRA_LANGUAGE_CODE)?.let { langCode ->
+            settingsManager.setLanguage(me.hlebkukleuski.fullfilestudio.data.settings.AppLanguage.fromCode(langCode))
+        }
         val systemDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
         val dark = when (settingsManager.themeMode.value) {
             AppThemeMode.DARK -> true
@@ -58,7 +65,13 @@ class IsolatedBrowserActivity : ComponentActivity() {
         session = IsolatedWebSession(this, dark)
         setContent {
             FullFileStudioTheme(settingsManager = settingsManager, supportState = SupportStateRepository(this)) {
+                val palette = LocalAppPalette.current
                 val strings = LocalAppStrings.current
+                SideEffect {
+                    val controller = WindowCompat.getInsetsController(window, window.decorView)
+                    controller.isAppearanceLightStatusBars = !palette.isDark
+                    controller.isAppearanceLightNavigationBars = !palette.isDark
+                }
                 LaunchedEffect(strings) { session.downloadBlockedMessage = strings.browserDownloadsBlocked }
                 IsolatedBrowserScreen(
                     session = session,
@@ -80,7 +93,7 @@ class IsolatedBrowserActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        if (::session.isInitialized && !isChangingConfigurations) {
+        if (::session.isInitialized) {
             session.destroy()
         }
         super.onDestroy()
@@ -88,8 +101,15 @@ class IsolatedBrowserActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_URL = "me.hlebkukleuski.fullfilestudio.browser.EXTRA_URL"
+        const val EXTRA_THEME_MODE = "me.hlebkukleuski.fullfilestudio.browser.EXTRA_THEME_MODE"
+        const val EXTRA_LANGUAGE_CODE = "me.hlebkukleuski.fullfilestudio.browser.EXTRA_LANGUAGE_CODE"
 
-        fun createIntent(context: Context, url: String): Intent =
-            Intent(context, IsolatedBrowserActivity::class.java).putExtra(EXTRA_URL, url)
+        fun createIntent(context: Context, url: String): Intent {
+            val prefs = AppSettingsManager(context)
+            return Intent(context, IsolatedBrowserActivity::class.java)
+                .putExtra(EXTRA_URL, url)
+                .putExtra(EXTRA_THEME_MODE, prefs.themeMode.value.id)
+                .putExtra(EXTRA_LANGUAGE_CODE, prefs.language.value.code)
+        }
     }
 }

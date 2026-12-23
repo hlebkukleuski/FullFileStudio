@@ -120,13 +120,39 @@ class StandaloneUpdateManager(
             )
         }
 
-        internal fun signaturesMatch(installed: Array<Signature>?, candidate: Array<Signature>?): Boolean {
-            if (installed.isNullOrEmpty() || candidate.isNullOrEmpty()) return false
-            val installedSet = installed.map { it.toByteArray().contentHashCode() to it.toByteArray() }
-            val candidateBytes = candidate.map { it.toByteArray() }
-            return installedSet.any { (_, instBytes) ->
-                candidateBytes.any { candBytes -> instBytes.contentEquals(candBytes) }
+        private const val MAX_MANIFEST_BYTES = 128 * 1024
+
+        internal fun readBoundedUtf8(stream: java.io.InputStream, maxBytes: Int = MAX_MANIFEST_BYTES): String {
+            val out = java.io.ByteArrayOutputStream(minOf(4096, maxBytes))
+            val buf = ByteArray(4096)
+            var total = 0
+            while (true) {
+                val n = stream.read(buf)
+                if (n < 0) break
+                total += n
+                if (total > maxBytes) {
+                    throw SecurityException("Release manifest exceeds maximum allowed size ($maxBytes bytes).")
+                }
+                out.write(buf, 0, n)
             }
+            return out.toString(Charsets.UTF_8.name())
+        }
+
+        internal fun signaturesMatch(
+            installed: Array<Signature>?,
+            candidate: Array<Signature>?,
+            requireAllSignersMatch: Boolean = false
+        ): Boolean {
+            if (installed.isNullOrEmpty() || candidate.isNullOrEmpty()) return false
+            val installedBytes = installed.map { it.toByteArray() }
+            val candidateBytes = candidate.map { it.toByteArray() }
+            if (requireAllSignersMatch || installedBytes.size > 1 || candidateBytes.size > 1) {
+                if (installedBytes.size != candidateBytes.size) return false
+                return installedBytes.all { inst -> candidateBytes.any { cand -> inst.contentEquals(cand) } } &&
+                    candidateBytes.all { cand -> installedBytes.any { inst -> cand.contentEquals(inst) } }
+            }
+            val currentInstalled = installedBytes.last()
+            return candidateBytes.any { cand -> currentInstalled.contentEquals(cand) }
         }
     }
 
@@ -139,8 +165,10 @@ class StandaloneUpdateManager(
 
         scope.launch(Dispatchers.IO) {
             _state.update { it.copy(isChecking = true, errorText = null, isUpToDate = false) }
+            var conn: HttpURLConnection? = null
             try {
-                val conn = Tls13Https.open("${ServerEndpoints.baseUrl}/version.json").apply {
+                conn = Tls13Https.open("${ServerEndpoints.baseUrl}/version.json").apply {
+                    instanceFollowRedirects = false
                     connectTimeout = 5000
                     readTimeout = 5000
                     requestMethod = "GET"
@@ -148,12 +176,14 @@ class StandaloneUpdateManager(
                 }
                 val code = conn.responseCode
                 if (code !in 200..299) {
-                    conn.disconnect()
                     _state.update { it.copy(isChecking = false) }
                     return@launch
                 }
-                val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-                conn.disconnect()
+                val contentLength = conn.contentLengthLong
+                if (contentLength > MAX_MANIFEST_BYTES) {
+                    throw SecurityException("Release manifest Content-Length exceeds limit.")
+                }
+                val body = conn.inputStream.use { readBoundedUtf8(it, MAX_MANIFEST_BYTES) }
 
                 val manifest = parseAndValidateManifest(body)
                 if (manifest.versionCode > BuildConfig.VERSION_CODE) {
@@ -174,6 +204,8 @@ class StandaloneUpdateManager(
                 }
             } catch (_: Throwable) {
                 _state.update { it.copy(isChecking = false) }
+            } finally {
+                try { conn?.disconnect() } catch (_: Throwable) {}
             }
         }
     }
@@ -195,13 +227,17 @@ class StandaloneUpdateManager(
         if (archiveInfo.longVersionCode <= installedInfo.longVersionCode) {
             throw SecurityException("Downloaded APK version is not newer than installed version.")
         }
-        val installedSigs = installedInfo.signingInfo?.let { info ->
+        val installedSigningInfo = installedInfo.signingInfo
+        val archiveSigningInfo = archiveInfo.signingInfo
+        val hasMultiSigner = installedSigningInfo?.hasMultipleSigners() == true ||
+            archiveSigningInfo?.hasMultipleSigners() == true
+        val installedSigs = installedSigningInfo?.let { info ->
             if (info.hasMultipleSigners()) info.apkContentsSigners else info.signingCertificateHistory
         }
-        val archiveSigs = archiveInfo.signingInfo?.let { info ->
+        val archiveSigs = archiveSigningInfo?.let { info ->
             if (info.hasMultipleSigners()) info.apkContentsSigners else info.signingCertificateHistory
         }
-        if (!signaturesMatch(installedSigs, archiveSigs)) {
+        if (!signaturesMatch(installedSigs, archiveSigs, requireAllSignersMatch = hasMultiSigner)) {
             throw SecurityException("APK signing certificate does not match installed application.")
         }
     }

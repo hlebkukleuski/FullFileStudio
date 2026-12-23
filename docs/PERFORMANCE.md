@@ -65,7 +65,7 @@ Compose Compiler reports and metrics are emitted automatically on every `:app` c
 - `-Wl,-z,relro,-z,now` and `-Wl,-z,noexecstack` — full RELRO and non-executable stack.
 - `-flto=thin` and `-fsanitize=cfi` (64-bit targets, plus `-fsanitize=shadow-call-stack` on `arm64-v8a` and `-fstack-protector-strong`) — Link-Time Optimization, Shadow Call Stack, and Control-Flow Integrity.
 - Uncompressed (`ZIP_STORED`) `.so` packaging in APKs for direct kernel `mmap` without extraction overhead, verified both in JUnit (`IsolatedRenderServiceIpcTest.nativeCmakeAndBuiltSharedLibrariesEnforce16KbElfPageAlignment`) and on release APKs (`scripts/verify_play_isolation_and_alignment.py`).
-- **Release ABI Hygiene:** Release builds package `arm64-v8a` native libraries by default (`-PincludeX86_64Release=true` opt-in for x86_64 desktop/emulator targets), eliminating ~106 MB of unused 32-bit/emulator `libonnxruntime.so` duplicates from standalone APKs while App Bundles deliver per-device ABI splits automatically.
+- **Release ABI Hygiene:** Both `googlePlay` and `standalone` flavors restrict `ndk.abiFilters` to 64-bit `arm64-v8a` and `x86_64` (dropping legacy 32-bit `armeabi-v7a`/`x86` `libonnxruntime.so` duplicates), while Google Play App Bundles deliver per-device ABI splits automatically.
 
 ---
 

@@ -264,6 +264,7 @@ fun ViewerSessionErrorOverlay(
             Spacer(Modifier.height(14.dp))
             val allowInSessionHex = !isCopyRestricted &&
                 !errText.startsWith("DRM_PROTECTED") &&
+                !errText.startsWith("SECURITY_EXECUTABLE") &&
                 !errText.startsWith("UNSUPPORTED_ENCRYPTION") &&
                 !errText.startsWith("PASSWORD_REQUIRED")
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {

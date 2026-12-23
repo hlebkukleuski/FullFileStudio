@@ -1989,10 +1989,50 @@ class BuiltIn3dMeshSession(
 
     override fun getPageText(pageIndex: Int): String = modelType
 
+    @Volatile private var cameraPanX = 0f
+    @Volatile private var cameraPanY = 0f
+    @Volatile private var cameraOrtho2d = false
+    @Volatile private var cameraModelColorOverride = 0
+
+    @Synchronized
+    override fun configure3dCamera(panX: Float, panY: Float, isOrtho2d: Boolean, modelColorOverride: Int) {
+        cameraPanX = panX
+        cameraPanY = panY
+        cameraOrtho2d = isOrtho2d
+        cameraModelColorOverride = modelColorOverride
+    }
+
+    @Synchronized
+    override fun get3dSceneCapabilities(): Int {
+        if (isClosed) return 0
+        if (vertexCount <= 0) {
+            return if (previewBitmap?.takeIf { !it.isRecycled } != null) 1 else 0
+        }
+        val scene = exportMeshScene()
+        var mask = 0
+        if (scene.isFlat2dDefault) mask = mask or 1
+        if (scene.supportsModelColorOverride) mask = mask or 2
+        return mask
+    }
+
     @Synchronized
     override fun renderTile(pageIndex: Int, tileX: Int, tileY: Int, zoomPermille: Int, bitmap: Bitmap) {
         if (isClosed) return
-        sceneRenderer.render(exportMeshScene(), pageIndex, tileX, tileY, zoomPermille, bitmap)
+        val isLight = (pageIndex and me.hlebkukleuski.fullfilestudio.core.document.mesh.MeshSceneRenderer.LIGHT_THEME_PAGE_FLAG) != 0 || (pageIndex and 0xFF) == 1
+        val langOrdinal = (pageIndex ushr 24) and 0xF
+        sceneRenderer.renderOrbit(
+            exportMeshScene(),
+            tileX.toFloat(),
+            tileY.toFloat(),
+            zoomPermille,
+            isLight,
+            langOrdinal,
+            bitmap,
+            panX = cameraPanX,
+            panY = cameraPanY,
+            ortho = cameraOrtho2d,
+            modelColorOverride = cameraModelColorOverride
+        )
     }
 
     @Synchronized

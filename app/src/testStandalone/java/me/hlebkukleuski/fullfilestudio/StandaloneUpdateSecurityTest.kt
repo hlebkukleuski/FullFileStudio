@@ -66,4 +66,20 @@ class StandaloneUpdateSecurityTest {
             )
         )
     }
+
+    @Test
+    fun manifestBoundedReadRejectsOversizedResponses() {
+        val small = """{"versionCode":7}""".toByteArray(Charsets.UTF_8)
+        assertTrue(
+            StandaloneUpdateManager.readBoundedUtf8(java.io.ByteArrayInputStream(small), maxBytes = 64)
+                .contains("versionCode")
+        )
+        var threw = false
+        try {
+            StandaloneUpdateManager.readBoundedUtf8(java.io.ByteArrayInputStream(ByteArray(1024)), maxBytes = 128)
+        } catch (_: SecurityException) {
+            threw = true
+        }
+        assertTrue("Oversized manifest body must throw SecurityException", threw)
+    }
 }

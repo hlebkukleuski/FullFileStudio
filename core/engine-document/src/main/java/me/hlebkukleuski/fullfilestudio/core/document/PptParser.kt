@@ -22,6 +22,8 @@
 package me.hlebkukleuski.fullfilestudio.core.document
 
 import java.nio.charset.StandardCharsets
+import kotlin.math.cos
+import kotlin.math.sin
 
 internal class PptFormatException(message: String) : Exception(message)
 
@@ -297,32 +299,232 @@ internal class PptPresentation(
         val sw = slideWidth.toFloat().coerceAtLeast(1f)
         val sh = slideHeight.toFloat().coerceAtLeast(1f)
         val sb = StringBuilder()
-        fun walk(list: List<PptShape>) {
+
+        fun mul(m1: FloatArray, m2: FloatArray): FloatArray = floatArrayOf(
+            m1[0] * m2[0] + m1[1] * m2[3],
+            m1[0] * m2[1] + m1[1] * m2[4],
+            m1[0] * m2[2] + m1[1] * m2[5] + m1[2],
+            m1[3] * m2[0] + m1[4] * m2[3],
+            m1[3] * m2[1] + m1[4] * m2[4],
+            m1[3] * m2[2] + m1[4] * m2[5] + m1[5]
+        )
+
+        fun rotAround(deg: Float, px: Float, py: Float): FloatArray {
+            if (deg == 0f) return floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f)
+            val rad = Math.toRadians(deg.toDouble())
+            val c = cos(rad).toFloat()
+            val s = sin(rad).toFloat()
+            return floatArrayOf(c, -s, px - c * px + s * py, s, c, py - s * px - c * py)
+        }
+
+        fun scaleAround(sx: Float, sy: Float, px: Float, py: Float): FloatArray =
+            floatArrayOf(sx, 0f, px - sx * px, 0f, sy, py - sy * py)
+
+        fun mapX(m: FloatArray, x: Float, y: Float): Float = m[0] * x + m[1] * y + m[2]
+        fun mapY(m: FloatArray, x: Float, y: Float): Float = m[3] * x + m[4] * y + m[5]
+
+        fun walk(list: List<PptShape>, affine: FloatArray, msx: Float, msy: Float, mtx: Float, mty: Float, depth: Int) {
+            if (depth > 24) return
             for (s in list) {
                 if (s.isHidden) continue
-                val txt = s.text?.plainText?.trim()
-                if (!txt.isNullOrEmpty()) {
-                    val lines = txt.lines().map { it.trim() }.filter { it.isNotEmpty() }
-                    val a = s.anchor
-                    if (a != null && a.size >= 4 && a[2] > a[0] && a[3] > a[1]) {
-                        val nl = (a[0] / sw).coerceIn(0f, 0.99f)
-                        val nt = (a[1] / sh).coerceIn(0f, 0.99f)
-                        val nr = (a[2] / sw).coerceIn(nl + 0.005f, 1f)
-                        val nb = (a[3] / sh).coerceIn(nt + 0.005f, 1f)
-                        val stepH = (nb - nt) / lines.size.coerceAtLeast(1)
-                        for ((i, line) in lines.withIndex()) {
-                            val lt = nt + i * stepH
-                            val lb = (lt + stepH).coerceIn(lt + 0.004f, 1f)
-                            sb.append(String.format(java.util.Locale.US, "[PDF_BOX:%.4f,%.4f,%.4f,%.4f]%s\n", nl, lt, nr, lb, line))
-                        }
-                    } else {
-                        lines.forEach { sb.append(it).append('\n') }
+                val a = s.anchor
+                var rectL = 0f
+                var rectT = 0f
+                var rectR = 0f
+                var rectB = 0f
+                var hasRect = false
+                if (a != null && a.size >= 4) {
+                    val x0 = a[0] * msx + mtx
+                    val y0 = a[1] * msy + mty
+                    val x1 = a[2] * msx + mtx
+                    val y1 = a[3] * msy + mty
+                    rectL = minOf(x0, x1)
+                    rectR = maxOf(x0, x1)
+                    rectT = minOf(y0, y1)
+                    rectB = maxOf(y0, y1)
+                    hasRect = rectR > rectL && rectB > rectT
+                }
+                val shapeRot = s.props.int(0x0004, 0) / 65536f
+                if (hasRect) {
+                    val norm = ((shapeRot % 360f) + 360f) % 360f
+                    if ((norm >= 45f && norm < 135f) || (norm >= 225f && norm < 315f)) {
+                        val rcx = (rectL + rectR) * 0.5f
+                        val rcy = (rectT + rectB) * 0.5f
+                        val hw = (rectB - rectT) * 0.5f
+                        val hh = (rectR - rectL) * 0.5f
+                        rectL = rcx - hw
+                        rectR = rcx + hw
+                        rectT = rcy - hh
+                        rectB = rcy + hh
                     }
                 }
-                walk(s.children)
+                val cx = (rectL + rectR) * 0.5f
+                val cy = (rectT + rectB) * 0.5f
+                var curAffine = if (hasRect && shapeRot != 0f) mul(affine, rotAround(shapeRot, cx, cy)) else affine
+
+                if (s.isGroup) {
+                    if (hasRect) {
+                        if (s.flipH) curAffine = mul(curAffine, scaleAround(-1f, 1f, cx, cy))
+                        if (s.flipV) curAffine = mul(curAffine, scaleAround(1f, -1f, cx, cy))
+                        val g = s.groupRect
+                        if (g != null && g.size >= 4 && g[2] != g[0] && g[3] != g[1]) {
+                            val csx = (rectR - rectL) / (g[2] - g[0])
+                            val csy = (rectB - rectT) / (g[3] - g[1])
+                            walk(s.children, curAffine, csx, csy, rectL - g[0] * csx, rectT - g[1] * csy, depth + 1)
+                        } else if (a != null && a.size >= 4) {
+                            walk(s.children, curAffine, msx, msy, rectL - a[0] * msx, rectT - a[1] * msy, depth + 1)
+                        } else {
+                            walk(s.children, curAffine, msx, msy, mtx, mty, depth + 1)
+                        }
+                    } else {
+                        walk(s.children, curAffine, msx, msy, mtx, mty, depth + 1)
+                    }
+                    continue
+                }
+
+                val body = s.text
+                val txt = body?.plainText?.trim()
+                if (body != null && !txt.isNullOrEmpty()) {
+                    data class PptLineSpec(
+                        val text: String,
+                        val pt: Float,
+                        val align: Int,
+                        val leftMargin: Float,
+                        val isBold: Boolean
+                    )
+
+                    fun estimateMasterWidth(text: String, pt: Float, isBold: Boolean): Float =
+                        PdfStructureTextExtractor.estimateTextWidthEm(text, isMonospace = false) * pt * 8f * (if (isBold) 1.06f else 1f)
+
+                    if (hasRect) {
+                        val flow = s.props.int(0x0088, 0)
+                        val flowRot = when (flow) {
+                            2 -> -90f
+                            1, 5 -> 90f
+                            else -> 0f
+                        }
+                        val swap = flowRot != 0f
+                        val localW = if (swap) (rectB - rectT) else (rectR - rectL)
+                        val localH = if (swap) (rectR - rectL) else (rectB - rectT)
+                        val padX = (localW * 0.03f).coerceAtMost(72f)
+                        val padY = (localH * 0.03f).coerceAtMost(36f)
+                        val localL = cx - localW * 0.5f + padX
+                        val localR = (cx + localW * 0.5f - padX).coerceAtLeast(localL + 1f)
+                        val availW = (localR - localL).coerceAtLeast(1f)
+                        val innerT = cy - localH * 0.5f + padY
+                        val availH = (localH - padY * 2f).coerceAtLeast(1f)
+                        val wrap = s.props.int(0x0085, 0) != 2
+
+                        val lineSpecs = ArrayList<PptLineSpec>()
+                        for (p in body.paragraphs) {
+                            val maxPt = p.runs.maxOfOrNull { it.style.sizePt }?.coerceIn(6f, 144f) ?: 18f
+                            val isBold = p.runs.any { it.style.bold }
+                            val marginL = if (p.align == 0) p.leftMargin.toFloat().coerceIn(0f, availW * 0.4f) else 0f
+                            val wrapW = (availW - marginL).coerceAtLeast(maxPt * 8f)
+                            for (ln in p.plainText.replace('\u000B', '\n').lines()) {
+                                val clean = ln.trim()
+                                if (clean.isEmpty()) continue
+                                if (!wrap || estimateMasterWidth(clean, maxPt, isBold) <= wrapW) {
+                                    lineSpecs.add(PptLineSpec(clean, maxPt, p.align, marginL, isBold))
+                                } else {
+                                    val words = clean.split(Regex("\\s+")).filter { it.isNotEmpty() }
+                                    val cur = StringBuilder()
+                                    for (word in words) {
+                                        if (cur.isEmpty()) {
+                                            cur.append(word)
+                                        } else {
+                                            val candidate = "$cur $word"
+                                            if (estimateMasterWidth(candidate, maxPt, isBold) <= wrapW) {
+                                                cur.append(' ').append(word)
+                                            } else {
+                                                lineSpecs.add(PptLineSpec(cur.toString(), maxPt, p.align, marginL, isBold))
+                                                cur.setLength(0)
+                                                cur.append(word)
+                                            }
+                                        }
+                                    }
+                                    if (cur.isNotEmpty()) {
+                                        lineSpecs.add(PptLineSpec(cur.toString(), maxPt, p.align, marginL, isBold))
+                                    }
+                                }
+                            }
+                        }
+
+                        if (lineSpecs.isNotEmpty()) {
+                            // PPT master coords: 1 pt = 8 master units (5760 = 720 pt = 10 in)
+                            val rawHeights = FloatArray(lineSpecs.size) { idx -> lineSpecs[idx].pt * 8f * 1.25f }
+                            val totalRawH = rawHeights.sum().coerceAtLeast(1f)
+                            val fitScale = if (totalRawH > availH) availH / totalRawH else 1f
+                            val usedH = totalRawH * fitScale
+                            val anchorCode = s.props.int(0x0087, 0)
+                            var curY = when (anchorCode) {
+                                1, 4 -> innerT + ((availH - usedH) * 0.5f).coerceAtLeast(0f)
+                                2, 5, 7, 9 -> innerT + (availH - usedH).coerceAtLeast(0f)
+                                else -> innerT
+                            }
+                            var lineAffine = curAffine
+                            // Match PptRenderer.drawLeafShape: leaf flipV rotates text 180° around shape center
+                            if (s.flipV) lineAffine = mul(lineAffine, rotAround(180f, cx, cy))
+                            if (flowRot != 0f) lineAffine = mul(lineAffine, rotAround(flowRot, cx, cy))
+                            for ((i, spec) in lineSpecs.withIndex()) {
+                                val lh = rawHeights[i] * fitScale
+                                val lt = curY
+                                val lb = curY + lh
+                                curY = lb
+                                val estW = estimateMasterWidth(spec.text, spec.pt, spec.isBold)
+                                val minW = (spec.pt * 4f).coerceAtMost(availW)
+                                val lineW = if (wrap) {
+                                    estW.coerceIn(minW, availW)
+                                } else {
+                                    estW.coerceIn(minW, availW * 1.5f)
+                                }
+                                val lineL: Float
+                                val lineR: Float
+                                when (spec.align) {
+                                    1 -> {
+                                        val mid = (localL + localR) * 0.5f
+                                        lineL = mid - lineW * 0.5f
+                                        lineR = mid + lineW * 0.5f
+                                    }
+                                    2 -> {
+                                        lineR = localR
+                                        lineL = localR - lineW
+                                    }
+                                    else -> {
+                                        lineL = localL + spec.leftMargin
+                                        lineR = if (spec.align == 3 && lineW >= availW * 0.72f) {
+                                            localR
+                                        } else {
+                                            (lineL + lineW).coerceAtMost(localR)
+                                        }
+                                    }
+                                }
+                                sb.append(
+                                    NativeBoundsTagCodec.formatNormalizedQuadLine(
+                                        tlX = mapX(lineAffine, lineL, lt) / sw, tlY = mapY(lineAffine, lineL, lt) / sh,
+                                        trX = mapX(lineAffine, lineR, lt) / sw, trY = mapY(lineAffine, lineR, lt) / sh,
+                                        brX = mapX(lineAffine, lineR, lb) / sw, brY = mapY(lineAffine, lineR, lb) / sh,
+                                        blX = mapX(lineAffine, lineL, lb) / sw, blY = mapY(lineAffine, lineL, lb) / sh,
+                                        text = spec.text
+                                    )
+                                ).append('\n')
+                            }
+                        }
+                    } else {
+                        for (p in body.paragraphs) {
+                            for (ln in p.plainText.replace('\u000B', '\n').lines()) {
+                                val clean = ln.trim()
+                                if (clean.isNotEmpty()) sb.append(clean).append('\n')
+                            }
+                        }
+                    }
+                }
+                if (s.children.isNotEmpty()) {
+                    walk(s.children, curAffine, msx, msy, mtx, mty, depth + 1)
+                }
             }
         }
-        walk(slide.shapes)
+        walk(slide.shapes, floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f), 1f, 1f, 0f, 0f, 0)
         val notes = notesText[slide.notesIdRef]?.trim().orEmpty()
         if (notes.isNotEmpty()) sb.append("\n[Notes]\n").append(notes)
         return sb.toString().trim()

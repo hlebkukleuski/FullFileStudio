@@ -41,8 +41,8 @@ android {
         applicationId = "me.hlebkukleuski.fullfilestudio"
         minSdk = 30
         targetSdk = 37
-        versionCode = 6
-        versionName = "1.0.1"
+        versionCode = 7
+        versionName = "1.0.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -96,7 +96,7 @@ android {
         create("googlePlay") {
             dimension = "distribution"
             buildConfigField("boolean", "ALLOW_CUSTOM_SERVER_DOWNLOADS", "false")
-            buildConfigField("String", "SERVER_BASE_URL", "\"https://hlebkukleuski.github.io/FullFileStudio\"")
+            buildConfigField("String", "SERVER_BASE_URL", "\"https://fullfile.studio\"")
             ndk {
                 abiFilters += listOf("arm64-v8a", "x86_64")
             }
@@ -107,7 +107,7 @@ android {
                 abiFilters += listOf("arm64-v8a", "x86_64")
             }
             buildConfigField("boolean", "ALLOW_CUSTOM_SERVER_DOWNLOADS", "true")
-            buildConfigField("String", "SERVER_BASE_URL", "\"https://hlebkukleuski.github.io/FullFileStudio\"")
+            buildConfigField("String", "SERVER_BASE_URL", "\"https://fullfile.studio\"")
             buildConfigField("String", "RATINGS_DATABASE_URL", quoted(ratingsDatabaseUrl))
             buildConfigField("String", "FIREBASE_WEB_API_KEY", quoted(firebaseWebApiKey))
             buildConfigField("String", "DONATION_GITHUB_SPONSORS_URL", quoted(githubSponsorsUrl))
@@ -200,6 +200,7 @@ dependencies {
     implementation(libs.ui.tooling.preview)
 
     implementation(libs.androidx.appcompat)
+    implementation(libs.androidx.webkit)
 
     implementation(libs.androidx.collection)
     implementation(libs.androidx.profileinstaller)

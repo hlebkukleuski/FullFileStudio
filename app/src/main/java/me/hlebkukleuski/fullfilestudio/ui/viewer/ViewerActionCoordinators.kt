@@ -131,11 +131,23 @@ internal fun applyViewerZoomStep(
     val tr = controller.transform
     val fr = controller.frame
     val oldScale = tr.scale
-    val newScale = (oldScale + delta).coerceIn(if (flags.is3D) 0.2f else 1.0f, if (flags.isSpreadsheet) 4.0f else 8.0f)
     if (flags.is3D) {
+        val orb = controller.orbit3d
+        val maxScale = if (orb.is2dMode) 40.0f else 16.0f
+        val factor = if (delta >= 0f) 1.25f else 0.8f
+        val newScale = (oldScale * factor).coerceIn(0.2f, maxScale)
+        val ratio = if (oldScale > 1e-4f) newScale / oldScale else 1f
+        val maxPan = maxOf(1.2f, newScale * 1.35f)
+        controller.updateOrbit3d { cur ->
+            cur.copy(
+                panX = (cur.panX * ratio).coerceIn(-maxPan, maxPan),
+                panY = (cur.panY * ratio).coerceIn(-maxPan, maxPan)
+            )
+        }
         controller.updateTransform { it.copy(scale = newScale) }
         return
     }
+    val newScale = (oldScale + delta).coerceIn(1.0f, if (flags.isSpreadsheet) 4.0f else 8.0f)
     val scaledOffset = if (oldScale > 0.001f) tr.offset * (newScale / oldScale) else tr.offset
     val clamped = if (newScale <= 1.02f && !flags.isTableBoundedLayout) {
         Offset.Zero
@@ -182,7 +194,11 @@ internal fun triggerViewerDocumentSearch(
         val htmlJob = coroutineScope.launch(Dispatchers.IO) {
             val imgMatches = ArrayList<SearchMatchItem>()
             if (!session.isCopyRestricted && htmlSourceText.contains("data:image/", ignoreCase = true)) {
-                val bitmaps = extractHtmlEmbeddedDataImages(htmlSourceText)
+                val proxy = session as? me.hlebkukleuski.fullfilestudio.ui.reader.ProxyDocumentSession
+                val bitmaps = extractHtmlEmbeddedDataImages(
+                    htmlSource = htmlSourceText,
+                    isolatedDecoder = proxy?.let { p -> { raw, maxDim -> p.decodeImageBlobIsolated(raw, maxDim) } }
+                )
                 try {
                     for ((imgIdx, bmp) in bitmaps.withIndex()) {
                         coroutineContext.ensureActive()

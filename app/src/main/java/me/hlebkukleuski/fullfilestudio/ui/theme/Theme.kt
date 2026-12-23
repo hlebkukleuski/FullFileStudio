@@ -127,48 +127,7 @@ fun FullFileStudioTheme(
 
     val palette = if (effectiveDark) DarkPalette else LightPalette
     val strings = remember(lang) { stringsForLanguage(lang) }
-
-    val colorScheme = if (effectiveDark) {
-        darkColorScheme(
-            primary = palette.accent,
-            onPrimary = Color.Black,
-            secondary = palette.accentSecondary,
-            onSecondary = Color.Black,
-            background = palette.background,
-            onBackground = palette.primaryText,
-            surface = palette.surface,
-            onSurface = palette.primaryText,
-            surfaceVariant = palette.surfaceElevated,
-            onSurfaceVariant = palette.secondaryText,
-            surfaceContainer = palette.surface,
-            surfaceContainerHigh = palette.surfaceElevated,
-            surfaceContainerLow = palette.background,
-            outline = palette.border,
-            outlineVariant = palette.border,
-            error = palette.errorBadge,
-            onError = Color.Black
-        )
-    } else {
-        lightColorScheme(
-            primary = palette.accent,
-            onPrimary = Color.White,
-            secondary = palette.accentSecondary,
-            onSecondary = Color.White,
-            background = palette.background,
-            onBackground = palette.primaryText,
-            surface = palette.surface,
-            onSurface = palette.primaryText,
-            surfaceVariant = palette.surfaceElevated,
-            onSurfaceVariant = palette.secondaryText,
-            surfaceContainer = palette.surface,
-            surfaceContainerHigh = palette.surfaceElevated,
-            surfaceContainerLow = palette.background,
-            outline = palette.border,
-            outlineVariant = palette.border,
-            error = palette.errorBadge,
-            onError = Color.White
-        )
-    }
+    val colorScheme = buildMaterialColorScheme(effectiveDark, palette)
 
     CompositionLocalProvider(
         LocalAppPalette provides palette,
@@ -182,4 +141,81 @@ fun FullFileStudioTheme(
             content = content
         )
     }
+}
+
+/**
+ * Zero-SharedPreferences theme wrapper for isolated secondary processes (e.g. `:html_sandbox`).
+ * Receives [themeMode] and [language] as plain Intent primitives so the sandbox process never
+ * touches application `SharedPreferences` files.
+ */
+@Composable
+fun FullFileStudioSandboxTheme(
+    themeMode: AppThemeMode,
+    language: AppLanguage,
+    content: @Composable () -> Unit
+) {
+    val systemDark = isSystemInDarkTheme()
+    val effectiveDark = when (themeMode) {
+        AppThemeMode.DARK -> true
+        AppThemeMode.LIGHT -> false
+        AppThemeMode.AS_IN_PHONE -> systemDark
+    }
+    val palette = if (effectiveDark) DarkPalette else LightPalette
+    val strings = remember(language) { stringsForLanguage(language) }
+    val colorScheme = buildMaterialColorScheme(effectiveDark, palette)
+
+    CompositionLocalProvider(
+        LocalAppPalette provides palette,
+        LocalAppStrings provides strings,
+        LocalAppSettingsManager provides null,
+        LocalSupporterTier provides SupporterTier.NONE,
+        LocalSupportState provides null
+    ) {
+        MaterialTheme(
+            colorScheme = colorScheme,
+            content = content
+        )
+    }
+}
+
+private fun buildMaterialColorScheme(effectiveDark: Boolean, palette: AppPalette) = if (effectiveDark) {
+    darkColorScheme(
+        primary = palette.accent,
+        onPrimary = Color.Black,
+        secondary = palette.accentSecondary,
+        onSecondary = Color.Black,
+        background = palette.background,
+        onBackground = palette.primaryText,
+        surface = palette.surface,
+        onSurface = palette.primaryText,
+        surfaceVariant = palette.surfaceElevated,
+        onSurfaceVariant = palette.secondaryText,
+        surfaceContainer = palette.surface,
+        surfaceContainerHigh = palette.surfaceElevated,
+        surfaceContainerLow = palette.background,
+        outline = palette.border,
+        outlineVariant = palette.border,
+        error = palette.errorBadge,
+        onError = Color.Black
+    )
+} else {
+    lightColorScheme(
+        primary = palette.accent,
+        onPrimary = Color.White,
+        secondary = palette.accentSecondary,
+        onSecondary = Color.White,
+        background = palette.background,
+        onBackground = palette.primaryText,
+        surface = palette.surface,
+        onSurface = palette.primaryText,
+        surfaceVariant = palette.surfaceElevated,
+        onSurfaceVariant = palette.secondaryText,
+        surfaceContainer = palette.surface,
+        surfaceContainerHigh = palette.surfaceElevated,
+        surfaceContainerLow = palette.background,
+        outline = palette.border,
+        outlineVariant = palette.border,
+        error = palette.errorBadge,
+        onError = Color.White
+    )
 }

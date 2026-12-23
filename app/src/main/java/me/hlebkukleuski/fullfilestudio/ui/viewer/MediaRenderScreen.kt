@@ -41,6 +41,7 @@ import android.media.AudioFormat
 import android.media.AudioManager
 import android.view.Surface
 import android.view.TextureView
+import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -155,6 +156,7 @@ fun MediaRenderScreen(
     session: MediaPlaybackSession,
     onOpenFileRequest: () -> Unit,
     onOpenSettingsRequest: () -> Unit = {},
+    onNavigateBack: (() -> Unit)? = null,
     onCopyFileRequest: (suspend () -> Boolean)? = null,
     modifier: Modifier
 ) {
@@ -171,13 +173,22 @@ fun MediaRenderScreen(
     } else x.trackTitle
     fun artistOf(x: MediaPlaybackSession): String = if (!x.hasEmbeddedArtist) strings.defaultMediaArtist else x.trackArtist
 
+    LaunchedEffect(currentLang) {
+        controller.setDisplayLocale(Locale.forLanguageTag(currentLang.code))
+    }
     LaunchedEffect(session) {
         controller.init(context)
         if (!controller.isKnown(session) && !session.isClosed) controller.attach(session, titleOf(session))
     }
     val active by controller.session.collectAsState()
     val s = active ?: session
+    LaunchedEffect(active, session.isClosed) {
+        if (active == null && session.isClosed && onNavigateBack != null) {
+            onNavigateBack()
+        }
+    }
     val isPlaying by controller.isPlaying.collectAsState()
+    val seekRevision by controller.seekRevision.collectAsState()
     val speed by controller.speed.collectAsState()
     val queue by controller.queue.collectAsState()
     val queueIndex by controller.index.collectAsState()
@@ -272,6 +283,8 @@ fun MediaRenderScreen(
         var singleTapJob by remember { mutableStateOf<Job?>(null) }
         var aspectMode by remember { mutableStateOf(VideoAspectMode.FIT) }
         var showVideoHud by remember { mutableStateOf(true) }
+        var didAdjustBrightness by remember { mutableStateOf(false) }
+        var didPrimeInitialFrame by remember { mutableStateOf(false) }
         var gestureIndicatorText by remember { mutableStateOf<String?>(null) }
         var videoTextureView by remember { mutableStateOf<TextureView?>(null) }
         val frameText = remember(s) { FrameTextSelectionState() }
@@ -282,8 +295,10 @@ fun MediaRenderScreen(
         val clipboard = remember(context) { context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager }
         val supportState = LocalSupportState.current
 
+        val frameHandleRadiusPx = with(androidx.compose.ui.platform.LocalDensity.current) { 9.dp.toPx() }
+
         fun showFrameSelectionMenu() {
-            val bounds = frameText.selectionBounds() ?: return
+            val bounds = frameText.selectionBounds(frameHandleRadiusPx) ?: return
             frameSelectionMenu.show(
                 rectInRoot = bounds.translate(videoRootOffset.value),
                 menuActions = SelectionMenuActions(
@@ -309,6 +324,15 @@ fun MediaRenderScreen(
             onDispose {
                 singleTapJob?.cancel()
                 try { s.mediaPlayer.setOnVideoSizeChangedListener(null) } catch (_: Exception) {}
+                if (didAdjustBrightness) {
+                    (context as? Activity)?.window?.let { win ->
+                        try {
+                            win.attributes = win.attributes.apply {
+                                screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                            }
+                        } catch (_: Throwable) {}
+                    }
+                }
             }
         }
 
@@ -333,7 +357,7 @@ fun MediaRenderScreen(
             }
         }
 
-        LaunchedEffect(s, isPrepared, videoRotation) {
+        LaunchedEffect(s, isPrepared, videoRotation, videoTextureView) {
             if (isPrepared) {
                 try {
                     duration = s.mediaPlayer.duration.toFloat().coerceAtLeast(1f)
@@ -343,6 +367,15 @@ fun MediaRenderScreen(
                         val (rw, rh) = s.resolveDisplayVideoSize(w, h)
                         if (rw > 0 && rh > 0) videoAspectRatio = (rw.toFloat() / rh.toFloat()).coerceIn(0.2f, 5.0f)
                     }
+                    // Render the initial paused frame once when prepareAsync finishes after TextureView is available
+                    if (!didPrimeInitialFrame && !latestIsPlaying && !controller.isAutoPlayPending &&
+                        !s.mediaPlayer.isPlaying && videoTextureView?.isAvailable == true
+                    ) {
+                        didPrimeInitialFrame = true
+                        try {
+                            s.mediaPlayer.seekTo(s.mediaPlayer.currentPosition.coerceAtLeast(1))
+                        } catch (_: Throwable) {}
+                    }
                 } catch (_: Exception) {}
             } else {
                 duration = 1f
@@ -351,7 +384,7 @@ fun MediaRenderScreen(
             }
         }
 
-        LaunchedEffect(s, isPrepared, isPlaying, isDragging) {
+        LaunchedEffect(s, isPrepared, isPlaying, isDragging, seekRevision) {
             if (!isPrepared) {
                 currentPosition = 0f
                 sliderPosition = 0f
@@ -387,7 +420,8 @@ fun MediaRenderScreen(
             frameText.isRecognizing = true
             try {
                 val chars = recognizeFrameChars(frame, currentLang.code, FRAME_OCR_DISPATCHER)
-                if (!latestIsPlaying) frameText.replaceChars(chars)
+                val greenLines = withContext(FRAME_OCR_DISPATCHER) { detectGreenLineIndices(frame, chars) }
+                if (!latestIsPlaying) frameText.replaceChars(chars, greenLines)
             } catch (ce: kotlinx.coroutines.CancellationException) {
                 throw ce
             } catch (_: Throwable) {
@@ -420,6 +454,20 @@ fun MediaRenderScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (onNavigateBack != null) {
+                            OutlinedButton(
+                                onClick = onNavigateBack,
+                                modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                                contentPadding = PaddingValues(0.dp)
+                            ) {
+                                Icon(
+                                    imageVector = AppIcons.ArrowBack,
+                                    contentDescription = strings.backButton,
+                                    tint = palette.primaryText,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
                         SettingsLauncherButton(
                             onClick = onOpenSettingsRequest,
                             shape = ButtonDefaults.outlinedShape
@@ -429,17 +477,15 @@ fun MediaRenderScreen(
                                 onClick = {
                                     uiScope.launch {
                                         val ok = try { onCopyFileRequest() } catch (ce: kotlinx.coroutines.CancellationException) { throw ce } catch (_: Throwable) { false }
-                                        Toast.makeText(
-                                            context,
-                                            if (ok) strings.copiedFileMessage else strings.copyFileFailedMessage,
-                                            Toast.LENGTH_SHORT
-                                        ).show()
+                                        if (!ok) {
+                                            Toast.makeText(context, strings.copyFileFailedMessage, Toast.LENGTH_SHORT).show()
+                                        }
                                     }
                                 },
                                 modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                             ) {
                                 Icon(
-                                    imageVector = AppIcons.ContentCopy,
+                                    imageVector = AppIcons.Share,
                                     contentDescription = strings.copyFileAction,
                                     tint = palette.primaryText,
                                     modifier = Modifier.size(18.dp)
@@ -672,9 +718,13 @@ fun MediaRenderScreen(
                                 var moved = false
                                 var multiTouch = false
                                 var frameLongPress = false
-                                val frameHandle = if (!latestIsPlaying) frameText.handleAt(downPos, 38.dp.toPx()) else 0
+                                val frameHandle = if (!latestIsPlaying) {
+                                    frameText.handleAt(downPos, 38.dp.toPx(), 9.dp.toPx())
+                                } else {
+                                    0
+                                }
                                 if (frameHandle != 0) {
-                                    frameText.beginHandleDrag(frameHandle)
+                                    frameText.beginHandleDrag(frameHandle, downPos)
                                     frameSelectionMenu.hide()
                                 }
                                 val frameLongPressJob = if (frameHandle == 0 && !latestIsPlaying && frameText.chars.isNotEmpty()) {
@@ -744,6 +794,7 @@ fun MediaRenderScreen(
                                         }
                                         if (verticalMode == 1 && activity != null) {
                                             curBrightness = (curBrightness - panChange.y / (size.height.coerceAtLeast(200) * 0.65f)).coerceIn(0.05f, 1f)
+                                            didAdjustBrightness = true
                                             activity.window.attributes = activity.window.attributes.apply {
                                                 screenBrightness = curBrightness
                                             }
@@ -853,28 +904,30 @@ fun MediaRenderScreen(
                             postTranslate(videoOffset.x, videoOffset.y)
                         }
                     }
+                    val latestTransformMatrix by rememberUpdatedState(transformMatrix)
 
                     AndroidView(
                         factory = { ctx ->
                             TextureView(ctx).apply {
                                 videoTextureView = this
                                 isOpaque = false
-                                setTransform(transformMatrix)
+                                setTransform(latestTransformMatrix)
                                 surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                                     override fun onSurfaceTextureAvailable(surfaceTexture: SurfaceTexture, width: Int, height: Int) {
                                         val surf = Surface(surfaceTexture)
                                         tag = surf
-                                        setTransform(transformMatrix)
+                                        setTransform(latestTransformMatrix)
                                         try {
                                             s.mediaPlayer.setSurface(surf)
-                                            if (isPrepared && !s.mediaPlayer.isPlaying) {
+                                            if (isPrepared && !s.mediaPlayer.isPlaying && !controller.isAutoPlayPending) {
+                                                didPrimeInitialFrame = true
                                                 s.mediaPlayer.seekTo(s.mediaPlayer.currentPosition.coerceAtLeast(1))
                                             }
                                         } catch (_: Exception) {}
                                     }
 
                                     override fun onSurfaceTextureSizeChanged(surfaceTexture: SurfaceTexture, width: Int, height: Int) {
-                                        setTransform(transformMatrix)
+                                        setTransform(latestTransformMatrix)
                                     }
 
                                     override fun onSurfaceTextureDestroyed(surfaceTexture: SurfaceTexture): Boolean {
@@ -903,10 +956,10 @@ fun MediaRenderScreen(
                         (boxW - fittedW * videoScale) / 2f + videoOffset.x + fittedW * videoScale,
                         (boxH - fittedH * videoScale) / 2f + videoOffset.y + fittedH * videoScale
                     )
-                    SideEffect { frameText.updatePlacement(displayedFrameRect) }
+                    SideEffect { frameText.updatePlacement(displayedFrameRect, boxW, boxH) }
                     FrameTextSelectionOverlay(
                         state = frameText,
-                        accent = palette.accent,
+                        isDarkTheme = true,
                         modifier = Modifier.fillMaxSize()
                     )
 
@@ -942,7 +995,7 @@ fun MediaRenderScreen(
                     val rawFrameTop = (boxH - zh) / 2f + videoOffset.y
 
                     val graphicCues = subtitleCues.filter { it.isGraphical && it.bitmapPng != null }
-                    if (graphicCues.isNotEmpty() || subtitle != null) {
+                    if (graphicCues.isNotEmpty()) {
                         Box(
                             modifier = Modifier
                                 .align(Alignment.TopStart)
@@ -950,42 +1003,52 @@ fun MediaRenderScreen(
                                 .size(with(density) { zw.toDp() }, with(density) { zh.toDp() })
                         ) {
                             for (cue in graphicCues) {
-                                val pngBytes = cue.bitmapPng ?: continue
-                                val bmp by produceState<ImageBitmap?>(initialValue = null, key1 = cue) {
-                                    value = withContext(Dispatchers.Default) {
-                                        try { BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size)?.asImageBitmap() } catch (_: Exception) { null }
+                                key(cue) {
+                                    val pngBytes = cue.bitmapPng
+                                    if (pngBytes != null) {
+                                        val bmp by produceState<ImageBitmap?>(initialValue = null, key1 = cue) {
+                                            value = withContext(Dispatchers.Default) {
+                                                try { BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size)?.asImageBitmap() } catch (_: Exception) { null }
+                                            }
+                                        }
+                                        val loadedBmp = bmp
+                                        if (loadedBmp != null) {
+                                            val cw = cue.canvasWidth.coerceAtLeast(1).toFloat()
+                                            val ch = cue.canvasHeight.coerceAtLeast(1).toFloat()
+                                            val rx = (cue.rectX / cw) * zw
+                                            val ry = (cue.rectY / ch) * zh
+                                            val rw = (cue.rectW.coerceAtLeast(1) / cw) * zw
+                                            val rh = (cue.rectH.coerceAtLeast(1) / ch) * zh
+                                            Image(
+                                                bitmap = loadedBmp,
+                                                contentDescription = null,
+                                                contentScale = ContentScale.FillBounds,
+                                                modifier = Modifier
+                                                    .offset { IntOffset(rx.roundToInt(), ry.roundToInt()) }
+                                                    .size(with(density) { rw.toDp() }, with(density) { rh.toDp() })
+                                            )
+                                        }
                                     }
                                 }
-                                val loadedBmp = bmp ?: continue
-                                val cw = cue.canvasWidth.coerceAtLeast(1).toFloat()
-                                val ch = cue.canvasHeight.coerceAtLeast(1).toFloat()
-                                val rx = (cue.rectX / cw) * zw
-                                val ry = (cue.rectY / ch) * zh
-                                val rw = (cue.rectW.coerceAtLeast(1) / cw) * zw
-                                val rh = (cue.rectH.coerceAtLeast(1) / ch) * zh
-                                Image(
-                                    bitmap = loadedBmp,
-                                    contentDescription = null,
-                                    contentScale = ContentScale.FillBounds,
-                                    modifier = Modifier
-                                        .offset { IntOffset(rx.roundToInt(), ry.roundToInt()) }
-                                        .size(with(density) { rw.toDp() }, with(density) { rh.toDp() })
-                                )
-                            }
-                            subtitle?.let { text ->
-                                SubtitleOverlay(
-                                    text,
-                                    Modifier
-                                        .align(Alignment.BottomCenter)
-                                        .padding(
-                                            bottom = with(density) { (zh * 0.05f).toDp() }.coerceAtLeast(6.dp),
-                                            start = 12.dp,
-                                            end = 12.dp
-                                        ),
-                                    fontSize = with(density) { (zh * 0.055f).toSp() }.value.coerceIn(12f, 22f).sp
-                                )
                             }
                         }
+                    }
+
+                    // Anchor text subtitles to the visible viewport so CROP and pinch-to-zoom never push captions off-screen
+                    subtitle?.let { text ->
+                        val textBottomPad = when {
+                            isInPip -> 6.dp
+                            showVideoHud -> 156.dp
+                            else -> with(density) { (minOf(boxH, zh) * 0.05f).toDp() }.coerceIn(12.dp, 36.dp)
+                        }
+                        SubtitleOverlay(
+                            text = text,
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .then(if (isInPip) Modifier else Modifier.navigationBarsPadding().displayCutoutPadding())
+                                .padding(bottom = textBottomPad, start = 14.dp, end = 14.dp),
+                            fontSize = with(density) { (minOf(boxH, zh) * 0.055f).toSp() }.value.coerceIn(12f, 22f).sp
+                        )
                     }
 
                     if (showVideoHud && !isInPip) {

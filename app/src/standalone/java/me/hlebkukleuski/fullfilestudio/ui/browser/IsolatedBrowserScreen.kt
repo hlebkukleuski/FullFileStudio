@@ -22,6 +22,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.view.ViewGroup
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
@@ -54,6 +55,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -64,6 +66,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -98,6 +101,7 @@ internal fun IsolatedBrowserScreen(
 
     BackHandler {
         when {
+            session.fullscreenCustomView != null -> session.exitFullscreenCustomView()
             findVisible -> {
                 findVisible = false
                 findQuery = ""
@@ -107,6 +111,8 @@ internal fun IsolatedBrowserScreen(
             else -> onClose()
         }
     }
+
+    val customFullscreenView = session.fullscreenCustomView
 
     fun copyLink() {
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -122,16 +128,16 @@ internal fun IsolatedBrowserScreen(
         }
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(palette.background)
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .imePadding()
-    ) {
-        Surface(color = palette.surface) {
-            Column {
+    Box(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(palette.background)
+                .navigationBarsPadding()
+                .imePadding()
+        ) {
+            Surface(color = palette.surface) {
+                Column(modifier = Modifier.statusBarsPadding()) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -230,6 +236,31 @@ internal fun IsolatedBrowserScreen(
                 } else {
                     HorizontalDivider(color = palette.border)
                 }
+                if (session.isRendererUnresponsive) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(palette.surfaceElevated)
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = strings.htmlSandboxUnresponsiveMessage,
+                            color = palette.primaryText,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = { session.dismissUnresponsiveWarning() }) {
+                            Text(strings.htmlSandboxWaitAction, fontSize = 12.sp)
+                        }
+                        Button(onClick = { session.terminateHungRenderer() }) {
+                            Text(strings.htmlSandboxStopScriptAction, fontSize = 12.sp)
+                        }
+                    }
+                    HorizontalDivider(color = palette.border)
+                }
                 if (findVisible) {
                     LaunchedEffect(Unit) { runCatching { findFocus.requestFocus() } }
                     Row(
@@ -295,7 +326,10 @@ internal fun IsolatedBrowserScreen(
             if (activeWebView != null) {
                 androidx.compose.runtime.key(activeWebView) {
                     AndroidView(
-                        factory = { activeWebView },
+                        factory = {
+                            (activeWebView.parent as? ViewGroup)?.removeView(activeWebView)
+                            activeWebView
+                        },
                         modifier = Modifier.fillMaxSize()
                     )
                 }
@@ -309,15 +343,49 @@ internal fun IsolatedBrowserScreen(
                     verticalArrangement = Arrangement.Center,
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    Text(strings.browserLoadErrorTitle, color = palette.primaryText, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                    Text(
+                        text = when (error) {
+                            BrowserLoadError.RENDERER_CRASHED -> strings.htmlSandboxRendererCrashedTitle
+                            else -> strings.browserLoadErrorTitle
+                        },
+                        color = palette.primaryText,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 18.sp
+                    )
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        text = if (error == BrowserLoadError.CERTIFICATE) strings.browserCertificateError else WebLinks.displayHost(session.url),
+                        text = when (error) {
+                            BrowserLoadError.CERTIFICATE -> strings.browserCertificateError
+                            BrowserLoadError.RENDERER_CRASHED -> strings.htmlSandboxRendererCrashedSubtitle
+                            BrowserLoadError.NETWORK -> WebLinks.displayHost(session.url)
+                        },
                         color = palette.secondaryText,
                         fontSize = 14.sp
                     )
                     Spacer(Modifier.height(16.dp))
                     Button(onClick = { session.reload() }) { Text(strings.browserRetryAction) }
+                }
+            }
+        }
+        }
+
+        // Overlay fullscreen custom view without detaching the underlying WebView
+        if (customFullscreenView != null) {
+            Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+                androidx.compose.runtime.key(customFullscreenView) {
+                    AndroidView(
+                        factory = {
+                            (customFullscreenView.parent as? ViewGroup)?.removeView(customFullscreenView)
+                            customFullscreenView
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+                IconButton(
+                    onClick = { session.exitFullscreenCustomView() },
+                    modifier = Modifier.align(Alignment.TopEnd).statusBarsPadding().padding(12.dp)
+                ) {
+                    Icon(AppIcons.Close, contentDescription = strings.closeBtn, tint = Color.White)
                 }
             }
         }

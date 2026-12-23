@@ -25,35 +25,80 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color as AndroidColor
 import android.graphics.Rect
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.util.Base64
 import android.view.PixelCopy
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.GeolocationPermissions
+import android.webkit.JsPromptResult
+import android.webkit.JsResult
+import android.webkit.PermissionRequest
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.graphics.createBitmap
 import androidx.core.graphics.scale
-import java.io.ByteArrayInputStream
+import java.nio.charset.StandardCharsets
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import me.hlebkukleuski.fullfilestudio.browser.OfflineHtmlSandboxDocument
 import me.hlebkukleuski.fullfilestudio.ui.browser.LinkActionSheet
 import me.hlebkukleuski.fullfilestudio.ui.browser.LocalLinkOpener
+import me.hlebkukleuski.fullfilestudio.ui.icons.AppIcons
 import me.hlebkukleuski.fullfilestudio.ui.theme.LocalAppPalette
 import me.hlebkukleuski.fullfilestudio.ui.theme.LocalAppStrings
 
@@ -160,7 +205,11 @@ internal class HtmlViewerController {
                     src,
                     full,
                     PixelCopy.OnPixelCopyFinishedListener { result ->
-                        if (cont.isActive) cont.resume(result == PixelCopy.SUCCESS)
+                        if (cont.isActive) {
+                            cont.resume(result == PixelCopy.SUCCESS)
+                        } else if (!full.isRecycled) {
+                            full.recycle()
+                        }
                     },
                     Handler(Looper.getMainLooper())
                 )
@@ -193,7 +242,11 @@ private val DATA_IMAGE_REGEX = Regex(
     RegexOption.IGNORE_CASE
 )
 
-internal fun extractHtmlEmbeddedDataImages(htmlSource: String, maxImages: Int = 12): List<Bitmap> {
+internal fun extractHtmlEmbeddedDataImages(
+    htmlSource: String,
+    maxImages: Int = 12,
+    isolatedDecoder: ((ByteArray, Int) -> Bitmap?)? = null
+): List<Bitmap> {
     if (htmlSource.isEmpty()) return emptyList()
     val out = ArrayList<Bitmap>()
     for (match in DATA_IMAGE_REGEX.findAll(htmlSource)) {
@@ -202,16 +255,28 @@ internal fun extractHtmlEmbeddedDataImages(htmlSource: String, maxImages: Int = 
         if (b64.isEmpty() || b64.length > 8 * 1024 * 1024) continue
         try {
             val raw = Base64.decode(b64, Base64.DEFAULT)
-            if (raw.size <= 32) continue
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeByteArray(raw, 0, raw.size, bounds)
-            var sample = 1
-            while (bounds.outWidth / sample > 1440 || bounds.outHeight / sample > 1440) sample *= 2
-            val opts = BitmapFactory.Options().apply {
-                inSampleSize = sample
-                inPreferredConfig = Bitmap.Config.ARGB_8888
+            if (raw.size <= 32 || raw.size > 6 * 1024 * 1024) continue
+            val bmp = if (isolatedDecoder != null) {
+                isolatedDecoder(raw, 1440)
+            } else {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(raw, 0, raw.size, bounds)
+                val outW = bounds.outWidth
+                val outH = bounds.outHeight
+                if (outW <= 0 || outH <= 0 ||
+                    outW > 16384 || outH > 16384 ||
+                    outW.toLong() * outH.toLong() > 64_000_000L
+                ) {
+                    continue
+                }
+                var sample = 1
+                while (outW / sample > 1440 || outH / sample > 1440) sample *= 2
+                val opts = BitmapFactory.Options().apply {
+                    inSampleSize = sample
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                }
+                BitmapFactory.decodeByteArray(raw, 0, raw.size, opts)
             }
-            val bmp = BitmapFactory.decodeByteArray(raw, 0, raw.size, opts)
             if (bmp != null && bmp.width >= 16 && bmp.height >= 16) {
                 out.add(bmp)
             } else {
@@ -227,93 +292,8 @@ internal fun extractHtmlEmbeddedDataImages(htmlSource: String, maxImages: Int = 
  * declarations before locating an opening `<head>` tag, preventing `<!-- <head> --><head>` comment
  * smuggling from neutralizing the injected Content-Security-Policy `<meta>` tag.
  */
-internal fun injectSandboxCspHeader(htmlSource: String, cspAndThemeHeader: String): String {
-    var i = 0
-    val len = htmlSource.length
-    var htmlOpenTagEnd = -1
-    var doctypeEnd = -1
-
-    while (i < len) {
-        val lt = htmlSource.indexOf('<', i)
-        if (lt < 0) break
-        if (lt + 4 <= len && htmlSource.startsWith("<!--", lt)) {
-            val closeComment = htmlSource.indexOf("-->", lt + 4)
-            if (closeComment < 0) break
-            i = closeComment + 3
-            continue
-        }
-        if (lt + 9 <= len && htmlSource.regionMatches(lt, "<!doctype", 0, 9, ignoreCase = true)) {
-            val gt = htmlSource.indexOf('>', lt + 9)
-            if (gt < 0) break
-            doctypeEnd = gt + 1
-            i = gt + 1
-            continue
-        }
-        if (lt + 5 <= len && htmlSource.regionMatches(lt, "<head", 0, 5, ignoreCase = true) &&
-            (lt + 5 == len || htmlSource[lt + 5].isWhitespace() || htmlSource[lt + 5] == '>' || htmlSource[lt + 5] == '/')
-        ) {
-            val gt = findTagCloseOutsideQuotes(htmlSource, lt + 5)
-            if (gt >= 0) {
-                return buildString(len + cspAndThemeHeader.length + 16) {
-                    append(htmlSource, 0, gt + 1)
-                    append('\n')
-                    append(cspAndThemeHeader)
-                    append(htmlSource, gt + 1, len)
-                }
-            }
-            break
-        }
-        if (htmlOpenTagEnd < 0 && lt + 5 <= len && htmlSource.regionMatches(lt, "<html", 0, 5, ignoreCase = true) &&
-            (lt + 5 == len || htmlSource[lt + 5].isWhitespace() || htmlSource[lt + 5] == '>')
-        ) {
-            val gt = findTagCloseOutsideQuotes(htmlSource, lt + 5)
-            if (gt >= 0) {
-                htmlOpenTagEnd = gt + 1
-                i = gt + 1
-                continue
-            }
-        }
-        val nextGt = findTagCloseOutsideQuotes(htmlSource, lt + 1)
-        i = if (nextGt >= 0) nextGt + 1 else lt + 1
-    }
-
-    if (htmlOpenTagEnd >= 0) {
-        return buildString(len + cspAndThemeHeader.length + 32) {
-            append(htmlSource, 0, htmlOpenTagEnd)
-            append("<head>")
-            append(cspAndThemeHeader)
-            append("</head>")
-            append(htmlSource, htmlOpenTagEnd, len)
-        }
-    }
-    if (doctypeEnd >= 0) {
-        return buildString(len + cspAndThemeHeader.length + 48) {
-            append(htmlSource, 0, doctypeEnd)
-            append("<html><head>")
-            append(cspAndThemeHeader)
-            append("</head><body>")
-            append(htmlSource, doctypeEnd, len)
-            append("</body></html>")
-        }
-    }
-    return "<!DOCTYPE html><html><head>$cspAndThemeHeader</head><body>$htmlSource</body></html>"
-}
-
-private fun findTagCloseOutsideQuotes(src: String, startIdx: Int): Int {
-    var quote: Char = '\u0000'
-    var idx = startIdx
-    while (idx < src.length) {
-        val ch = src[idx]
-        if (quote != '\u0000') {
-            if (ch == quote) quote = '\u0000'
-        } else {
-            if (ch == '"' || ch == '\'') quote = ch
-            else if (ch == '>') return idx
-        }
-        idx++
-    }
-    return -1
-}
+internal fun injectSandboxCspHeader(htmlSource: String, cspAndThemeHeader: String): String =
+    OfflineHtmlSandboxDocument.injectHeadContentCommentSafe(htmlSource, cspAndThemeHeader)
 
 @Composable
 internal fun OfflineHtmlViewer(
@@ -324,12 +304,17 @@ internal fun OfflineHtmlViewer(
     controller: HtmlViewerController,
     blockedExternalUrlPrompt: String?,
     onBlockedUrlChanged: (String?) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onOpenInJsSandbox: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val linkOpener = LocalLinkOpener.current
     val palette = LocalAppPalette.current
     val strings = LocalAppStrings.current
+
+    val hasScripts = remember(htmlSource) {
+        OfflineHtmlSandboxDocument.containsExecutableScripts(htmlSource)
+    }
 
     val bgHex = remember(palette.canvasBackground) {
         String.format(
@@ -360,32 +345,34 @@ internal fun OfflineHtmlViewer(
     }
 
     val sandboxedHtml = remember(htmlSource, bgHex, fgHex, accentHex, palette.isDark) {
-        val cspAndThemeHeader = """
-            <meta charset="UTF-8">
-            <meta name="viewport" content="width=device-width, initial-scale=1.0">
-            <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; object-src 'none'; style-src 'unsafe-inline' data:; img-src data: blob: about:; font-src data:; media-src data: blob:; connect-src 'none'; form-action 'none';">
-            <style id="ffs-theme-defaults">
-                :root { color-scheme: ${if (palette.isDark) "dark" else "light"}; }
-                html, body {
-                    background-color: $bgHex !important;
-                    color: $fgHex !important;
-                    font-family: sans-serif;
-                    line-height: 1.5;
-                    margin: 12px;
-                    word-wrap: break-word;
-                }
-                a { color: $accentHex !important; }
-                img, svg, video, canvas, table { max-width: 100%; height: auto; }
-                pre, code { overflow-x: auto; max-width: 100%; }
-            </style>
-        """.trimIndent()
-        injectSandboxCspHeader(htmlSource, cspAndThemeHeader)
+        OfflineHtmlSandboxDocument.prepareDocumentHtml(
+            rawHtml = htmlSource,
+            javascriptEnabled = false,
+            isDarkTheme = palette.isDark,
+            bgHex = bgHex,
+            fgHex = fgHex,
+            accentHex = accentHex,
+            forceAppTheme = false
+        )
     }
+    val documentBytes = remember(sandboxedHtml) {
+        sandboxedHtml.toByteArray(StandardCharsets.UTF_8)
+    }
+    val documentBytesRef = remember { AtomicReference(documentBytes) }
+    documentBytesRef.set(documentBytes)
 
-    val webView = remember(context) {
+    var rendererCrashed by remember { mutableStateOf(false) }
+    var webViewGeneration by remember { mutableIntStateOf(0) }
+    val currentOnBlockedUrlChanged by androidx.compose.runtime.rememberUpdatedState(onBlockedUrlChanged)
+
+    val webView = remember(context, webViewGeneration) {
         WebView(context).apply {
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+            setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, true)
             settings.apply {
                 javaScriptEnabled = false
+                javaScriptCanOpenWindowsAutomatically = false
+                setSupportMultipleWindows(false)
                 blockNetworkLoads = true
                 blockNetworkImage = true
                 allowFileAccess = false
@@ -399,31 +386,137 @@ internal fun OfflineHtmlViewer(
                 databaseEnabled = false
                 setGeolocationEnabled(false)
                 mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                safeBrowsingEnabled = false
+                cacheMode = WebSettings.LOAD_NO_CACHE
                 builtInZoomControls = true
                 displayZoomControls = false
                 useWideViewPort = true
                 loadWithOverviewMode = true
                 defaultTextEncodingName = "UTF-8"
             }
+            try {
+                CookieManager.getInstance().setAcceptCookie(false)
+                CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
+            } catch (_: Throwable) {}
+            webViewClient = object : WebViewClient() {
+                override fun shouldInterceptRequest(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): WebResourceResponse? = OfflineHtmlSandboxDocument.interceptRequest(
+                    url = request?.url,
+                    documentBytes = documentBytesRef.get(),
+                    javascriptEnabled = false,
+                    isForMainFrame = request?.isForMainFrame ?: false
+                )
+
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): Boolean {
+                    val targetUrl = request?.url?.toString() ?: return true
+                    if (OfflineHtmlSandboxDocument.isInDocumentNavigation(targetUrl)) {
+                        return false
+                    }
+                    if (OfflineHtmlSandboxDocument.isVirtualOriginUrl(targetUrl)) {
+                        return true
+                    }
+                    if (request.isForMainFrame && request.hasGesture()) {
+                        val lower = targetUrl.trim().lowercase(Locale.ROOT)
+                        if (targetUrl.length <= 4096 &&
+                            !lower.startsWith("data:") &&
+                            !lower.startsWith("blob:") &&
+                            !lower.startsWith("javascript:")
+                        ) {
+                            currentOnBlockedUrlChanged(targetUrl)
+                        }
+                    }
+                    return true
+                }
+
+                override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                    controller.attach(null)
+                    rendererCrashed = true
+                    try {
+                        (view.parent as? ViewGroup)?.removeView(view)
+                        view.destroy()
+                    } catch (_: Throwable) {}
+                    return true
+                }
+            }
+            webChromeClient = object : WebChromeClient() {
+                override fun onPermissionRequest(request: PermissionRequest) {
+                    request.deny()
+                }
+
+                override fun onGeolocationPermissionsShowPrompt(origin: String?, callback: GeolocationPermissions.Callback) {
+                    callback.invoke(origin, false, false)
+                }
+
+                override fun onShowFileChooser(
+                    webView: WebView,
+                    filePathCallback: ValueCallback<Array<Uri>>,
+                    fileChooserParams: FileChooserParams
+                ): Boolean {
+                    filePathCallback.onReceiveValue(null)
+                    return true
+                }
+
+                override fun onCreateWindow(
+                    view: WebView,
+                    isDialog: Boolean,
+                    isUserGesture: Boolean,
+                    resultMsg: android.os.Message?
+                ): Boolean = false
+
+                override fun onJsAlert(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
+                    result?.cancel()
+                    return true
+                }
+
+                override fun onJsConfirm(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
+                    result?.cancel()
+                    return true
+                }
+
+                override fun onJsPrompt(
+                    view: WebView?,
+                    url: String?,
+                    message: String?,
+                    defaultValue: String?,
+                    result: JsPromptResult?
+                ): Boolean {
+                    result?.cancel()
+                    return true
+                }
+
+                override fun onJsBeforeUnload(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
+                    result?.confirm()
+                    return true
+                }
+            }
         }
     }
 
     DisposableEffect(webView, controller) {
-        controller.attach(webView)
+        if (!rendererCrashed) {
+            controller.attach(webView)
+        }
         onDispose {
             controller.attach(null)
             try {
                 webView.stopLoading()
                 webView.loadUrl("about:blank")
                 webView.clearHistory()
+                webView.clearCache(true)
+                (webView.parent as? ViewGroup)?.removeView(webView)
                 webView.removeAllViews()
                 webView.destroy()
             } catch (_: Throwable) {}
         }
     }
 
-    LaunchedEffect(searchQuery, isSearchVisible, webView) {
-        if (isSearchVisible && searchQuery.trim().isNotEmpty()) {
+    LaunchedEffect(searchQuery, isSearchVisible, webView, rendererCrashed) {
+        if (!rendererCrashed && isSearchVisible && searchQuery.trim().isNotEmpty()) {
             controller.syncLiveQuery(searchQuery)
         } else {
             controller.clearMatches()
@@ -438,65 +531,122 @@ internal fun OfflineHtmlViewer(
         )
     }
 
-    AndroidView(
-        factory = {
-            webView.apply {
-                webViewClient = object : WebViewClient() {
-                    override fun shouldInterceptRequest(
-                        view: WebView?,
-                        request: WebResourceRequest?
-                    ): WebResourceResponse? {
-                        val scheme = request?.url?.scheme?.lowercase(Locale.ROOT) ?: ""
-                        if (scheme in setOf("about", "data")) {
-                            return super.shouldInterceptRequest(view, request)
-                        }
-                        return WebResourceResponse(
-                            "text/plain",
-                            "UTF-8",
-                            403,
-                            "Blocked by FullFileStudio Offline Sandbox",
-                            emptyMap(),
-                            ByteArrayInputStream(ByteArray(0))
+    Column(modifier = modifier.fillMaxSize()) {
+        if (hasScripts && onOpenInJsSandbox != null) {
+            Surface(color = palette.surfaceElevated) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = AppIcons.Lock,
+                        contentDescription = null,
+                        tint = palette.accent,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = strings.htmlSandboxScriptHint,
+                        color = palette.secondaryText,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedButton(
+                        onClick = onOpenInJsSandbox,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, palette.accent.copy(alpha = 0.6f)),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.height(34.dp)
+                    ) {
+                        Icon(
+                            imageVector = AppIcons.Play,
+                            contentDescription = null,
+                            tint = palette.accent,
+                            modifier = Modifier.size(14.dp)
                         )
-                    }
-
-                    override fun shouldOverrideUrlLoading(
-                        view: WebView?,
-                        request: WebResourceRequest?
-                    ): Boolean {
-                        val targetUrl = request?.url?.toString() ?: return true
-                        if (targetUrl.startsWith("about:blank#")) {
-                            return false
-                        }
-                        onBlockedUrlChanged(targetUrl)
-                        return true
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = strings.openHtmlJsSandboxButton,
+                            color = palette.accent,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1
+                        )
                     }
                 }
             }
-        },
-        update = { view ->
-            view.setBackgroundColor(
-                AndroidColor.rgb(
-                    (palette.canvasBackground.red * 255).roundToInt(),
-                    (palette.canvasBackground.green * 255).roundToInt(),
-                    (palette.canvasBackground.blue * 255).roundToInt()
-                )
-            )
-            if (view.settings.textZoom != htmlBrowserZoomPercent) {
-                view.settings.textZoom = htmlBrowserZoomPercent
+            HorizontalDivider(color = palette.border)
+        }
+
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            if (!rendererCrashed) {
+                key(webView) {
+                    AndroidView(
+                        factory = { webView },
+                        update = { view ->
+                            view.setBackgroundColor(
+                                AndroidColor.rgb(
+                                    (palette.canvasBackground.red * 255).roundToInt(),
+                                    (palette.canvasBackground.green * 255).roundToInt(),
+                                    (palette.canvasBackground.blue * 255).roundToInt()
+                                )
+                            )
+                            if (view.settings.textZoom != htmlBrowserZoomPercent) {
+                                view.settings.textZoom = htmlBrowserZoomPercent
+                            }
+                            if (view.tag !== sandboxedHtml) {
+                                view.tag = sandboxedHtml
+                                view.loadUrl(OfflineHtmlSandboxDocument.ENTRY_URL)
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(palette.background)
+                        .padding(24.dp),
+                    verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Icon(
+                        AppIcons.Lock,
+                        contentDescription = null,
+                        tint = palette.accent,
+                        modifier = Modifier.size(36.dp)
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        text = strings.htmlSandboxRendererCrashedTitle,
+                        color = palette.primaryText,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 18.sp,
+                        textAlign = TextAlign.Center
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = strings.htmlSandboxRendererCrashedSubtitle,
+                        color = palette.secondaryText,
+                        fontSize = 14.sp,
+                        textAlign = TextAlign.Center
+                    )
+                    Spacer(Modifier.height(16.dp))
+                    Button(
+                        onClick = {
+                            rendererCrashed = false
+                            webViewGeneration++
+                        }
+                    ) {
+                        Text(strings.browserRetryAction)
+                    }
+                }
             }
-            val contentHash = sandboxedHtml.hashCode()
-            if (view.tag != contentHash) {
-                view.tag = contentHash
-                view.loadDataWithBaseURL(
-                    "about:blank",
-                    sandboxedHtml,
-                    "text/html",
-                    "UTF-8",
-                    null
-                )
-            }
-        },
-        modifier = modifier.fillMaxSize()
-    )
+        }
+    }
 }

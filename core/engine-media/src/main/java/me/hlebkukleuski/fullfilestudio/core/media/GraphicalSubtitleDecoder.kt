@@ -36,6 +36,11 @@ object GraphicalSubtitleDecoder {
     private const val MAX_BITMAP_DIM = 4096
     private const val MAX_BITMAP_PIXELS = 4096 * 2160
     private const val MAX_TOTAL_PNG_BYTES = 32 * 1024 * 1024
+    private const val MAX_PGS_OBJECTS = 64
+    private const val MAX_PGS_OBJECT_BYTES = 2 * 1024 * 1024
+    private const val MAX_PGS_TOTAL_OBJECT_BYTES = 16 * 1024 * 1024
+    private const val MAX_DVB_REGIONS = 32
+    private const val MAX_DVB_TOTAL_REGION_BYTES = 16 * 1024 * 1024
 
     fun decodeTrack(
         codecOrMime: String,
@@ -104,6 +109,7 @@ object GraphicalSubtitleDecoder {
         val pendingCompObjs = ArrayList<PgsCompObj>()
         val rawCues = ArrayList<SubtitleCue>()
         var totalPngBytes = 0
+        var totalPgsObjBytes = 0
 
         fun flushOpenCueEnd(endMs: Long) {
             if (rawCues.isNotEmpty()) {
@@ -140,7 +146,7 @@ object GraphicalSubtitleDecoder {
 
             for (co in pendingCompObjs) {
                 val obj = objects[co.objectId] ?: continue
-                if (obj.width <= 0 || obj.height <= 0 || obj.width * obj.height > MAX_BITMAP_PIXELS) continue
+                if (obj.width <= 0 || obj.height <= 0 || obj.width.toLong() * obj.height.toLong() > MAX_BITMAP_PIXELS.toLong()) continue
                 val pix = decodePgsRle(obj.data.toByteArray(), obj.width, obj.height, pal) ?: continue
                 decodedParts.add(Triple(co, obj.width, obj.height to pix))
                 minX = minOf(minX, co.x)
@@ -155,7 +161,7 @@ object GraphicalSubtitleDecoder {
             val outW = (maxX - minX).coerceAtMost(MAX_BITMAP_DIM)
             val outH = (maxY - minY).coerceAtMost(MAX_BITMAP_DIM)
             flushOpenCueEnd(ptsMs)
-            if (outW * outH > MAX_BITMAP_PIXELS) return
+            if (outW.toLong() * outH.toLong() > MAX_BITMAP_PIXELS.toLong()) return
             val merged = IntArray(outW * outH)
             for ((co, ow, hAndPix) in decodedParts) {
                 val oh = hAndPix.first
@@ -229,11 +235,28 @@ object GraphicalSubtitleDecoder {
                             if (isFirst && segLen >= 11) {
                                 val ow = u16(block, dataStart + 7)
                                 val oh = u16(block, dataStart + 9)
-                                val bos = ByteArrayOutputStream((segLen - 11).coerceAtLeast(64))
-                                bos.write(block, dataStart + 11, dataEnd - (dataStart + 11))
-                                objects[objId] = PgsObjBuffer(ow, oh, bos)
+                                val chunkLen = dataEnd - (dataStart + 11)
+                                val prevBytes = objects[objId]?.data?.size() ?: 0
+                                if ((objects.containsKey(objId) || objects.size < MAX_PGS_OBJECTS) &&
+                                    chunkLen in 0..MAX_PGS_OBJECT_BYTES &&
+                                    totalPgsObjBytes - prevBytes + chunkLen <= MAX_PGS_TOTAL_OBJECT_BYTES
+                                ) {
+                                    totalPgsObjBytes = (totalPgsObjBytes - prevBytes).coerceAtLeast(0) + chunkLen
+                                    val bos = ByteArrayOutputStream(chunkLen.coerceAtLeast(64))
+                                    bos.write(block, dataStart + 11, chunkLen)
+                                    objects[objId] = PgsObjBuffer(ow, oh, bos)
+                                }
                             } else if (!isFirst) {
-                                objects[objId]?.data?.write(block, dataStart + 4, dataEnd - (dataStart + 4))
+                                val existingObj = objects[objId]
+                                val chunkLen = dataEnd - (dataStart + 4)
+                                if (existingObj != null &&
+                                    chunkLen > 0 &&
+                                    existingObj.data.size() + chunkLen <= MAX_PGS_OBJECT_BYTES &&
+                                    totalPgsObjBytes + chunkLen <= MAX_PGS_TOTAL_OBJECT_BYTES
+                                ) {
+                                    existingObj.data.write(block, dataStart + 4, chunkLen)
+                                    totalPgsObjBytes += chunkLen
+                                }
                             }
                         }
                     }
@@ -245,8 +268,10 @@ object GraphicalSubtitleDecoder {
                             if (compState == 0x80) {
                                 objects.clear()
                                 palettes.clear()
+                                totalPgsObjBytes = 0
                             } else if (compState == 0x40) {
                                 objects.clear()
+                                totalPgsObjBytes = 0
                             }
                             activePaletteId = block[dataStart + 9].toInt() and 0xFF
                             val numCompObjs = block[dataStart + 10].toInt() and 0xFF
@@ -282,7 +307,7 @@ object GraphicalSubtitleDecoder {
     }
 
     private fun decodePgsRle(rle: ByteArray, w: Int, h: Int, palette: IntArray): IntArray? {
-        if (w <= 0 || h <= 0 || w * h > MAX_BITMAP_PIXELS) return null
+        if (w <= 0 || h <= 0 || w.toLong() * h.toLong() > MAX_BITMAP_PIXELS.toLong()) return null
         val pixels = IntArray(w * h)
         var p = 0
         var x = 0
@@ -547,6 +572,7 @@ object GraphicalSubtitleDecoder {
         var canvasH = 576
         val cues = ArrayList<SubtitleCue>()
         var totalPngBytes = 0
+        var totalDvbRegionBytes = 0
 
         for ((idx, triple) in sorted.withIndex()) {
             if (cues.size >= MAX_GRAPHICAL_CUES) break
@@ -592,12 +618,24 @@ object GraphicalSubtitleDecoder {
                             val depthCode = (pkt[d + 6].toInt() ushr 2) and 0x07
                             val depthBits = when (depthCode) { 1 -> 2; 2 -> 4; else -> 8 }
                             val clutId = pkt[d + 7].toInt() and 0xFF
-                            val fillIdx = if (depthBits == 8) pkt[d + 8] else ((pkt[d + 9].toInt() ushr 4) and 0x0F).toByte()
+                            val fillIdx = when (depthBits) {
+                                8 -> pkt[d + 8]
+                                4 -> ((pkt[d + 9].toInt() ushr 4) and 0x0F).toByte()
+                                else -> ((pkt[d + 9].toInt() ushr 2) and 0x03).toByte()
+                            }
                             val existing = regions[rId]
+                            val neededBytes = rw.toLong() * rh.toLong()
+                            val prevBytes = existing?.pixels?.size ?: 0
+                            val regionFillFlag = (pkt[d + 1].toInt() and 0x08) != 0
                             val buf = if (existing != null && existing.width == rw && existing.height == rh) {
+                                if (regionFillFlag) existing.pixels.fill(fillIdx)
                                 existing.pixels
-                            } else if (rw * rh <= MAX_BITMAP_PIXELS) {
-                                ByteArray(rw * rh) { fillIdx }
+                            } else if ((existing != null || regions.size < MAX_DVB_REGIONS) &&
+                                neededBytes in 1L..MAX_BITMAP_PIXELS.toLong() &&
+                                totalDvbRegionBytes.toLong() - prevBytes + neededBytes <= MAX_DVB_TOTAL_REGION_BYTES.toLong()
+                            ) {
+                                totalDvbRegionBytes = (totalDvbRegionBytes - prevBytes).coerceAtLeast(0) + neededBytes.toInt()
+                                ByteArray(neededBytes.toInt()) { fillIdx }
                             } else {
                                 ByteArray(0)
                             }

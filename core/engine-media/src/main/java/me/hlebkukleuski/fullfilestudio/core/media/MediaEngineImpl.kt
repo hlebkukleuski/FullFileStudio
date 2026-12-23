@@ -37,6 +37,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.min
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -183,11 +184,21 @@ class MediaPlaybackSession(
     private val hybridPlayer = HybridMediaPlayer()
     val mediaPlayer: MediaPlayer get() = hybridPlayer
     private val sessionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val qualitySwitchLock = Any()
     private var qualitySwitchJob: Job? = null
+    private var errorRecoveryJob: Job? = null
+    @Volatile private var lastFailedQualitySpec: AudioQualitySpec? = null
+    @Volatile private var desiredAudioQualitySpec: AudioQualitySpec = AudioQualitySpec()
+    @Volatile private var desiredAudioManager: AudioManager? = null
+    private val errorFallbackTriggered = AtomicBoolean(false)
 
     val isSoftwarePlayback: Boolean get() = hybridPlayer.isSoftwareAviMode
 
     fun detachSurface(surface: Surface) = hybridPlayer.detachSurface(surface)
+
+    fun setOnSpeedAdjustedListener(listener: ((Float) -> Unit)?) {
+        hybridPlayer.onSpeedAdjusted = listener
+    }
 
     fun softwareAudioTracks(): List<SoftwareAudioTrack> = hybridPlayer.softwareAudioTracks()
 
@@ -197,6 +208,9 @@ class MediaPlaybackSession(
 
     val embeddedSubtitles: StateFlow<List<EmbeddedSubtitle>> get() = hybridPlayer.embeddedSubtitles
 
+    @Volatile var mkvAudioTracks: List<MatroskaSubtitleExtractor.AudioTrackMeta> = emptyList()
+        private set
+
     val activeAudioOutputConfig: StateFlow<Pair<Int, Int>> get() = hybridPlayer.activeAudioOutputConfig
 
     private val _audioTracksRevision = MutableStateFlow(0)
@@ -204,40 +218,122 @@ class MediaPlaybackSession(
 
     fun setAudioQualitySpec(spec: AudioQualitySpec, audioManager: AudioManager? = null) {
         if (isClosed) return
-        val needsPromote = spec.targetSampleRateHz > 0 && !hybridPlayer.isSoftwareAviMode && _isPrepared.value
-        val needsRestoreNative = spec.targetSampleRateHz == 0 && hybridPlayer.isSoftwareAviMode && !hybridPlayer.isExtractorFallbackMode && _isPrepared.value
+        synchronized(qualitySwitchLock) {
+            if (spec != desiredAudioQualitySpec) {
+                lastFailedQualitySpec = null
+            }
+            desiredAudioQualitySpec = spec
+            if (audioManager != null) desiredAudioManager = audioManager
+            if (qualitySwitchJob != null) {
+                return
+            }
+            if (spec == lastFailedQualitySpec) {
+                hybridPlayer.updateAudioQualitySpec(spec, audioManager)
+                return
+            }
+            val needsPromote = spec.targetSampleRateHz > 0 && !hybridPlayer.isSoftwareAviMode && _isPrepared.value
+            val needsRestoreNative = spec.targetSampleRateHz == 0 && hybridPlayer.isSoftwareAviMode && !hybridPlayer.isExtractorFallbackMode && !hybridPlayer.isNativeFallbackAviMode && _isPrepared.value
+            if (!needsPromote && !needsRestoreNative) {
+                hybridPlayer.updateAudioQualitySpec(spec, audioManager)
+                return
+            }
+            qualitySwitchJob = sessionScope.launch {
+                runQualitySwitchLoop()
+            }
+        }
+    }
 
-        hybridPlayer.updateAudioQualitySpec(spec, audioManager)
-        if (!needsPromote && !needsRestoreNative) return
+    suspend fun awaitPendingQualitySwitch() {
+        val job = synchronized(qualitySwitchLock) { qualitySwitchJob }
+        job?.join()
+    }
 
-        qualitySwitchJob?.cancel()
-        qualitySwitchJob = sessionScope.launch {
-            val wasPlaying = try { hybridPlayer.isPlaying } catch (_: Throwable) { false }
-            val savedPosMs = try { hybridPlayer.currentPosition.coerceAtLeast(0) } catch (_: Throwable) { 0 }
-            val savedSpeed = try { hybridPlayer.playbackParams.speed } catch (_: Throwable) { 1f }
-            if (isClosed) return@launch
-
-            if (needsPromote) {
-                hybridPlayer.detachAndResetNativePlayer()
-                if (tryActivateInternalAviOrExtractorFallback(isNativePromotion = true)) {
-                    hybridPlayer.setSoftwareInitialState(savedPosMs, savedSpeed)
-                    if (wasPlaying && !isClosed) {
-                        hybridPlayer.start()
+    private fun runQualitySwitchLoop() {
+        try {
+            while (!isClosed) {
+                val targetSpec: AudioQualitySpec
+                val targetAm: AudioManager?
+                val needsPromote: Boolean
+                val needsRestoreNative: Boolean
+                synchronized(qualitySwitchLock) {
+                    targetSpec = desiredAudioQualitySpec
+                    targetAm = desiredAudioManager
+                    if (targetSpec == lastFailedQualitySpec) {
+                        qualitySwitchJob = null
+                        return
                     }
-                } else if (!isClosed) {
-                    val fileSize = resolveFdSize(pfd.fileDescriptor)
-                    hybridPlayer.restoreNativeHardwareMode(pfd.fileDescriptor, fileSize, savedPosMs, savedSpeed, wasPlaying)
+                    needsPromote = targetSpec.targetSampleRateHz > 0 && !hybridPlayer.isSoftwareAviMode && _isPrepared.value
+                    needsRestoreNative = targetSpec.targetSampleRateHz == 0 && hybridPlayer.isSoftwareAviMode && !hybridPlayer.isExtractorFallbackMode && !hybridPlayer.isNativeFallbackAviMode && _isPrepared.value
+                    if (!needsPromote && !needsRestoreNative) {
+                        hybridPlayer.updateAudioQualitySpec(targetSpec, targetAm)
+                        qualitySwitchJob = null
+                        return
+                    }
                 }
-                _audioTracksRevision.value++
-            } else if (needsRestoreNative) {
-                val fileSize = resolveFdSize(pfd.fileDescriptor)
-                if (!hybridPlayer.restoreNativeHardwareMode(pfd.fileDescriptor, fileSize, savedPosMs, savedSpeed, wasPlaying)) {
+                hybridPlayer.updateAudioQualitySpec(targetSpec, targetAm)
+
+                val wasPlaying = try { hybridPlayer.isPlaying } catch (_: Throwable) { false }
+                val savedPosMs = try { hybridPlayer.currentPosition.coerceAtLeast(0) } catch (_: Throwable) { 0 }
+                val rawSpeed = try { hybridPlayer.playbackParams.speed } catch (_: Throwable) { 1f }
+                val savedSpeed = if (rawSpeed > 0f) rawSpeed else hybridPlayer.swSpeed.takeIf { it > 0f } ?: 1f
+                val savedAudioOrdinal = try {
+                    if (hybridPlayer.isSoftwareAviMode) {
+                        val curId = hybridPlayer.selectedSoftwareAudio()
+                        hybridPlayer.softwareAudioTracks().indexOfFirst { it.id == curId }
+                    } else {
+                        val curNative = hybridPlayer.getSelectedTrack(MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO)
+                        hybridPlayer.trackInfo
+                            ?.mapIndexedNotNull { idx, ti -> if (ti.trackType == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO) idx else null }
+                            ?.indexOf(curNative) ?: -1
+                    }
+                } catch (_: Throwable) { -1 }
+                if (isClosed) break
+
+                if (needsPromote) {
+                    hybridPlayer.detachAndResetNativePlayer()
                     if (tryActivateInternalAviOrExtractorFallback(isNativePromotion = true)) {
+                        if (savedAudioOrdinal >= 0) {
+                            hybridPlayer.softwareAudioTracks().getOrNull(savedAudioOrdinal)?.let {
+                                hybridPlayer.selectSoftwareAudio(it.id)
+                            }
+                        }
                         hybridPlayer.setSoftwareInitialState(savedPosMs, savedSpeed)
-                        if (wasPlaying && !isClosed) hybridPlayer.start()
+                        if (wasPlaying && !isClosed && !hybridPlayer.pauseRequestedDuringSwitch) {
+                            hybridPlayer.start()
+                        }
+                    } else if (!isClosed) {
+                        lastFailedQualitySpec = targetSpec
+                        val fileSize = resolveFdSize(pfd.fileDescriptor)
+                        hybridPlayer.restoreNativeHardwareMode(
+                            pfd.fileDescriptor, fileSize, savedPosMs, savedSpeed, wasPlaying && !hybridPlayer.pauseRequestedDuringSwitch,
+                            preferredAudioOrdinal = savedAudioOrdinal
+                        )
                     }
+                    _audioTracksRevision.value++
+                } else if (needsRestoreNative) {
+                    val fileSize = resolveFdSize(pfd.fileDescriptor)
+                    if (!hybridPlayer.restoreNativeHardwareMode(
+                            pfd.fileDescriptor, fileSize, savedPosMs, savedSpeed, wasPlaying && !hybridPlayer.pauseRequestedDuringSwitch,
+                            preferredAudioOrdinal = savedAudioOrdinal
+                        )
+                    ) {
+                        lastFailedQualitySpec = targetSpec
+                        if (tryActivateInternalAviOrExtractorFallback(isNativePromotion = true)) {
+                            if (savedAudioOrdinal >= 0) {
+                                hybridPlayer.softwareAudioTracks().getOrNull(savedAudioOrdinal)?.let {
+                                    hybridPlayer.selectSoftwareAudio(it.id)
+                                }
+                            }
+                            hybridPlayer.setSoftwareInitialState(savedPosMs, savedSpeed)
+                            if (wasPlaying && !isClosed && !hybridPlayer.pauseRequestedDuringSwitch) hybridPlayer.start()
+                        }
+                    }
+                    _audioTracksRevision.value++
                 }
-                _audioTracksRevision.value++
+            }
+        } finally {
+            synchronized(qualitySwitchLock) {
+                qualitySwitchJob = null
             }
         }
     }
@@ -290,14 +386,15 @@ class MediaPlaybackSession(
 
     private fun resolveFdSize(fd: FileDescriptor): Long {
         try {
-            val statSize = Os.fstat(fd).st_size
-            if (statSize > 0L) return statSize
+            val st = Os.fstat(fd)
+            if (st.st_size > 0L) return st.st_size
+            if (st.st_size == 0L && OsConstants.S_ISREG(st.st_mode)) return 0L
         } catch (_: Throwable) {}
         return try {
             val cur = Os.lseek(fd, 0L, OsConstants.SEEK_CUR)
             val end = Os.lseek(fd, 0L, OsConstants.SEEK_END)
             Os.lseek(fd, cur, OsConstants.SEEK_SET)
-            if (end > 0L) end else -1L
+            if (end >= 0L) end else -1L
         } catch (_: Throwable) {
             -1L
         }
@@ -313,7 +410,8 @@ class MediaPlaybackSession(
                 isolatedAviBytes.isEmpty() -> null
                 else -> AviIndexCodec.decode(source, isolatedAviBytes)
             }
-            if (demuxer != null && demuxer.isValidAvi && hybridPlayer.activateInternalAviMode(demuxer)) {
+            if (demuxer != null && demuxer.isValidAvi && hybridPlayer.activateInternalAviMode(demuxer, isNativeFallback = !isNativePromotion)) {
+                if (isClosed) return false
                 _hasVideoState.value = hybridPlayer.softwareHasVideo
                 _videoRotationDegrees.value = hybridPlayer.swVideoRotationDegrees
                 durationMs = demuxer.totalDurationMs
@@ -322,20 +420,21 @@ class MediaPlaybackSession(
                 }
                 hybridPlayer.previewFallbackBitmap = albumArt
                 _playbackError.value = null
-                _isPrepared.value = true
-                return true
+                if (!isClosed) _isPrepared.value = true
+                return !isClosed
             }
 
             val extFallback = hybridPlayer.activateMediaExtractorCodecFallback(source, isNativePromotion)
             if (extFallback != null) {
+                if (isClosed) return false
                 _hasVideoState.value = extFallback.first
                 _videoRotationDegrees.value = hybridPlayer.swVideoRotationDegrees
                 durationMs = extFallback.second
                 hybridPlayer.previewFallbackBitmap = albumArt
                 hybridPlayer.loadEmbeddedSubtitles(pfd.fileDescriptor, source, extensionHint)
                 _playbackError.value = null
-                _isPrepared.value = true
-                return true
+                if (!isClosed) _isPrepared.value = true
+                return !isClosed
             }
             false
         } catch (_: Throwable) {
@@ -369,6 +468,21 @@ class MediaPlaybackSession(
 
     private fun initPreparedPlayer(fd: FileDescriptor, fileSize: Long) {
         var metadataFound = false
+        try {
+            val src = readableSource
+            if (src.size > 4L) {
+                val head = ByteArray(4)
+                val got = src.readAt(0L, ByteBuffer.wrap(head))
+                if (got == 4 && MatroskaSubtitleExtractor.isMatroska(head)) {
+                    mkvAudioTracks = MatroskaSubtitleExtractor.readAudioTrackMetadata(
+                        MatroskaSubtitleExtractor.Reader { off, dst, dstOff, len ->
+                            src.readAt(off, ByteBuffer.wrap(dst, dstOff, len))
+                        },
+                        src.size
+                    )
+                }
+            }
+        } catch (_: Throwable) {}
         val retriever = MediaMetadataRetriever()
         try {
             try { Os.lseek(fd, 0L, OsConstants.SEEK_SET) } catch (_: Throwable) {}
@@ -428,13 +542,35 @@ class MediaPlaybackSession(
             } catch (_: Throwable) {}
 
             hybridPlayer.setOnErrorListener { _, what, extra ->
-                synchronized(this@MediaPlaybackSession) {
-                    if (!isClosed) {
-                        if (!tryActivateInternalAviOrExtractorFallback()) {
+                if (!isClosed && errorFallbackTriggered.compareAndSet(false, true)) {
+                    val job = sessionScope.launch {
+                        val wasPlaying = try { hybridPlayer.isPlaying } catch (_: Throwable) { false }
+                        val savedPosMs = try { hybridPlayer.currentPosition.coerceAtLeast(0) } catch (_: Throwable) { 0 }
+                        val rawSpeed = try { hybridPlayer.playbackParams.speed } catch (_: Throwable) { 1f }
+                        val savedSpeed = if (rawSpeed > 0f) rawSpeed else hybridPlayer.swSpeed.takeIf { it > 0f } ?: 1f
+                        val recovered = synchronized(qualitySwitchLock) {
+                            if (isClosed) {
+                                false
+                            } else {
+                                hybridPlayer.detachAndResetNativePlayer()
+                                tryActivateInternalAviOrExtractorFallback(isNativePromotion = false).also { ok ->
+                                    if (ok) {
+                                        hybridPlayer.setSoftwareInitialState(savedPosMs, savedSpeed)
+                                        if (wasPlaying && !isClosed && !hybridPlayer.pauseRequestedDuringSwitch) {
+                                            hybridPlayer.start()
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (recovered) {
+                            _audioTracksRevision.value++
+                        } else if (!isClosed) {
                             _isPrepared.value = false
                             _playbackError.value = "Media stream decoding failed (code $what / $extra). Unsupported codec or container."
                         }
                     }
+                    synchronized(qualitySwitchLock) { errorRecoveryJob = job }
                 }
                 true
             }
@@ -514,7 +650,15 @@ class MediaPlaybackSession(
         }
         val wasPrepared = _isPrepared.value
         _isPrepared.value = false
-        qualitySwitchJob?.cancel()
+        val activeJobs = synchronized(qualitySwitchLock) {
+            val qj = qualitySwitchJob
+            val ej = errorRecoveryJob
+            qualitySwitchJob = null
+            errorRecoveryJob = null
+            listOfNotNull(qj, ej)
+        }
+        activeJobs.forEach { it.cancel() }
+        hybridPlayer.onSpeedAdjusted = null
         try {
             hybridPlayer.setOnPreparedListener(null)
             hybridPlayer.setOnErrorListener(null)
@@ -529,14 +673,21 @@ class MediaPlaybackSession(
         try {
             hybridPlayer.release()
         } catch (_: Exception) {}
-        if (!hybridPlayer.hasActiveIo()) {
+        if (!hybridPlayer.hasActiveIo() && activeJobs.none { it.isActive }) {
             try { pfd.close() } catch (_: Exception) {}
             try { sessionScope.cancel() } catch (_: Throwable) {}
         } else {
-            /* Close PFD only after active background IO jobs finish using it */
+            /* Close PFD only after active background IO and switch/recovery jobs finish using it */
             sessionScope.launch {
                 try {
-                    hybridPlayer.awaitShutdown(500L)
+                    val deadline = System.currentTimeMillis() + 500L
+                    for (j in activeJobs) {
+                        val rem = deadline - System.currentTimeMillis()
+                        if (rem <= 0L) break
+                        kotlinx.coroutines.withTimeoutOrNull(rem) { j.join() }
+                    }
+                    val rem = (deadline - System.currentTimeMillis()).coerceAtLeast(100L)
+                    hybridPlayer.awaitShutdown(rem)
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (_: Throwable) {

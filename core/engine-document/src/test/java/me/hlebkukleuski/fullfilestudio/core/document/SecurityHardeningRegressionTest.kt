@@ -67,6 +67,42 @@ class SecurityHardeningRegressionTest {
             fail("Expected SvgXmlException on Billion Laughs entity expansion")
         } catch (_: SvgXmlException) {
         }
+
+        // ENG-5: SVG <use> billion-laughs expansion and 3-node <use> cycles must be rejected cleanly
+        val useBomb = buildString {
+            append("""<svg xmlns="http://www.w3.org/2000/svg"><defs>""")
+            append("""<rect id="u0" width="1" height="1"/>""")
+            for (i in 1..20) {
+                append("""<g id="u$i"><use href="#u${i - 1}"/><use href="#u${i - 1}"/></g>""")
+            }
+            append("""</defs><use href="#u20"/></svg>""")
+        }
+        try {
+            me.hlebkukleuski.fullfilestudio.core.document.svg.SvgDoc.parse(useBomb)
+            fail("Expected SvgXmlException on <use> exponential expansion")
+        } catch (_: SvgXmlException) {
+        }
+
+        val threeCycleSvg = """
+            <svg xmlns="http://www.w3.org/2000/svg">
+              <defs>
+                <g id="a"><use href="#b"/></g>
+                <g id="b"><use href="#c"/></g>
+                <g id="c"><use href="#a"/></g>
+              </defs>
+              <use href="#a"/>
+            </svg>
+        """.trimIndent()
+        val parsedCycle = me.hlebkukleuski.fullfilestudio.core.document.svg.SvgDoc.parse(threeCycleSvg)
+        assertTrue(parsedCycle.rootElement() != null)
+
+        // ENG-5: Px.demultiply on alpha == 0 must zero RGB channels rather than producing 255 white halo
+        val zeroAlphaPx = byteArrayOf(120, 80, 40, 0, 100, 100, 100, -1)
+        me.hlebkukleuski.fullfilestudio.core.document.svg.Px.demultiply(zeroAlphaPx)
+        assertEquals(0, zeroAlphaPx[0].toInt() and 0xFF)
+        assertEquals(0, zeroAlphaPx[1].toInt() and 0xFF)
+        assertEquals(0, zeroAlphaPx[2].toInt() and 0xFF)
+        assertEquals(100, zeroAlphaPx[4].toInt() and 0xFF)
     }
 
     @Test(timeout = 2000L)
@@ -76,6 +112,19 @@ class SecurityHardeningRegressionTest {
         }
         val result = ExcelFormula.evaluate("=FACT(2000000000)", ctx, 0, 0, "Sheet1")
         assertEquals(FormulaError.NUM, result)
+        assertEquals(FormulaError.NUM, ExcelFormula.evaluate("=FACTDOUBLE(2000000000)", ctx, 0, 0, "Sheet1"))
+        assertEquals(FormulaError.NUM, ExcelFormula.evaluate("=COMBIN(2000000000, 1000000000)", ctx, 0, 0, "Sheet1"))
+        assertEquals(FormulaError.NUM, ExcelFormula.evaluate("=PERMUT(2000000000, 1000000000)", ctx, 0, 0, "Sheet1"))
+        // Deeply nested parens must cleanly reject via parse depth cap without StackOverflowError
+        val deepParens = "=".plus("(".repeat(5000)).plus("1").plus(")".repeat(5000))
+        assertEquals(FormulaError.NAME, ExcelFormula.evaluate(deepParens, ctx, 0, 0, "Sheet1"))
+        // 0:0 must not construct negative row index -1
+        assertEquals(FormulaError.NAME, ExcelFormula.evaluate("=SUM(0:0)", ctx, 0, 0, "Sheet1"))
+        // Unbounded string expansion in SUBSTITUTE / CONCAT must return #VALUE! without OOM
+        val subBomb = """=SUBSTITUTE(REPT("a",20000),"a",REPT("b",20000))"""
+        assertEquals(FormulaError.VALUE, ExcelFormula.evaluate(subBomb, ctx, 0, 0, "Sheet1"))
+        // Huge Cartesian broadcast (1M x 1 + 1 x 16k) must return #NUM! instead of Int overflow / OOM
+        assertEquals(FormulaError.NUM, ExcelFormula.evaluate("=SUM(A:A+1:1)", ctx, 0, 0, "Sheet1"))
     }
 
     @Test(timeout = 2000L)

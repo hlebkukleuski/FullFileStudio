@@ -46,7 +46,17 @@ class AppSecurityAndLocaleTest {
             assertTrue("openFileSaf blank for $lang", strings.openFileSaf.isNotBlank())
             assertTrue("settingsMenuTitle blank for $lang", strings.settingsMenuTitle.isNotBlank())
             assertTrue("securityBadge blank for $lang", strings.securityBadge.isNotBlank())
+            assertTrue("exitAppButton blank for $lang", strings.exitAppButton.isNotBlank())
+            assertTrue(
+                "moreInfoWebsiteNotice must mention fullfile.studio for $lang",
+                strings.moreInfoWebsiteNotice.contains("fullfile.studio")
+            )
         }
+        assertEquals(
+            "Every supported language must have a distinct localized website notice",
+            AppLanguage.entries.size,
+            AppLanguage.entries.map { stringsForLanguage(it).moreInfoWebsiteNotice }.toSet().size
+        )
         val uk = stringsForLanguage(AppLanguage.UK)
         assertEquals("Продовжити", uk.continueButton)
         assertEquals("Відкрити файл", uk.openFileSaf)
@@ -229,7 +239,8 @@ class AppSecurityAndLocaleTest {
                 s.aspectFill,
                 s.moveUpAction,
                 s.moveDownAction,
-                s.animationStepLabel
+                s.animationStepLabel,
+                s.exitAppButton
             )
             for (value in requiredNonBlank) {
                 assertTrue("Translation blank for $lang", value.isNotBlank())
@@ -237,6 +248,10 @@ class AppSecurityAndLocaleTest {
             assertFalse("backButton must use vector icon instead of arrow glyph ($lang)", s.backButton.startsWith("←"))
             assertFalse("pauseMedia must use vector icon instead of pause glyph ($lang)", s.pauseMedia.startsWith("❚❚"))
         }
+        assertEquals("Exit", stringsForLanguage(AppLanguage.EN).exitAppButton)
+        assertEquals("Выйти", stringsForLanguage(AppLanguage.RU).exitAppButton)
+        assertEquals("Вийти", stringsForLanguage(AppLanguage.UK).exitAppButton)
+        assertEquals("退出", stringsForLanguage(AppLanguage.ZH).exitAppButton)
         val caps441 = ActiveAudioDeviceCapabilities(
             category = AudioDeviceCategory.SPEAKER,
             rawProductName = "",

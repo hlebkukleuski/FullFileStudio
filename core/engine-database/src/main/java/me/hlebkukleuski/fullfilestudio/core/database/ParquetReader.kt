@@ -94,24 +94,34 @@ class ThriftCompactReader(private val data: ByteArray, var pos: Int = 0, private
         }
         8 -> binary()
         9, 10 -> {
-            val header = byte()
-            var size = header ushr 4
-            val elemType = header and 15
-            if (size == 15) size = varint().toInt()
-            if (size < 0 || size > end - pos + 1) throw CorruptedDataException("Bad Thrift list size")
-            val list = ArrayList<Any?>(minOf(size, 4096))
-            repeat(size) { list.add(value(elemType, true)) }
-            list
+            if (++depth > 64) throw CorruptedDataException("Thrift nesting too deep")
+            try {
+                val header = byte()
+                var size = header ushr 4
+                val elemType = header and 15
+                if (size == 15) size = varint().toInt()
+                if (size < 0 || size > end - pos + 1) throw CorruptedDataException("Bad Thrift list size")
+                val list = ArrayList<Any?>(minOf(size, 4096))
+                repeat(size) { list.add(value(elemType, true)) }
+                list
+            } finally {
+                depth--
+            }
         }
         11 -> {
-            val size = varint().toInt()
-            if (size < 0 || size > end - pos) throw CorruptedDataException("Bad Thrift map size")
-            val map = LinkedHashMap<Any?, Any?>()
-            if (size > 0) {
-                val types = byte()
-                repeat(size) { map[value(types ushr 4, true)] = value(types and 15, true) }
+            if (++depth > 64) throw CorruptedDataException("Thrift nesting too deep")
+            try {
+                val size = varint().toInt()
+                if (size < 0 || size > end - pos) throw CorruptedDataException("Bad Thrift map size")
+                val map = LinkedHashMap<Any?, Any?>()
+                if (size > 0) {
+                    val types = byte()
+                    repeat(size) { map[value(types ushr 4, true)] = value(types and 15, true) }
+                }
+                map
+            } finally {
+                depth--
             }
-            map
         }
         12 -> readStruct()
         else -> throw CorruptedDataException("Unknown Thrift type $type")
@@ -119,19 +129,22 @@ class ThriftCompactReader(private val data: ByteArray, var pos: Int = 0, private
 
     fun readStruct(): Struct {
         if (++depth > 64) throw CorruptedDataException("Thrift nesting too deep")
-        val fields = HashMap<Int, Any?>()
-        var lastId = 0
-        while (true) {
-            val header = byte()
-            if (header == 0) break
-            val type = header and 15
-            val delta = header ushr 4
-            val id = if (delta != 0) lastId + delta else zigzag().toInt()
-            fields[id] = value(type)
-            lastId = id
+        try {
+            val fields = HashMap<Int, Any?>()
+            var lastId = 0
+            while (true) {
+                val header = byte()
+                if (header == 0) break
+                val type = header and 15
+                val delta = header ushr 4
+                val id = if (delta != 0) lastId + delta else zigzag().toInt()
+                fields[id] = value(type)
+                lastId = id
+            }
+            return Struct(fields)
+        } finally {
+            depth--
         }
-        depth--
-        return Struct(fields)
     }
 }
 
@@ -189,8 +202,8 @@ class ParquetReader(private val source: ParquetByteSource, private val fileSize:
     val rowGroups: List<RowGroupMeta>
     val createdBy: String?
     private val chunkIndexes = HashMap<Long, ChunkIndex>()
-    private val pageCache = object : LinkedHashMap<String, List<String>>(64, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<String>>?): Boolean = size > 96
+    private val pageCache = object : LinkedHashMap<String, List<String>>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<String>>?): Boolean = size > 32
     }
 
     init {
@@ -205,7 +218,7 @@ class ParquetReader(private val source: ParquetByteSource, private val fileSize:
         require(headMagic == "PAR1") { "Missing PAR1 header" }
         require(tailMagic == "PAR1") { "Missing PAR1 footer" }
         val footerLen = ByteBuffer.wrap(tail, 0, 4).order(ByteOrder.LITTLE_ENDIAN).int
-        require(footerLen > 0 && footerLen <= fileSize - 12) { "Invalid footer length" }
+        require(footerLen > 0 && footerLen <= MAX_PARQUET_FOOTER_BYTES && footerLen <= fileSize - 12) { "Invalid footer length" }
         val footer = source.read(fileSize - 8 - footerLen, footerLen)
         val meta = ThriftCompactReader(footer).readStruct()
         if (meta.has(8)) {
@@ -214,7 +227,8 @@ class ParquetReader(private val source: ParquetByteSource, private val fileSize:
         val schemaElements = meta.list(2).map { it as ThriftCompactReader.Struct }
         require(schemaElements.isNotEmpty()) { "Empty Parquet schema" }
         var cursor = 0
-        fun buildNode(): SchemaNode {
+        fun buildNode(depth: Int): SchemaNode {
+            require(depth <= MAX_PARQUET_SCHEMA_DEPTH) { "Parquet schema nesting too deep" }
             require(cursor < schemaElements.size) { "Corrupted Parquet schema tree" }
             val e = schemaElements[cursor++]
             val typeOrd = e.int(1)
@@ -230,21 +244,22 @@ class ParquetReader(private val source: ParquetByteSource, private val fileSize:
                 logicalType = e.struct(10)
             )
             require(node.numChildren in 0..100_000) { "Corrupted Parquet schema" }
-            repeat(node.numChildren) { node.children.add(buildNode()) }
+            repeat(node.numChildren) { node.children.add(buildNode(depth + 1)) }
             return node
         }
-        schemaRoot = buildNode()
+        schemaRoot = buildNode(0)
         val collected = ArrayList<LeafColumn>()
-        fun collect(node: SchemaNode, path: List<String>, def: Int, rep: Int, firstRepeatedDef: Int) {
+        fun collect(node: SchemaNode, path: List<String>, def: Int, rep: Int, firstRepeatedDef: Int, depth: Int) {
+            require(depth <= MAX_PARQUET_SCHEMA_DEPTH) { "Parquet schema nesting too deep" }
             for (child in node.children) {
                 val d = def + if (child.repetition != 0) 1 else 0
                 val r = rep + if (child.repetition == 2) 1 else 0
                 val frd = if (firstRepeatedDef < 0 && child.repetition == 2) d else firstRepeatedDef
                 val p = path + child.name
-                if (child.children.isEmpty()) collected.add(LeafColumn(collected.size, p, child, d, r, frd)) else collect(child, p, d, r, frd)
+                if (child.children.isEmpty()) collected.add(LeafColumn(collected.size, p, child, d, r, frd)) else collect(child, p, d, r, frd, depth + 1)
             }
         }
-        collect(schemaRoot, emptyList(), 0, 0, -1)
+        collect(schemaRoot, emptyList(), 0, 0, -1, 0)
         leaves = collected
         numRows = meta.long(3) ?: 0L
         createdBy = meta.string(6)
@@ -300,7 +315,7 @@ class ParquetReader(private val source: ParquetByteSource, private val fileSize:
     }
 
     private fun decompress(codec: Int, src: ByteArray, uncompressedSize: Int): ByteArray {
-        if (uncompressedSize < 0 || uncompressedSize > 512 * 1024 * 1024) throw CorruptedDataException("Page too large")
+        if (uncompressedSize < 0 || uncompressedSize > MAX_PARQUET_PAGE_BYTES) throw CorruptedDataException("Page too large")
         return when (codec) {
             0 -> src
             1 -> SnappyRawDecoder.decompress(src, maxOutput = uncompressedSize)
@@ -347,7 +362,13 @@ class ParquetReader(private val source: ParquetByteSource, private val fileSize:
                 val blockRaw = ByteBuffer.wrap(src, p, 4).order(ByteOrder.BIG_ENDIAN).int
                 val blockComp = ByteBuffer.wrap(src, p + 4, 4).order(ByteOrder.BIG_ENDIAN).int
                 p += 8
+                if (blockRaw <= 0 || blockComp <= 0 || blockComp > src.size - p || blockRaw > uncompressedSize - o) {
+                    throw CorruptedDataException("Hadoop LZ4 block bounds exceeded")
+                }
                 val part = Lz4RawDecoder.decompress(src, p, blockComp, blockRaw)
+                if (part.size > uncompressedSize - o) {
+                    throw CorruptedDataException("Hadoop LZ4 output overflow")
+                }
                 System.arraycopy(part, 0, out, o, part.size)
                 o += part.size
                 p += blockComp
@@ -885,5 +906,11 @@ class ParquetReader(private val source: ParquetByteSource, private val fileSize:
     private fun hex(b: ByteArray): String {
         val shown = b.take(32).joinToString("") { "%02x".format(java.util.Locale.ROOT, it) }
         return if (b.size > 32) "0x$shown… (${b.size} B)" else "0x$shown"
+    }
+
+    companion object {
+        private const val MAX_PARQUET_FOOTER_BYTES = 32 * 1024 * 1024
+        private const val MAX_PARQUET_PAGE_BYTES = 32 * 1024 * 1024
+        private const val MAX_PARQUET_SCHEMA_DEPTH = 128
     }
 }

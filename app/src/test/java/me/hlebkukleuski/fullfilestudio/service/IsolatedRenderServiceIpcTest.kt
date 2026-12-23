@@ -746,4 +746,192 @@ class IsolatedRenderServiceIpcTest {
             assertFalse("DRM_PROTECTED prefix must never be duplicated: $drmProbe", drmProbe.contains("DRM_PROTECTED: DRM_PROTECTED:"))
         }
     }
+
+    @Test(timeout = 20_000L)
+    fun largeHtmlOver600KbExportsLosslesslyThroughSharedMemoryWithout360KbTruncation() {
+        val svc = bindIsolatedService()
+        val largeHtmlFile = tempFolder.newFile("large_snapshot.html")
+        val payloadPadding = "A".repeat(620_000)
+        val tailSentinel = "TAIL_SENTINEL_INTACT_620KB"
+        val fullHtml = "<!DOCTYPE html><html><body><div id='pad'>$payloadPadding</div><p>$tailSentinel</p></body></html>"
+        largeHtmlFile.writeBytes(fullHtml.toByteArray(StandardCharsets.UTF_8))
+
+        val sessionId = ParcelFileDescriptor.open(largeHtmlFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+            svc.openSession(pfd, "html")
+        }
+        assertTrue("Expected valid session ID for large HTML", sessionId > 0)
+        try {
+            // Confirm raw Binder getPageText still caps safely at 360_000 chars
+            val binderText = svc.getPageText(sessionId, -1)
+            assertEquals(360_000, binderText.length)
+
+            // Confirm SharedMemory export transfers the entire >620 KB HTML losslessly
+            val sm = svc.exportPageTextSharedMemory(sessionId, -1)
+            assertNotNull("Expected SharedMemory export for >600 KB HTML", sm)
+            try {
+                val mapped = sm!!.mapReadOnly()
+                val bytes = ByteArray(sm.size)
+                mapped.get(bytes)
+                SharedMemory.unmap(mapped)
+                val decoded = String(bytes, StandardCharsets.UTF_8)
+                assertEquals(fullHtml.length, decoded.length)
+                assertTrue("Tail sentinel past 620 KB must survive intact", decoded.endsWith("$tailSentinel</p></body></html>"))
+            } finally {
+                svc.releasePageTextSharedMemory(sessionId)
+            }
+        } finally {
+            svc.closeSession(sessionId)
+        }
+    }
+
+    @Test(timeout = 20_000L)
+    fun closedSessionLateRpcsDoNotLeakRenderLocksAndConcurrentSharedMemoryReleaseStaysSafe() {
+        val svc = bindIsolatedService()
+        val txtFile = tempFolder.newFile("lock_leak_check.txt")
+        txtFile.writeText("A".repeat(400_000), StandardCharsets.UTF_8)
+
+        val sessionId = ParcelFileDescriptor.open(txtFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+            svc.openSession(pfd, "txt")
+        }
+        assertTrue(sessionId > 0)
+
+        // Rapidly export & release SharedMemory and close concurrently without IllegalStateException
+        val sm = svc.exportPageTextSharedMemory(sessionId, -1)
+        assertNotNull(sm)
+        val mapped = sm!!.mapReadOnly()
+        assertEquals(400_000, mapped.remaining())
+        SharedMemory.unmap(mapped)
+        svc.releasePageTextSharedMemory(sessionId)
+        svc.closeSession(sessionId)
+
+        // Late RPCs against a closed session ID must gracefully no-op and never recreate lock entries
+        assertEquals("", svc.getPageText(sessionId, 0))
+        assertEquals(0f, svc.getDocumentWidth(sessionId))
+        assertFalse(svc.applySheetFilterCommand(sessionId, """{"op":"clearAll"}"""))
+        ParcelFileDescriptor.open(txtFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+            assertFalse(svc.provideResource(sessionId, "missing.css", pfd))
+        }
+
+        val locksField = IsolatedRenderService::class.java.getDeclaredField("sessionRenderLocks")
+        locksField.isAccessible = true
+        val svcImplField = svc.javaClass.declaredFields.firstOrNull { it.type == IsolatedRenderService::class.java }
+        if (svcImplField != null) {
+            svcImplField.isAccessible = true
+            val svcInstance = svcImplField.get(svc)
+            val locksMap = locksField.get(svcInstance) as Map<*, *>
+            assertFalse(
+                "Dead sessionId $sessionId must not leak an entry in sessionRenderLocks",
+                locksMap.containsKey(sessionId)
+            )
+        }
+    }
+
+    @Test(timeout = 20_000L)
+    fun hexFallbackBlocksEncryptionXmlDrmEpubAndSearchRespectsCopyRestriction() {
+        val svc = bindIsolatedService()
+
+        // 1. EPUB with DRM META-INF/encryption.xml (non-font EncryptedData) must be blocked even in .hex fallback
+        val drmEpub = tempFolder.newFile("drm_enc_xml.epub")
+        java.util.zip.ZipOutputStream(drmEpub.outputStream()).use { zos ->
+            zos.putNextEntry(java.util.zip.ZipEntry("mimetype"))
+            zos.write("application/epub+zip".toByteArray(StandardCharsets.US_ASCII))
+            zos.closeEntry()
+            zos.putNextEntry(java.util.zip.ZipEntry("META-INF/encryption.xml"))
+            zos.write(
+                """
+                <encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container"
+                            xmlns:enc="http://www.w3.org/2001/04/xmlenc#">
+                  <enc:EncryptedData>
+                    <enc:EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#aes128-cbc"/>
+                    <enc:CipherData><enc:CipherReference URI="OEBPS/chapter1.xhtml"/></enc:CipherData>
+                  </enc:EncryptedData>
+                </encryption>
+                """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+            )
+            zos.closeEntry()
+        }
+        val drmHexId = ParcelFileDescriptor.open(drmEpub, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+            svc.openSession(pfd, "hex")
+        }
+        assertTrue(drmHexId > 0)
+        try {
+            val err = svc.getLastError(drmHexId) ?: ""
+            assertTrue("Expected DRM_PROTECTED error for encryption.xml DRM EPUB in hex mode, got: $err", err.contains("DRM_PROTECTED"))
+        } finally {
+            svc.closeSession(drmHexId)
+        }
+
+        // 1b. Prepended-preamble DRM EPUB must also be blocked in .hex fallback
+        val preambleDrmEpub = tempFolder.newFile("preamble_drm_enc_xml.epub").apply {
+            writeBytes("PREAMBLE_GARBAGE_BYTES".toByteArray(StandardCharsets.US_ASCII) + drmEpub.readBytes())
+        }
+        val preambleDrmHexId = ParcelFileDescriptor.open(preambleDrmEpub, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+            svc.openSession(pfd, "hex")
+        }
+        assertTrue(preambleDrmHexId > 0)
+        try {
+            val err = svc.getLastError(preambleDrmHexId) ?: ""
+            assertTrue("Expected DRM_PROTECTED error for prepended-preamble DRM EPUB in hex mode, got: $err", err.contains("DRM_PROTECTED"))
+        } finally {
+            svc.closeSession(preambleDrmHexId)
+        }
+
+        // 2. Benign EPUB with IDPF font obfuscation only in META-INF/encryption.xml must remain inspectable in .hex
+        val fontObfEpub = tempFolder.newFile("benign_font_obf.epub")
+        java.util.zip.ZipOutputStream(fontObfEpub.outputStream()).use { zos ->
+            zos.putNextEntry(java.util.zip.ZipEntry("META-INF/encryption.xml"))
+            zos.write(
+                """
+                <encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container"
+                            xmlns:enc="http://www.w3.org/2001/04/xmlenc#">
+                  <enc:EncryptedData>
+                    <enc:EncryptionMethod Algorithm="http://www.idpf.org/2008/embedding"/>
+                    <enc:CipherData><enc:CipherReference URI="OEBPS/fonts/serif.otf"/></enc:CipherData>
+                  </enc:EncryptedData>
+                </encryption>
+                """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+            )
+            zos.closeEntry()
+        }
+        val okHexId = ParcelFileDescriptor.open(fontObfEpub, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+            svc.openSession(pfd, "hex")
+        }
+        assertTrue(okHexId > 0)
+        try {
+            val err = svc.getLastError(okHexId)
+            assertTrue("Font-obfuscated EPUB must not be flagged as DRM in hex mode, got: $err", err == null || !err.contains("DRM_PROTECTED"))
+        } finally {
+            svc.closeSession(okHexId)
+        }
+
+        // 3. search() must refuse text-oracle queries when session.isCopyRestricted == true
+        val txtFile = tempFolder.newFile("search_copy_restricted.txt").apply {
+            writeText("SECRET_NEEDLE_42")
+        }
+        val txtId = ParcelFileDescriptor.open(txtFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+            svc.openSession(pfd, "txt")
+        }
+        assertTrue(txtId > 0)
+        try {
+            assertEquals(0L, svc.search(txtId, "SECRET_NEEDLE_42", 0))
+            // Inject a copy-restricted wrapper into activeSessions to verify binder enforcement directly
+            val sessionsField = IsolatedRenderService::class.java.getDeclaredField("activeSessions")
+            sessionsField.isAccessible = true
+            val svcImplField = svc.javaClass.declaredFields.firstOrNull { it.type == IsolatedRenderService::class.java }
+            if (svcImplField != null) {
+                svcImplField.isAccessible = true
+                val svcInstance = svcImplField.get(svc)
+                @Suppress("UNCHECKED_CAST")
+                val sessionsMap = sessionsField.get(svcInstance) as MutableMap<Int, me.hlebkukleuski.fullfilestudio.core.engine.DocumentSession>
+                val orig = sessionsMap[txtId]!!
+                sessionsMap[txtId] = object : me.hlebkukleuski.fullfilestudio.core.engine.DocumentSession by orig {
+                    override val isCopyRestricted: Boolean = true
+                }
+                assertEquals(-1L, svc.search(txtId, "SECRET_NEEDLE_42", 0))
+                assertEquals("", svc.getPageText(txtId, 0))
+            }
+        } finally {
+            svc.closeSession(txtId)
+        }
+    }
 }

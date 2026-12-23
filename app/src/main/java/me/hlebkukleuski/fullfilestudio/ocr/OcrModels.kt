@@ -24,12 +24,15 @@ package me.hlebkukleuski.fullfilestudio.ocr
 
 import android.graphics.Rect
 import androidx.compose.runtime.Immutable
+import me.hlebkukleuski.fullfilestudio.core.document.NativeBoundsTagCodec
 
 @Immutable
 data class OcrRecognizedChar(
     val text: String,
     val rect: Rect,
-    val lineIndex: Int
+    val lineIndex: Int,
+    val quad: OcrQuad = OcrQuad.fromRect(rect),
+    val isRtl: Boolean = false
 ) {
     constructor(char: Char, rect: Rect, lineIndex: Int) : this(char.toString(), rect, lineIndex)
 
@@ -40,7 +43,10 @@ data class OcrRecognizedChar(
 @Immutable
 data class OcrRecognizedLine(
     val text: String,
-    val rect: Rect
+    val rect: Rect,
+    val quad: OcrQuad = OcrQuad.fromRect(rect),
+    val curvedRibbon: OcrCurvedRibbon? = null,
+    val isRtl: Boolean = false
 )
 
 @Immutable
@@ -54,13 +60,41 @@ internal const val FONT_SPECIMEN_DOC_WIDTH = 1280f
 internal const val FONT_SPECIMEN_DOC_HEIGHT = 1810f
 
 internal val GLYPH_CELL_ENTRY_REGEX = Regex("""\[U\+([0-9A-Fa-f]{4,6})\s+'([\s\S]*?)'\]""")
-internal val PDF_NATIVE_BOX_LINE_REGEX = Regex("""^\[PDF_BOX:([0-9.]+),([0-9.]+),([0-9.]+),([0-9.]+)\](.*)$""")
+internal val PDF_NATIVE_BOX_LINE_REGEX = NativeBoundsTagCodec.PDF_BOX_LINE_REGEX
 internal val LEXICON_TOKEN_SPLIT_REGEX = Regex("[\\s,.;:!?()\\[\\]\"'«»—–]+")
+
+internal data class ParsedNativeBoundsLine(
+    val text: String,
+    val normQuad: OcrQuad,
+    val isAxisAligned: Boolean
+)
+
+internal fun hasNativeBoundsMarkers(rawText: String): Boolean = NativeBoundsTagCodec.hasMarkers(rawText)
+
+internal fun parseNativeBoundsLine(rawLine: String): ParsedNativeBoundsLine? {
+    val parsed = NativeBoundsTagCodec.parseLine(rawLine) ?: return null
+    return ParsedNativeBoundsLine(
+        text = parsed.text,
+        normQuad = OcrQuad(
+            tlX = parsed.tlX, tlY = parsed.tlY,
+            trX = parsed.trX, trY = parsed.trY,
+            brX = parsed.brX, brY = parsed.brY,
+            blX = parsed.blX, blY = parsed.blY
+        ),
+        isAxisAligned = parsed.isAxisAligned
+    )
+}
 
 internal enum class RecHeadKind {
     PRIMARY_MULTILINGUAL,
     CYRILLIC_ESLAV,
-    LATIN
+    LATIN,
+    ARABIC,
+    HEBREW,
+    KOREAN,
+    GREEK,
+    DEVANAGARI,
+    THAI
 }
 
 internal val OFFICIAL_PADDLE_CYRILLIC_BASE_DICT: List<String> = listOf(

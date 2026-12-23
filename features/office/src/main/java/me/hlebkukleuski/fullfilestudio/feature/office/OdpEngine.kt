@@ -43,6 +43,7 @@ import android.text.style.TypefaceSpan
 import android.text.style.UnderlineSpan
 import java.nio.charset.StandardCharsets
 import java.util.Locale
+import me.hlebkukleuski.fullfilestudio.core.document.NativeBoundsTagCodec
 import java.util.TreeMap
 import me.hlebkukleuski.fullfilestudio.core.document.EmbeddedImageScanner
 import me.hlebkukleuski.fullfilestudio.core.document.OfficeFonts
@@ -677,28 +678,89 @@ internal object OdpEngine {
         val pw = doc.pageWidthCm.coerceAtLeast(1f)
         val ph = doc.pageHeightCm.coerceAtLeast(1f)
         val sb = StringBuilder()
-        fun emitLines(lines: List<String>, box: OdpBox?) {
-            val clean = lines.map { it.trim() }.filter { it.isNotEmpty() }
-            if (clean.isEmpty()) return
+
+        fun emitBoxQuad(l: Float, t: Float, r: Float, b: Float, text: String, m: Matrix?) {
+            val pts = floatArrayOf(l, t, r, t, r, b, l, b)
+            m?.mapPoints(pts)
+            sb.append(
+                NativeBoundsTagCodec.formatNormalizedQuadLine(
+                    tlX = pts[0] / pw, tlY = pts[1] / ph,
+                    trX = pts[2] / pw, trY = pts[3] / ph,
+                    brX = pts[4] / pw, brY = pts[5] / ph,
+                    blX = pts[6] / pw, blY = pts[7] / ph,
+                    text = text
+                )
+            ).append('\n')
+        }
+
+        fun emitParagraphBoxes(el: OdpElement, box: OdpBox?) {
+            val nonBlankParas = el.paragraphs.mapNotNull { p ->
+                val txt = p.runs.joinToString("") { it.text }.trim()
+                if (txt.isEmpty()) null else (p to txt)
+            }
+            if (nonBlankParas.isEmpty()) return
             if (box == null || box.width <= 0f || box.height <= 0f) {
-                clean.forEach { sb.append(it).append('\n') }
+                nonBlankParas.forEach { sb.append(it.second).append('\n') }
                 return
             }
-            val nl = (box.left / pw).coerceIn(0f, 0.99f)
-            val nt = (box.top / ph).coerceIn(0f, 0.99f)
-            val nr = (box.right / pw).coerceIn(nl + 0.005f, 1f)
-            val nb = (box.bottom / ph).coerceIn(nt + 0.005f, 1f)
-            val stepH = (nb - nt) / clean.size.coerceAtLeast(1)
-            for ((i, line) in clean.withIndex()) {
-                val lt = nt + i * stepH
-                val lb = (lt + stepH).coerceIn(lt + 0.004f, 1f)
-                sb.append(String.format(Locale.US, "[PDF_BOX:%.4f,%.4f,%.4f,%.4f]%s\n", nl, lt, nr, lb, line))
+            val m = el.transformMatrix?.let { arr -> Matrix().apply { setValues(arr) } }
+            val padL = el.padCm[0].coerceIn(0f, box.width * 0.25f)
+            val padT = el.padCm[1].coerceIn(0f, box.height * 0.25f)
+            val padR = el.padCm[2].coerceIn(0f, box.width * 0.25f)
+            val padB = el.padCm[3].coerceIn(0f, box.height * 0.25f)
+            val innerL = box.left + padL
+            val innerR = (box.right - padR).coerceAtLeast(innerL + 0.1f)
+            val innerT = box.top + padT
+            val availH = (box.height - padT - padB).coerceAtLeast(0.1f)
+            val basePt = when (el.presClass) {
+                "title" -> 36f
+                "subtitle" -> 22f
+                "outline" -> 20f
+                else -> 18f
+            }
+
+            // Compute tight font-size-based heights in cm (1 pt = 1 / 28.3465 cm), matching drawParagraphs
+            val lineHeights = FloatArray(nonBlankParas.size)
+            val beforeSpaces = FloatArray(nonBlankParas.size)
+            val afterSpaces = FloatArray(nonBlankParas.size)
+            var totalH = 0f
+            for ((idx, entry) in nonBlankParas.withIndex()) {
+                val para = entry.first
+                val maxPt = para.runs.mapNotNull { it.fontSizePt }.maxOrNull()?.coerceIn(6f, 144f) ?: basePt
+                val lhCm = (maxPt / 28.3465f) * 1.25f
+                val bef = para.spaceBeforeCm.coerceIn(0f, availH * 0.3f)
+                val aft = para.spaceAfterCm.coerceIn(0f, availH * 0.3f)
+                lineHeights[idx] = lhCm
+                beforeSpaces[idx] = bef
+                afterSpaces[idx] = aft
+                totalH += bef + lhCm + aft
+            }
+            val fitScale = if (totalH > availH && totalH > 0f) availH / totalH else 1f
+            val usedH = totalH * fitScale
+            var curY = when (el.vAlign?.lowercase(Locale.ROOT)) {
+                "middle", "center" -> innerT + ((availH - usedH) * 0.5f).coerceAtLeast(0f)
+                "bottom" -> innerT + (availH - usedH).coerceAtLeast(0f)
+                else -> if (el.kind == "custom-shape" || el.kind == "rect" || el.kind == "ellipse") {
+                    innerT + ((availH - usedH) * 0.5f).coerceAtLeast(0f)
+                } else {
+                    innerT
+                }
+            }
+            for ((idx, entry) in nonBlankParas.withIndex()) {
+                val para = entry.first
+                curY += beforeSpaces[idx] * fitScale
+                val lh = lineHeights[idx] * fitScale
+                val indent = para.marginLeftCm.coerceIn(0f, (innerR - innerL) * 0.45f)
+                emitBoxQuad(innerL + indent, curY, innerR, curY + lh, entry.second, m)
+                curY += lh + afterSpaces[idx] * fitScale
             }
         }
+
         for (el in slide.elements) {
             val tbl = el.table
             if (tbl != null && tbl.rows.isNotEmpty()) {
                 val box = el.rectCm
+                val m = el.transformMatrix?.let { arr -> Matrix().apply { setValues(arr) } }
                 val rowCount = tbl.rows.size.coerceAtLeast(1)
                 val rowH = if (box != null) box.height / rowCount else 0f
                 for ((rIdx, row) in tbl.rows.withIndex()) {
@@ -706,17 +768,16 @@ internal object OdpEngine {
                         .joinToString("\t") { c -> c.paragraphs.joinToString(" ") { p -> p.runs.joinToString("") { it.text } }.trim() }
                         .trim()
                     if (rowText.isNotEmpty()) {
-                        val rowBox = if (box != null && rowH > 0f) {
-                            OdpBox(box.left, box.top + rIdx * rowH, box.right, box.top + (rIdx + 1) * rowH)
+                        if (box != null && box.width > 0f && rowH > 0f) {
+                            val lt = box.top + rIdx * rowH
+                            emitBoxQuad(box.left, lt, box.right, lt + rowH, rowText, m)
                         } else {
-                            box
+                            sb.append(rowText).append('\n')
                         }
-                        emitLines(listOf(rowText), rowBox)
                     }
                 }
             } else if (el.paragraphs.isNotEmpty()) {
-                val pLines = el.paragraphs.map { p -> p.runs.joinToString("") { it.text }.trim() }
-                emitLines(pLines, el.rectCm)
+                emitParagraphBoxes(el, el.rectCm)
             }
         }
         return sb.toString().trim()

@@ -70,4 +70,57 @@ class ParquetReaderTest {
     @Test fun byteStreamSplit() = check("byte_stream_split")
     @Test fun deltaEncodings() = check("delta_encodings")
     @Test fun legacyInt96Timestamps() = check("int96", "expected_int96.json")
+
+    @Test
+    fun rejectsOversizedFooterAndDeeplyNestedSchemaWithoutStackOverflow() {
+        // 1. Oversized footer (> 32 MB) must be rejected before allocating footer buffer
+        val hugeFileSize = 64L * 1024L * 1024L
+        val head = "PAR1".toByteArray(Charsets.US_ASCII)
+        val tail = java.nio.ByteBuffer.allocate(8).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            .putInt(40 * 1024 * 1024)
+            .put("PAR1".toByteArray(Charsets.US_ASCII))
+            .array()
+        var rejectedFooter = false
+        try {
+            ParquetReader(ParquetByteSource { off, len ->
+                if (off == 0L && len == 4) head else tail
+            }, hugeFileSize)
+        } catch (_: IllegalArgumentException) {
+            rejectedFooter = true
+        }
+        org.junit.Assert.assertTrue("Oversized Parquet footer must be rejected", rejectedFooter)
+
+        // 2. Deeply nested schema chain (500 elements with numChildren=1) must fail cleanly, not StackOverflowError
+        val footerBytes = java.io.ByteArrayOutputStream().apply {
+            // Thrift Compact FileMetaData struct: field 2 = list<Struct> of 500 SchemaElements
+            write((2 shl 4) or 9) // field delta +2, type LIST (9)
+            write((15 shl 4) or 12) // size=15 -> varint follows, elemType=STRUCT (12)
+            // varint(500) = 0xF4 0x03
+            write(0xF4); write(0x03)
+            repeat(500) { idx ->
+                // field 4: name string "n"
+                write((4 shl 4) or 8); write(1); write('n'.code)
+                // field 5: num_children = 1 (zigzag(1)=2) for all except last
+                if (idx < 499) {
+                    write((1 shl 4) or 5); write(2)
+                }
+                write(0) // end struct
+            }
+            write(0) // end FileMetaData
+        }.toByteArray()
+        val full = ByteArray(4 + footerBytes.size + 8)
+        System.arraycopy(head, 0, full, 0, 4)
+        System.arraycopy(footerBytes, 0, full, 4, footerBytes.size)
+        java.nio.ByteBuffer.wrap(full, 4 + footerBytes.size, 4).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(footerBytes.size)
+        System.arraycopy(head, 0, full, 4 + footerBytes.size + 4, 4)
+        var rejectedDepth = false
+        try {
+            ParquetReader(ParquetByteSource { off, len ->
+                full.copyOfRange(off.toInt(), off.toInt() + len)
+            }, full.size.toLong())
+        } catch (_: IllegalArgumentException) {
+            rejectedDepth = true
+        }
+        org.junit.Assert.assertTrue("Deep Parquet schema nesting must throw IllegalArgumentException", rejectedDepth)
+    }
 }

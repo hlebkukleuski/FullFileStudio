@@ -340,15 +340,15 @@ internal object Rar5Parser {
                     var isFileEncrypted = false
                     var isSymlink = false
                     if (hasExtraArea && extraAreaSize > 0L && reader.pos < hLen) {
-                        val extraEnd = minOf(hLen, reader.pos + extraAreaSize.toInt())
+                        val extraEnd = minOf(hLen.toLong(), reader.pos.toLong() + extraAreaSize).toInt()
                         while (reader.pos < extraEnd) {
-                            val recSize = reader.readVint().toInt()
-                            if (recSize <= 0 || reader.pos + recSize > extraEnd) break
-                            val nextRecPos = reader.pos + recSize
-                            val recType = reader.readVint().toInt()
-                            if (recType == 0x01) {
+                            val recSize = reader.readVint()
+                            if (recSize <= 0L || recSize > (extraEnd - reader.pos).toLong()) break
+                            val nextRecPos = reader.pos + recSize.toInt()
+                            val recType = reader.readVint()
+                            if (recType == 0x01L) {
                                 isFileEncrypted = true
-                            } else if (recType == 0x05) {
+                            } else if (recType == 0x05L) {
                                 isSymlink = true
                             }
                             reader.pos = nextRecPos
@@ -419,14 +419,22 @@ internal object Rar5Parser {
             verifyCrc(target, empty)
             return empty
         }
-        val unpacker = Rar5Unpacker(maxOf(chain.maxOf { it.dictSizeBytes.toLong() }, 1L shl 17), maxFileBytes)
+        val requiredDict = maxOf(chain.maxOf { it.dictSizeBytes.toLong() }, 1L shl 17)
+        val unpacker = Rar5Unpacker(requiredDict, maxFileBytes)
         var result: ByteArray? = null
+        var chainTotalUnpacked = 0L
+        val maxChainUnpacked = maxOf(maxFileBytes * 2L, 128L * 1024L * 1024L)
         for (e in chain) {
             if (e.isEncrypted) throw SecurityException("UNSUPPORTED_ENCRYPTION: Password decryption for encrypted RAR 5.0 archives is not supported in this version.")
             if (e.isSplit) throw IllegalStateException("Multi-volume RAR5 archives are not supported")
+            if (e.unpackedSize < 0L || chainTotalUnpacked + e.unpackedSize > maxChainUnpacked) {
+                throw IllegalStateException("RAR5 solid chain unpacked size exceeds safe memory budget")
+            }
+            chainTotalUnpacked += e.unpackedSize
             if (!e.isSolid) unpacker.resetForNonSolidFile()
-            val produced = unpacker.unpackFile(readPacked(e), e.unpackedSize)
-            if (e.dataOffset == target.dataOffset) result = produced
+            val isTarget = e.dataOffset == target.dataOffset
+            val produced = unpacker.unpackFile(readPacked(e), e.unpackedSize, retainOutput = isTarget)
+            if (isTarget) result = produced
         }
         val data = result ?: ByteArray(0)
         verifyCrc(target, data)
@@ -454,9 +462,17 @@ internal object Rar5Parser {
 
         private class Filter(val type: Int, val startInFile: Long, val length: Int, val channels: Int)
 
+        companion object {
+            private const val MAX_RAR5_DICT_BYTES = 32L * 1024L * 1024L
+            private const val MAX_RAR5_FILTERS = 1024
+        }
+
         init {
+            if (dictSizeBytes > MAX_RAR5_DICT_BYTES) {
+                throw IllegalStateException("RAR5 dictionary size (${dictSizeBytes / (1024 * 1024)} MB) exceeds safe memory limit")
+            }
             var size = 1 shl 17
-            val target = dictSizeBytes.coerceIn(1L shl 17, 1L shl 28)
+            val target = dictSizeBytes.coerceIn(1L shl 17, MAX_RAR5_DICT_BYTES)
             while (size < target) size = size shl 1
             windowSize = size
             window = ByteArray(windowSize)
@@ -468,18 +484,21 @@ internal object Rar5Parser {
             tablesRead = false
         }
 
-        fun unpackFile(compressed: ByteArray, unpackedSize: Long): ByteArray {
+        fun unpackFile(compressed: ByteArray, unpackedSize: Long, retainOutput: Boolean = true): ByteArray {
             if (unpackedSize < 0 || unpackedSize > maxFileBytes) throw IllegalStateException("RAR5 entry too large")
-            val out = ByteArray(unpackedSize.toInt())
+            val targetSize = unpackedSize.toInt()
+            val out = if (retainOutput) ByteArray(targetSize) else ByteArray(0)
             var produced = 0
             val fileStart = totalProduced
             val filters = ArrayList<Filter>()
+            var totalFilterBytes = 0L
+            val maxFilterBytes = maxOf(unpackedSize * 2L, 32L * 1024L * 1024L)
             val br = Rar5BitReader(compressed)
 
             fun put(b: Byte) {
                 window[(totalProduced and (windowSize - 1).toLong()).toInt()] = b
                 totalProduced++
-                if (produced < out.size) out[produced] = b
+                if (retainOutput && produced < out.size) out[produced] = b
                 produced++
             }
 
@@ -487,14 +506,14 @@ internal object Rar5Parser {
                 if (distance <= 0 || distance > totalProduced || distance > windowSize) throw IllegalStateException("RAR5 distance out of range")
                 var src = totalProduced - distance
                 for (i in 0 until length) {
-                    if (produced >= out.size) return
+                    if (produced >= targetSize) return
                     put(window[(src and (windowSize - 1).toLong()).toInt()])
                     src++
                 }
             }
 
             var lastBlock = false
-            while (produced < out.size && !lastBlock) {
+            while (produced < targetSize && !lastBlock) {
                 br.alignToByte()
                 if (!br.hasBits(16)) break
                 val flags = br.readBits(8)
@@ -508,13 +527,17 @@ internal object Rar5Parser {
                 for (i in 0 until byteCount) check = check xor ((blockSize ushr (8 * i)) and 0xFF)
                 if ((check and 0xFF) != checksum) throw IllegalStateException("RAR5 block checksum mismatch")
                 lastBlock = flags and 0x40 != 0
-                val blockEnd = br.bitPosition + (blockSize - 1) * 8 + bitSize
+                val blockEnd = br.bitPosition + (blockSize.toLong() - 1L) * 8L + bitSize.toLong()
+                if (blockEnd < br.bitPosition || blockEnd > br.maxBits) throw IllegalStateException("RAR5 block exceeds input")
                 if (flags and 0x80 != 0) {
                     if (!readRar5HuffmanTables(br, mainTable, distTable, lowDistTable, lenTable)) throw IllegalStateException("Bad RAR5 tables")
                     tablesRead = true
                 }
                 if (!tablesRead) throw IllegalStateException("RAR5 block without tables")
-                while (br.bitPosition < blockEnd && produced < out.size) {
+                while (br.bitPosition < blockEnd && produced < targetSize) {
+                    if (br.bitPosition >= br.maxBits) throw IllegalStateException("RAR5 unexpected EOF")
+                    val beforeBitPos = br.bitPosition
+                    val beforeProduced = produced
                     val sym = mainTable.decodeSymbol(br)
                     if (sym < 0) throw IllegalStateException("Bad RAR5 symbol")
                     when {
@@ -554,11 +577,15 @@ internal object Rar5Parser {
                             val len = readFilterData(br)
                             val type = br.readBits(3)
                             val channels = if (type == 0) br.readBits(5) + 1 else 0
-                            if (len in 1..(0x400000) && type in 0..3) {
+                            if (len in 1..(0x400000) && type in 0..3 && retainOutput) {
+                                if (filters.size >= MAX_RAR5_FILTERS || totalFilterBytes + len > maxFilterBytes) {
+                                    throw IllegalStateException("RAR5 filter count or byte budget exceeded")
+                                }
+                                totalFilterBytes += len
                                 filters.add(Filter(type, (totalProduced - fileStart) + start, len.toInt(), channels))
                             }
                         }
-                        sym == 257 -> if (lastLength != 0) copy(lastLength, oldDist[0])
+                        sym == 257 -> if (lastLength != 0) copy(lastLength, oldDist[0]) else throw IllegalStateException("RAR5 repeat with zero length")
                         else -> {
                             val idx = sym - 258
                             val distance = oldDist[idx]
@@ -571,10 +598,15 @@ internal object Rar5Parser {
                             copy(length, distance)
                         }
                     }
+                    if (br.bitPosition == beforeBitPos && produced == beforeProduced) {
+                        throw IllegalStateException("RAR5 decoder stalled")
+                    }
                 }
             }
-            if (produced < out.size) throw IllegalStateException("RAR5 stream ended early")
-            for (f in filters) applyFilter(out, f)
+            if (produced < targetSize) throw IllegalStateException("RAR5 stream ended early")
+            if (retainOutput) {
+                for (f in filters) applyFilter(out, f)
+            }
             return out
         }
 
@@ -716,14 +748,14 @@ internal object Rar5Parser {
     }
 
     private class Rar5BitReader(private val data: ByteArray) {
-        var bitPosition = 0
-        private val maxBits = data.size * 8
+        var bitPosition = 0L
+        val maxBits = data.size.toLong() * 8L
 
-        fun hasBits(count: Int): Boolean = bitPosition + count <= maxBits
+        fun hasBits(count: Int): Boolean = bitPosition + count.toLong() <= maxBits
 
         fun alignToByte() {
-            val rem = bitPosition and 7
-            if (rem != 0) bitPosition += (8 - rem)
+            val rem = bitPosition and 7L
+            if (rem != 0L) bitPosition = (bitPosition + (8L - rem)).coerceAtMost(maxBits)
         }
 
         fun peekBits(count: Int): Int {
@@ -735,15 +767,15 @@ internal object Rar5Parser {
                     res = res shl (count - i)
                     break
                 }
-                val byteVal = data[bPos ushr 3].toInt() and 0xFF
-                val bit = (byteVal ushr (7 - (bPos and 7))) and 1
+                val byteVal = data[(bPos ushr 3).toInt()].toInt() and 0xFF
+                val bit = (byteVal ushr (7 - (bPos and 7L).toInt())) and 1
                 res = (res shl 1) or bit
             }
             return res
         }
 
         fun skipBits(count: Int) {
-            bitPosition = (bitPosition + count).coerceAtMost(maxBits)
+            bitPosition = (bitPosition + count.toLong()).coerceAtMost(maxBits)
         }
 
         fun readBits(count: Int): Int {
@@ -866,6 +898,7 @@ class ArchiveSessionImpl(
     )
 
     private val entryMetaList = mutableListOf<ArchiveEntryMeta>()
+    private val seenSanitizedPaths = HashSet<String>()
     private val entriesList = mutableListOf<String>()
     private val tempExtractedFiles = mutableListOf<File>()
 
@@ -1016,7 +1049,7 @@ class ArchiveSessionImpl(
     ) {
         if (entryMetaList.size >= MAX_ARCHIVE_ENTRIES) return
         val clean = sanitizeArchiveEntryPath(displayName) ?: return
-        if (entryMetaList.any { it.sanitizedPath.equals(clean, ignoreCase = true) }) return
+        if (!seenSanitizedPaths.add(clean.lowercase(Locale.ROOT))) return
 
         val normalizedSize = if (size >= 0L) size else -1L
         val highRatioBomb = compressedSize > 0L &&
@@ -1186,14 +1219,37 @@ class ArchiveSessionImpl(
 
     private fun parseTarEntries(streamSupplier: () -> InputStream) {
         try {
-            TarArchiveInputStream(streamSupplier()).use { tis ->
-                while (entryMetaList.size < MAX_ARCHIVE_ENTRIES) {
+            val raw = streamSupplier()
+            val maxTarScanBytes = MAX_SINGLE_EXTRACTED_BYTES * 4L
+            val bounded = object : java.io.FilterInputStream(raw) {
+                private var readBytes = 0L
+                override fun read(): Int {
+                    if (readBytes >= maxTarScanBytes) throw SecurityException("ARCHIVE_BOMB")
+                    val b = super.read()
+                    if (b >= 0) readBytes++
+                    return b
+                }
+                override fun read(b: ByteArray, off: Int, len: Int): Int {
+                    if (readBytes >= maxTarScanBytes) throw SecurityException("ARCHIVE_BOMB")
+                    val r = super.read(b, off, len)
+                    if (r > 0) {
+                        readBytes += r
+                        if (readBytes > maxTarScanBytes) throw SecurityException("ARCHIVE_BOMB")
+                    }
+                    return r
+                }
+            }
+            TarArchiveInputStream(bounded).use { tis ->
+                while (entryMetaList.size < MAX_ARCHIVE_ENTRIES && !isZipBombDetected) {
                     val entry = tis.nextEntry ?: break
                     if (!entry.isDirectory && !entry.isSymbolicLink && !entry.isLink) {
                         registerArchiveEntry(entry.name, entry.size)
                     }
                 }
             }
+        } catch (sec: SecurityException) {
+            isZipBombDetected = true
+            lastErrorMsg = "ARCHIVE_BOMB: Превышен безопасный лимит распакованного объёма архива."
         } catch (e: Exception) {
             if (entryMetaList.isEmpty()) {
                 lastErrorMsg = "Ошибка чтения TAR-архива: ${e.localizedMessage}"
@@ -1686,8 +1742,8 @@ class ArchiveSessionImpl(
         target: ArchiveEntryMeta,
         fos: OutputStream
     ): Boolean {
-        if (!target.isSingleCompressedStream && !target.sanitizedPath.startsWith("compressed_stream")) {
-            if (extractFromTarStream(decompressorSupplier, target, fos)) return true
+        if (!target.isSingleCompressedStream) {
+            return extractFromTarStream(decompressorSupplier, target, fos)
         }
         return try {
             decompressorSupplier().use { input ->

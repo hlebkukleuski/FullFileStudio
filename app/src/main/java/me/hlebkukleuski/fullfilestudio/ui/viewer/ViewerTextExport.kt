@@ -52,7 +52,9 @@ internal suspend fun recognizeSessionPageText(
 ): String {
     val cacheKey = buildOcrCacheKey(pageIdx, 0, isDarkTheme, 1000, 0, 0)
     val existing = withContext(Dispatchers.Main) { ocrCache[cacheKey] }
-    if (existing != null && existing.includesRasterOcr) return existing.fullText
+    if (existing != null && existing.includesRasterOcr) {
+        return existing.lines.joinToString("\n") { it.text }
+    }
     val aspect = try { session.getPageAspectRatio(pageIdx).coerceIn(0.2f, 5.0f) } catch (_: Throwable) { 0.707f }
     val bmpW = if (aspect >= 1f) maxBufWidth else (maxBufHeight * aspect).roundToInt().coerceIn(480, maxBufWidth)
     val bmpH = if (aspect >= 1f) (maxBufWidth / aspect).roundToInt().coerceIn(480, maxBufHeight) else maxBufHeight
@@ -77,8 +79,7 @@ internal suspend fun recognizeSessionPageText(
             )
         }
         val snapBounds = computeDocumentPageBoundsOnBuffer(bmpW.toFloat(), bmpH.toFloat(), docW, docH, 1000, 0, 0, false)
-        val lList = payload.lines.map { RecognizedLineUi(it.text, it.rect, normalizeRectToPage(RectF(it.rect), snapBounds)) }
-        val cList = payload.chars.map { RecognizedCharUi(it.text, it.lineIndex, RectF(it.rect), normalizeRectToPage(RectF(it.rect), snapBounds)) }
+        val (lList, cList) = mapOcrPayloadToUi(payload, snapBounds)
         val fullTxt = lList.joinToString(" ") { it.text }
         withContext(Dispatchers.Main) {
             if (ocrCache.size > 24) ocrCache.clear()
@@ -97,11 +98,21 @@ internal suspend fun collectDocumentText(
     totalPages: Int,
     allowRasterOcr: Boolean,
     recognizePage: suspend (Int) -> String,
-    onProgress: suspend (page: Int, total: Int) -> Unit
+    onProgress: suspend (page: Int, total: Int) -> Unit,
+    spreadsheetSheetIndex: Int = -1
 ): CollectedDocumentText {
     if (useReflowLayout && fullReflowText.isNotBlank()) {
         val cleaned = fullReflowText.replace(REFLOW_IMAGE_MARKER_REGEX, "").trim()
         return CollectedDocumentText(cleaned.take(MAX_COLLECTED_DOCUMENT_CHARS), usedOcr = false, isTruncated = cleaned.length > MAX_COLLECTED_DOCUMENT_CHARS)
+    }
+    if (spreadsheetSheetIndex >= 0) {
+        onProgress(1, 1)
+        val raw = try {
+            stripBoundedNativeMarkers(stripSlideNotesAndMeta(session.getPageText(spreadsheetSheetIndex))).trim()
+        } catch (_: Throwable) {
+            ""
+        }
+        return CollectedDocumentText(raw.take(MAX_COLLECTED_DOCUMENT_CHARS), usedOcr = false, isTruncated = raw.length > MAX_COLLECTED_DOCUMENT_CHARS)
     }
     val pages = totalPages.coerceAtLeast(1)
     val out = StringBuilder()

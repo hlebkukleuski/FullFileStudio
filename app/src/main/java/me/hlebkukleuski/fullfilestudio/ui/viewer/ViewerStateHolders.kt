@@ -190,6 +190,14 @@ internal data class SelectionOverlaySnapshot(
 internal data class Orbit3dSnapshot(
     val yaw: Float = 25f,
     val pitch: Float = -20f,
+    val panX: Float = 0f,
+    val panY: Float = 0f,
+    val is2dMode: Boolean = false,
+    val default2dMode: Boolean = false,
+    val hasExplicitModeToggle: Boolean = false,
+    val hasInitializedSceneMode: Boolean = false,
+    val supportsModelColor: Boolean = false,
+    val modelColorOverride: Int = 0,
     val animDuration: Float = 0f,
     val animTime: Float = -1f,
     val animPlaying: Boolean = false,
@@ -218,7 +226,7 @@ internal class ViewerCanvasController(
 ) {
     var transform by mutableStateOf(
         CanvasTransformSnapshot(
-            scale = initialState.zoomScale.coerceIn(0.2f, 8.0f),
+            scale = initialState.zoomScale.coerceIn(0.2f, 40.0f),
             offset = Offset(initialState.panOffsetX, initialState.panOffsetY),
             currentPage = initialState.pageIndex.coerceAtLeast(0),
             activeSheetIndex = initialState.sheetIndex.coerceAtLeast(0),
@@ -254,7 +262,12 @@ internal class ViewerCanvasController(
     var orbit3d by mutableStateOf(
         Orbit3dSnapshot(
             yaw = initialState.orbitYaw,
-            pitch = initialState.orbitPitch.coerceIn(-89f, 89f)
+            pitch = initialState.orbitPitch.coerceIn(-89f, 89f),
+            panX = initialState.orbitPanX,
+            panY = initialState.orbitPanY,
+            is2dMode = initialState.orbitIs2dMode ?: false,
+            hasExplicitModeToggle = initialState.orbitIs2dMode != null,
+            modelColorOverride = initialState.modelColorOverride
         )
     )
         private set
@@ -340,7 +353,34 @@ internal class ViewerCanvasController(
     }
 
     fun reset3dCamera() {
-        updateOrbit3d { it.copy(yaw = 25f, pitch = -20f) }
+        updateOrbit3d { orb ->
+            val target2d = orb.default2dMode
+            orb.copy(
+                yaw = if (target2d) 0f else 25f,
+                pitch = if (target2d) 0f else -20f,
+                panX = 0f,
+                panY = 0f,
+                is2dMode = target2d,
+                hasExplicitModeToggle = false
+            )
+        }
+    }
+
+    fun set3dViewMode(is2d: Boolean) {
+        updateOrbit3d { orb ->
+            orb.copy(
+                is2dMode = is2d,
+                hasExplicitModeToggle = true,
+                yaw = if (is2d) 0f else 25f,
+                pitch = if (is2d) 0f else -20f,
+                panX = 0f,
+                panY = 0f
+            )
+        }
+        updateTransform { tr ->
+            val maxScale = if (is2d) 40f else 16f
+            tr.copy(scale = tr.scale.coerceIn(0.2f, maxScale))
+        }
     }
 
     fun toPersistedViewerState(): PersistedViewerState {
@@ -355,6 +395,10 @@ internal class ViewerCanvasController(
             panOffsetY = t.offset.y,
             orbitYaw = o.yaw,
             orbitPitch = o.pitch,
+            orbitPanX = o.panX,
+            orbitPanY = o.panY,
+            orbitIs2dMode = if (o.hasExplicitModeToggle) o.is2dMode else null,
+            modelColorOverride = o.modelColorOverride,
             reflowFontScale = t.fontScaleMultiplier,
             htmlBrowserMode = if (t.isHtmlBrowserMode == defaultHtmlBrowserMode) null else t.isHtmlBrowserMode,
             htmlZoomPercent = t.htmlBrowserZoomPercent,

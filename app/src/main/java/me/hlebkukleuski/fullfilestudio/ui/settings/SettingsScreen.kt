@@ -526,6 +526,7 @@ fun AppSettingsDrawerSheet(
     supportGateway: AppSupportGateway,
     supportState: SupportStateRepository,
     onCloseDrawer: () -> Unit,
+    onExitApp: (() -> Unit)? = null,
     onCheckForUpdates: (() -> Unit)? = null,
     isCheckingUpdates: Boolean = false,
     isUpToDate: Boolean = false
@@ -645,6 +646,29 @@ fun AppSettingsDrawerSheet(
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
             ) {
                 AdaptiveButtonLabel(strings.closeDrawerButton, color = palette.primaryText)
+            }
+
+            if (onExitApp != null) {
+                Spacer(Modifier.height(10.dp))
+                OutlinedButton(
+                    onClick = onExitApp,
+                    modifier = Modifier.fillMaxWidth().height(52.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                ) {
+                    Icon(
+                        imageVector = AppIcons.ExitToApp,
+                        contentDescription = null,
+                        tint = palette.primaryText,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    AdaptiveButtonLabel(
+                        text = strings.exitAppButton,
+                        color = palette.primaryText,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                }
             }
 
             Spacer(Modifier.height(16.dp))

@@ -47,7 +47,7 @@ import java.nio.ByteBuffer
 internal object SvgRender {
     class Ctx(val maxBbox: IRect, val neededBbox: IRect)
 
-    private const val MAX_LAYER_PIXELS = 64L * 1024 * 1024
+    private const val MAX_LAYER_PIXELS = 16L * 1024 * 1024
 
     fun newBitmap(w: Int, h: Int): Bitmap? {
         if (w <= 0 || h <= 0 || w.toLong() * h > MAX_LAYER_PIXELS) return null
@@ -160,11 +160,20 @@ internal object SvgRender {
     private fun renderLayer(group: RGroup, ctx: Ctx, tsIn: Ts): Pair<Bitmap, IRect>? {
         val bbox = group.layerBoundingBox()?.transform(tsIn) ?: return null
         var ibox = if (group.filters.isEmpty()) {
-            IRect(Math.floor(bbox.x.toDouble()).toInt() - 2, Math.floor(bbox.y.toDouble()).toInt() - 2, Math.ceil(bbox.w.toDouble()).toInt() + 4, Math.ceil(bbox.h.toDouble()).toInt() + 4)
+            val l = maxOf(Math.floor(bbox.x.toDouble()) - 2.0, ctx.neededBbox.x.toDouble())
+            val t = maxOf(Math.floor(bbox.y.toDouble()) - 2.0, ctx.neededBbox.y.toDouble())
+            val r = minOf(Math.ceil((bbox.x + bbox.w).toDouble()) + 2.0, (ctx.neededBbox.x.toLong() + ctx.neededBbox.w.toLong()).toDouble())
+            val b = minOf(Math.ceil((bbox.y + bbox.h).toDouble()) + 2.0, (ctx.neededBbox.y.toLong() + ctx.neededBbox.h.toLong()).toDouble())
+            if (!l.isFinite() || !t.isFinite() || !r.isFinite() || !b.isFinite() || r <= l || b <= t) return null
+            IRect(l.toInt(), t.toInt(), (r - l).toInt(), (b - t).toInt()).fitTo(ctx.neededBbox) ?: return null
         } else {
-            IRect(Math.floor(bbox.x.toDouble()).toInt(), Math.floor(bbox.y.toDouble()).toInt(), maxOf(1.0, Math.ceil(bbox.w.toDouble())).toInt(), maxOf(1.0, Math.ceil(bbox.h.toDouble())).toInt()).fitTo(ctx.maxBbox) ?: return null
+            val l = maxOf(Math.floor(bbox.x.toDouble()), ctx.maxBbox.x.toDouble())
+            val t = maxOf(Math.floor(bbox.y.toDouble()), ctx.maxBbox.y.toDouble())
+            val r = minOf(Math.ceil((bbox.x + bbox.w).toDouble()), (ctx.maxBbox.x.toLong() + ctx.maxBbox.w.toLong()).toDouble())
+            val b = minOf(Math.ceil((bbox.y + bbox.h).toDouble()), (ctx.maxBbox.y.toLong() + ctx.maxBbox.h.toLong()).toDouble())
+            if (!l.isFinite() || !t.isFinite() || !r.isFinite() || !b.isFinite() || r <= l || b <= t) return null
+            IRect(l.toInt(), t.toInt(), maxOf(1, (r - l).toInt()), maxOf(1, (b - t).toInt())).fitTo(ctx.maxBbox) ?: return null
         }
-        if (group.filters.isEmpty()) ibox = ibox.fitTo(ctx.neededBbox) ?: return null
         val shift = Ts.translate(-ibox.x.toFloat(), -ibox.y.toFloat())
         val ts = shift.pre(tsIn)
         val subCtx = Ctx(ctx.maxBbox.translate(-ibox.x, -ibox.y), IRect(0, 0, ibox.w, ibox.h))
@@ -222,12 +231,15 @@ internal object SvgRender {
 
     private fun unpremulStops(stops: List<Pair<Float, FloatArray>>): List<Pair<Float, FloatArray>> {
         if (stops.size < 2) return stops
-        val out = ArrayList<Pair<Float, FloatArray>>()
+        val maxStops = 2048
+        val out = ArrayList<Pair<Float, FloatArray>>(minOf(stops.size * 2, maxStops))
         for (i in 0 until stops.size - 1) {
             val (p0, c0) = stops[i]; val (p1, c1) = stops[i + 1]
+            if (out.size >= maxStops - 1) break
             out.add(stops[i])
             if (c0[3] == c1[3] || p1 <= p0 || (c0[0] == c1[0] && c0[1] == c1[1] && c0[2] == c1[2])) continue
-            val n = 64
+            val budget = (maxStops - 1 - out.size) / (stops.size - i).coerceAtLeast(1)
+            val n = minOf(64, budget.coerceAtLeast(1))
             for (k in 1 until n) {
                 val t = k.toFloat() / n
                 out.add(p0 + (p1 - p0) * t to FloatArray(4) { c0[it] + (c1[it] - c0[it]) * t })
@@ -238,23 +250,26 @@ internal object SvgRender {
     }
 
     private fun linearRgbStops(stops: List<Pair<Float, FloatArray>>): List<Pair<Float, FloatArray>> {
+        val maxStops = 2048
         fun f2l(v: Float) = if (v <= 0.04045f) v / 12.92f else Math.pow(((v + 0.055f) / 1.055f).toDouble(), 2.4).toFloat()
         fun l2f(v: Float) = if (v <= 0.0031308f) v * 12.92f else (1.055 * Math.pow(v.toDouble(), 1.0 / 2.4) - 0.055).toFloat()
         fun mix(a: FloatArray, b: FloatArray, t: Float) = FloatArray(4) { a[it] + (b[it] - a[it]) * t }
         fun toLin(c: FloatArray) = floatArrayOf(f2l(c[0]), f2l(c[1]), f2l(c[2]), c[3])
         fun toSrgb(c: FloatArray) = floatArrayOf(l2f(c[0]), l2f(c[1]), l2f(c[2]), c[3])
-        val out = ArrayList<Pair<Float, FloatArray>>()
+        val out = ArrayList<Pair<Float, FloatArray>>(minOf(stops.size * 2, maxStops))
         fun split(a: FloatArray, b: FloatArray, pa: Float, pb: Float, t0: Float, c0: FloatArray, t1: Float, c1: FloatArray, depth: Int) {
+            if (out.size >= maxStops - 1) return
             val t = (t0 + t1) / 2f
             val exact = toSrgb(mix(a, b, t))
             val approx = mix(c0, c1, 0.5f)
             val close = (0 until 3).all { Math.abs(exact[it] - approx[it]) <= 0.5f / 255f }
             if (close || depth == 8) return
             split(a, b, pa, pb, t0, c0, t, exact, depth + 1)
-            if (exact.all { it.isFinite() && it >= 0f && it <= 1f }) out.add(pa + (pb - pa) * t to exact)
+            if (out.size < maxStops - 1 && exact.all { it.isFinite() && it >= 0f && it <= 1f }) out.add(pa + (pb - pa) * t to exact)
             split(a, b, pa, pb, t, exact, t1, c1, depth + 1)
         }
         for (i in 0 until stops.size - 1) {
+            if (out.size >= maxStops - 1) break
             val (p0, c0) = stops[i]; val (p1, c1) = stops[i + 1]
             out.add(stops[i])
             if (p0 < p1) split(toLin(c0), toLin(c1), p0, p1, 0f, c0, 1f, c1, 0)
@@ -332,14 +347,19 @@ internal object SvgRender {
     }
 
     fun applyClip(clip: RClip, ts: Ts, bitmap: Bitmap) {
-        val cb = newBitmap(bitmap.width, bitmap.height) ?: return
-        cb.eraseColor(Color.BLACK)
-        drawClipChildren(clip.root, PorterDuff.Mode.CLEAR, ts.pre(clip.transform), cb)
-        clip.clipPath?.let { applyClip(it, ts, bitmap) }
-        val p = Paint()
-        p.xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT)
-        Canvas(bitmap).drawBitmap(cb, 0f, 0f, p)
-        cb.recycle()
+        val visited = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<RClip, Boolean>())
+        var cur: RClip? = clip
+        var depth = 0
+        val outPaint = Paint().apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT) }
+        while (cur != null && depth < 16 && visited.add(cur)) {
+            val cb = newBitmap(bitmap.width, bitmap.height) ?: return
+            cb.eraseColor(Color.BLACK)
+            drawClipChildren(cur.root, PorterDuff.Mode.CLEAR, ts.pre(cur.transform), cb)
+            Canvas(bitmap).drawBitmap(cb, 0f, 0f, outPaint)
+            cb.recycle()
+            cur = cur.clipPath
+            depth++
+        }
     }
 
     private fun drawClipChildren(parent: RGroup, mode: PorterDuff.Mode, ts: Ts, bitmap: Bitmap) {
@@ -357,7 +377,7 @@ internal object SvgRender {
                         drawClipChildren(c, PorterDuff.Mode.SRC_OVER, t, tmp)
                         applyClip(cp, t, tmp)
                         val p = Paint()
-                        p.xfermode = PorterDuffXfermode(PorterDuff.Mode.XOR)
+                        p.xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT)
                         Canvas(bitmap).drawBitmap(tmp, 0f, 0f, p)
                         tmp.recycle()
                     } else drawClipChildren(c, mode, t, bitmap)
@@ -394,31 +414,51 @@ internal object SvgRender {
     }
 
     fun applyMask(mask: RMask, ctx: Ctx, ts: Ts, bitmap: Bitmap) {
-        if (mask.root.children.isEmpty()) { bitmap.eraseColor(Color.TRANSPARENT); return }
-        val mb = newBitmap(bitmap.width, bitmap.height) ?: return
-        renderNodes(mask.root, ctx, ts, mb)
-        val rectMask = newBitmap(bitmap.width, bitmap.height) ?: return
-        run {
-            val c = Canvas(rectMask)
-            c.setMatrix(ts.toMatrix())
-            val p = Paint()
-            p.isAntiAlias = true
-            p.color = Color.BLACK
-            c.drawPath(SPath.rect(mask.rect).toAndroid(), p)
-            val q = Paint()
-            q.xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
-            Canvas(mb).drawBitmap(rectMask, 0f, 0f, q)
+        var cur: RMask? = mask
+        var depth = 0
+        val visited = HashSet<RMask>(4)
+        while (cur != null && depth < MAX_MASK_DEPTH && visited.add(cur)) {
+            if (cur.root.children.isEmpty()) {
+                bitmap.eraseColor(Color.TRANSPARENT)
+                return
+            }
+            applySingleMask(cur, ctx, ts, bitmap)
+            cur = cur.mask
+            depth++
         }
-        rectMask.recycle()
-        mask.mask?.let { applyMask(it, ctx, ts, bitmap) }
-        val mdata = Px.bytes(mb)
-        mb.recycle()
+    }
+
+    private fun applySingleMask(mask: RMask, ctx: Ctx, ts: Ts, bitmap: Bitmap) {
+        val mb = newBitmap(bitmap.width, bitmap.height) ?: return
+        val mdata: ByteArray
+        try {
+            renderNodes(mask.root, ctx, ts, mb)
+            val rectMask = newBitmap(bitmap.width, bitmap.height) ?: return
+            try {
+                val c = Canvas(rectMask)
+                c.setMatrix(ts.toMatrix())
+                val p = Paint()
+                p.isAntiAlias = true
+                p.color = Color.BLACK
+                c.drawPath(SPath.rect(mask.rect).toAndroid(), p)
+                val q = Paint()
+                q.xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
+                Canvas(mb).drawBitmap(rectMask, 0f, 0f, q)
+            } finally {
+                if (!rectMask.isRecycled) rectMask.recycle()
+            }
+            mdata = Px.bytes(mb)
+        } finally {
+            if (!mb.isRecycled) mb.recycle()
+        }
         if (!mask.alpha && mask.linearRgb) Px.toLinear(mdata)
         val n = bitmap.width * bitmap.height
-        val m = ByteArray(n)
+        val data = Px.bytes(bitmap)
         for (i in 0 until n) {
             val o = i * 4
-            if (mask.alpha) m[i] = mdata[o + 3] else {
+            val mv = if (mask.alpha) {
+                mdata[o + 3].toInt() and 0xFF
+            } else {
                 var r = (mdata[o].toInt() and 0xFF) / 255f
                 var g = (mdata[o + 1].toInt() and 0xFF) / 255f
                 var b = (mdata[o + 2].toInt() and 0xFF) / 255f
@@ -426,17 +466,14 @@ internal object SvgRender {
                 val a = ai / 255f
                 if (ai != 0) { r /= a; g /= a; b /= a }
                 val luma = r * 0.2126f + g * 0.7152f + b * 0.0722f
-                m[i] = Math.ceil(((luma * a) * 255f).coerceIn(0f, 255f).toDouble()).toInt().toByte()
+                Math.ceil(((luma * a) * 255f).coerceIn(0f, 255f).toDouble()).toInt().coerceIn(0, 255)
             }
-        }
-        val data = Px.bytes(bitmap)
-        for (i in 0 until n) {
-            val mv = m[i].toInt() and 0xFF
-            val o = i * 4
             for (k in 0 until 4) data[o + k] = Px.div255((data[o + k].toInt() and 0xFF) * mv).toByte()
         }
         Px.put(bitmap, data)
     }
+
+    private const val MAX_MASK_DEPTH = 16
 }
 
 internal object Px {
@@ -479,8 +516,13 @@ internal object Px {
     fun demultiply(d: ByteArray) {
         var i = 0
         while (i < d.size) {
-            val a = (d[i + 3].toInt() and 0xFF) / 255f
-            for (k in 0 until 3) d[i + k] = u8((d[i + k].toInt() and 0xFF) / a + 0.5f).toByte()
+            val ai = d[i + 3].toInt() and 0xFF
+            if (ai == 0) {
+                d[i] = 0; d[i + 1] = 0; d[i + 2] = 0
+            } else if (ai < 255) {
+                val a = ai / 255f
+                for (k in 0 until 3) d[i + k] = u8((d[i + k].toInt() and 0xFF) / a + 0.5f).toByte()
+            }
             i += 4
         }
     }

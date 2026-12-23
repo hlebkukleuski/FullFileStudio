@@ -25,6 +25,7 @@ import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -53,6 +54,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
@@ -74,6 +76,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.net.toUri
 import kotlinx.coroutines.launch
 import me.hlebkukleuski.fullfilestudio.BuildConfig
+import me.hlebkukleuski.fullfilestudio.clipboard.FileClipboardExporter
 import me.hlebkukleuski.fullfilestudio.core.media.AudioQualitySpec
 import me.hlebkukleuski.fullfilestudio.data.settings.AppFrameRateMode
 import me.hlebkukleuski.fullfilestudio.service.MediaPlaybackController
@@ -96,7 +99,11 @@ import me.hlebkukleuski.fullfilestudio.ui.theme.LocalAppStrings
 fun ReaderRootScreen(
     viewModel: ReaderViewModel,
     onSyncSystemBars: () -> Unit,
-    onApplyFrameRateMode: (AppFrameRateMode) -> Unit
+    onApplyFrameRateMode: (AppFrameRateMode) -> Unit,
+    isLaunchedFromExternalIntent: Boolean,
+    onInAppFilePicked: () -> Unit,
+    onExitFromExternalRoot: () -> Unit,
+    onExitApp: (() -> Unit)?
 ) {
     val bootstrapper = viewModel.bootstrapper
     val palette = LocalAppPalette.current
@@ -155,6 +162,7 @@ fun ReaderRootScreen(
                     Intent.FLAG_GRANT_READ_URI_PERMISSION
                 )
             } catch (_: Throwable) {}
+            onInAppFilePicked()
             viewModel.dispatch(ReaderUiAction.OpenUri(it))
         }
     }
@@ -173,13 +181,21 @@ fun ReaderRootScreen(
         }
     }
 
+    val handleNavigateBack: () -> Unit = {
+        if (isLaunchedFromExternalIntent && !uiState.hasSessionHistory) {
+            onExitFromExternalRoot()
+        } else {
+            viewModel.dispatch(ReaderUiAction.NavigateBack)
+            onSyncSystemBars()
+        }
+    }
+
     val isBackEnabled = drawerState.isOpen || uiState.currentSession != null || uiState.hasSessionHistory
     BackHandler(enabled = isBackEnabled) {
         if (drawerState.isOpen) {
             drawerScope.launch { drawerState.close() }
         } else {
-            viewModel.dispatch(ReaderUiAction.NavigateBack)
-            onSyncSystemBars()
+            handleNavigateBack()
         }
     }
 
@@ -191,12 +207,7 @@ fun ReaderRootScreen(
         return
     }
 
-    LaunchedEffect(Unit) {
-        if (BuildConfig.ALLOW_CUSTOM_SERVER_DOWNLOADS) {
-            updateManager.checkForUpdates(manual = false)
-        }
-    }
-
+    // Standalone update checks are strictly manual (triggered from Settings) to match the privacy policy.
     CompositionLocalProvider(LocalLinkOpener provides viewModel.container.linkOpener) {
         ModalNavigationDrawer(
             drawerState = drawerState,
@@ -207,6 +218,7 @@ fun ReaderRootScreen(
                     supportGateway = viewModel.container.supportGateway,
                     supportState = viewModel.container.supportState,
                     onCloseDrawer = { drawerScope.launch { drawerState.close() } },
+                    onExitApp = onExitApp,
                     onCheckForUpdates = if (BuildConfig.ALLOW_CUSTOM_SERVER_DOWNLOADS) {
                         { updateManager.checkForUpdates(manual = true) }
                     } else null,
@@ -228,10 +240,7 @@ fun ReaderRootScreen(
                             onEntryClick = { entryName ->
                                 viewModel.dispatch(ReaderUiAction.OpenArchiveEntry(entryName))
                             },
-                            onBackClick = {
-                                viewModel.dispatch(ReaderUiAction.NavigateBack)
-                                onSyncSystemBars()
-                            },
+                            onBackClick = handleNavigateBack,
                             onOpenSettingsClick = { drawerScope.launch { drawerState.open() } }
                         )
                     } else {
@@ -252,13 +261,24 @@ fun ReaderRootScreen(
                                     viewModel.dispatch(ReaderUiAction.OpenHexFallback(target))
                                 }
                             },
-                            onNavigateBack = {
-                                viewModel.dispatch(ReaderUiAction.NavigateBack)
-                                onSyncSystemBars()
-                            },
+                            onNavigateBack = handleNavigateBack,
                             onAttachCompanionFolder = { companionTreeLauncher.launch(null) },
-                            onCopyFileRequest = { viewModel.copyCurrentFileToClipboard() },
+                            onCopyFileRequest = {
+                                val exported = viewModel.exportCurrentFileForShare()
+                                if (exported != null) {
+                                    FileClipboardExporter.launchShareChooser(
+                                        context = context,
+                                        exported = exported,
+                                        copyActionLabel = strings.copyActionButton,
+                                        copiedMessage = strings.copiedFileMessage,
+                                        copyFailedMessage = strings.copyFileFailedMessage
+                                    )
+                                } else {
+                                    false
+                                }
+                            },
                             onCopyLargeTextRequest = { text -> viewModel.copyLargeTextToClipboard(text) },
+                            documentTitleProvider = viewModel::currentDocumentDisplayName,
                             isExternalDrawerOpen = drawerState.isOpen,
                             modifier = Modifier.fillMaxSize()
                         )
@@ -317,6 +337,36 @@ fun ReaderRootScreen(
                                     fontSize = 16.sp,
                                     color = if (palette.isDark) Color.Black else Color.White
                                 )
+                            }
+
+                            if (onExitApp != null) {
+                                Spacer(modifier = Modifier.height(12.dp))
+                                OutlinedButton(
+                                    onClick = onExitApp,
+                                    shape = RoundedCornerShape(14.dp),
+                                    border = BorderStroke(1.dp, palette.border),
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        containerColor = palette.surfaceElevated,
+                                        contentColor = palette.primaryText
+                                    ),
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .sizeIn(minWidth = 200.dp, minHeight = 48.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = AppIcons.ExitToApp,
+                                        contentDescription = null,
+                                        tint = palette.primaryText,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = strings.exitAppButton,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 15.sp,
+                                        color = palette.primaryText
+                                    )
+                                }
                             }
 
                             if (uiState.isBufferingFile) {
@@ -426,8 +476,8 @@ fun ReaderRootScreen(
                             hexButtonText = if (canOpenHex) strings.openInHexBtn else null,
                             closeButtonText = strings.closeBtn,
                             onUnlock = { enteredPassword ->
-                                viewModel.dispatch(ReaderUiAction.DismissError)
                                 viewModel.dispatch(ReaderUiAction.OpenUri(targetUri, enteredPassword))
+                                viewModel.dispatch(ReaderUiAction.DismissError)
                             },
                             onHexClick = if (canOpenHex) {
                                 {

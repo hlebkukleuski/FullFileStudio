@@ -24,6 +24,7 @@ import android.content.IntentFilter
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.media.MediaFormat
 import android.media.MediaMetadata
 import android.media.MediaPlayer
 import android.media.PlaybackParams
@@ -43,11 +44,13 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -55,8 +58,10 @@ import kotlinx.coroutines.withContext
 import me.hlebkukleuski.fullfilestudio.core.media.AudioQualitySpec
 import me.hlebkukleuski.fullfilestudio.core.media.EmbeddedSubtitle
 import me.hlebkukleuski.fullfilestudio.core.media.IsolatedMediaBridgeRegistry
+import me.hlebkukleuski.fullfilestudio.core.media.MatroskaSubtitleExtractor
 import me.hlebkukleuski.fullfilestudio.core.media.MediaEngineImpl
 import me.hlebkukleuski.fullfilestudio.core.media.MediaPlaybackSession
+import me.hlebkukleuski.fullfilestudio.core.media.SoftwareAudioTrack
 import me.hlebkukleuski.fullfilestudio.core.media.SubtitleCue
 import me.hlebkukleuski.fullfilestudio.core.media.SubtitleTrack
 import me.hlebkukleuski.fullfilestudio.core.media.SubtitleTrackCodec
@@ -118,6 +123,20 @@ object MediaPlaybackController {
     private val _selectedText = MutableStateFlow(-1)
     val selectedText: StateFlow<Int> = _selectedText.asStateFlow()
 
+    private val _seekRevision = MutableStateFlow(0)
+    val seekRevision: StateFlow<Int> = _seekRevision.asStateFlow()
+
+    @Volatile private var displayLocale: java.util.Locale = java.util.Locale.getDefault()
+
+    fun currentDisplayLocale(): java.util.Locale = displayLocale
+
+    fun setDisplayLocale(locale: java.util.Locale) {
+        if (displayLocale == locale) return
+        displayLocale = locale
+        refreshTracks()
+        if (_session.value != null) notifyState()
+    }
+
     @Volatile var metadataProvider: ((MediaPlaybackSession) -> Triple<String, String, String>)? = null
     @Volatile private var currentAudioQualitySpec: AudioQualitySpec = AudioQualitySpec()
 
@@ -134,20 +153,37 @@ object MediaPlaybackController {
     private val externalSubs = ArrayList<Pair<String, SubtitleTrack>>()
     private var embeddedSubs: List<EmbeddedSubtitle> = emptyList()
     private var activeSubtitle: SubtitleTrack? = null
+    private var userSelectedText = false
     private var subtitleJob: Job? = null
     private var embeddedJob: Job? = null
     private var tracksRevisionJob: Job? = null
+    private var switchJob: Job? = null
     private var playAtJob: Job? = null
+    private var lastTracksPlaybackMode: Boolean? = null
+    private val queueOwnerLock = Any()
+    private var queueOwnerSession: MediaPlaybackSession? = null
     private var resumeAfterTransientLoss = false
     private var ducked = false
     private var focusRequest: AudioFocusRequest? = null
     private var focusHasVideo: Boolean? = null
     private var noisyRegistered = false
-    private var pendingAutoPlay = false
+    @Volatile private var pendingAutoPlay = false
+    val isAutoPlayPending: Boolean get() = pendingAutoPlay
+    @Volatile var externalLaunchOwned: Boolean = false
     private var mediaSession: MediaSession? = null
     private val pendingArchiveItems = HashMap<String, QueueItem>()
 
     val sessionToken: MediaSession.Token? get() = mediaSession?.sessionToken
+
+    fun currentQueueItemUri(): String? = _queue.value.getOrNull(_index.value)?.uri ?: _session.value?.sourceUri
+
+    private fun runOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+        } else {
+            main.post(block)
+        }
+    }
 
     private val noisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -160,12 +196,13 @@ object MediaPlaybackController {
             when (change) {
                 AudioManager.AUDIOFOCUS_LOSS -> {
                     resumeAfterTransientLoss = false
+                    ducked = false
                     pause()
                 }
                 AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
                     val wasPlaying = _isPlaying.value
                     pause(abandonFocus = false)
-                    resumeAfterTransientLoss = wasPlaying
+                    resumeAfterTransientLoss = resumeAfterTransientLoss || wasPlaying
                 }
                 AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
                     ducked = true
@@ -283,6 +320,8 @@ object MediaPlaybackController {
     fun attach(s: MediaPlaybackSession, title: String) {
         if (_session.value === s) return
         synchronized(known) { if (known.containsKey(s)) return; known[s] = true }
+        playAtJob?.cancel()
+        playAtJob = null
         val previous = _session.value
         val q = _queue.value
         val pos = q.indexOfFirst { it.uri != null && it.uri == s.sourceUri }
@@ -295,6 +334,7 @@ object MediaPlaybackController {
             _queue.value = listOf(newItem)
             _index.value = 0
         }
+        synchronized(queueOwnerLock) { queueOwnerSession = s }
         switchTo(s, autoPlay = false)
         if (previous != null && previous !== s) closeQuietly(previous)
     }
@@ -314,14 +354,20 @@ object MediaPlaybackController {
         subtitleJob?.cancel()
         embeddedJob?.cancel()
         tracksRevisionJob?.cancel()
+        switchJob?.cancel()
+        lastTracksPlaybackMode = null
         _subtitleText.value = null
         _subtitleCues.value = emptyList()
+        _selectedAudio.value = -1
         _selectedText.value = -1
+        userSelectedText = false
         _audioTracks.value = emptyList()
         _textTracks.value = emptyList()
         pendingAutoPlay = autoPlay
-        scope.launch {
-            s.isPrepared.first { it || s.isClosed || s.playbackError.value != null }
+        switchJob = scope.launch {
+            combine(s.isPrepared, s.playbackError) { prepared, err ->
+                prepared || err != null
+            }.first { readyOrErr -> readyOrErr || s.isClosed || _session.value !== s }
             if (_session.value !== s || s.isClosed) return@launch
             if (!s.isPrepared.value) {
                 if (autoPlay && hasNext()) next(autoPlay = true)
@@ -330,13 +376,24 @@ object MediaPlaybackController {
             try {
                 s.mediaPlayer.setOnCompletionListener { main.post { onCompleted(s) } }
                 s.mediaPlayer.setWakeMode(appContext, android.os.PowerManager.PARTIAL_WAKE_LOCK)
+                s.setOnSpeedAdjustedListener { actual ->
+                    if (_session.value === s && !s.isClosed && kotlin.math.abs(_speed.value - actual) > 0.01f) {
+                        _speed.value = actual
+                        notifyState()
+                    }
+                }
             } catch (_: Throwable) {}
             val am = appContext?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
             s.setAudioQualitySpec(currentAudioQualitySpec, am)
+            s.awaitPendingQualitySwitch()
+            if (_session.value !== s || s.isClosed) return@launch
             refreshTracks()
             tracksRevisionJob = scope.launch {
                 s.audioTracksRevision.collect {
-                    if (_session.value === s && !s.isClosed) refreshTracks()
+                    if (_session.value === s && !s.isClosed) {
+                        refreshTracks()
+                        notifyState()
+                    }
                 }
             }
             embeddedJob = scope.launch {
@@ -344,6 +401,12 @@ object MediaPlaybackController {
                     if (_session.value === s && list !== embeddedSubs) {
                         embeddedSubs = list
                         refreshTracks()
+                        if (!userSelectedText && _selectedText.value == -1) {
+                            val forcedIdx = pickBestForcedSubtitleIndex(list)
+                            if (forcedIdx >= 0) {
+                                selectTextTrack(EMBEDDED_BASE - forcedIdx, userInitiated = false)
+                            }
+                        }
                     }
                 }
             }
@@ -355,34 +418,76 @@ object MediaPlaybackController {
 
     fun refreshTracks() {
         val s = _session.value?.takeIf { !it.isClosed } ?: return
-        val audio = ArrayList<TrackOption>()
+        val audioRaw = ArrayList<TrackOption>()
         val text = ArrayList<TrackOption>()
+        val mkvAudio = s.mkvAudioTracks
         if (s.isSoftwarePlayback) {
-            s.softwareAudioTracks().forEachIndexed { n, t ->
-                audio.add(TrackOption(t.id, t.label ?: t.language?.let { languageName(it) } ?: "#${n + 1}"))
+            val swTracks = s.softwareAudioTracks()
+            val matchedMkv = matchSoftwareMkvAudio(swTracks, mkvAudio)
+            swTracks.forEachIndexed { n, t ->
+                val mkv = matchedMkv[n]
+                val langCode = t.language ?: mkv?.language
+                val trackName = t.label?.takeIf { it.isNotBlank() } ?: mkv?.name
+                val ch = if (t.channelCount > 0) t.channelCount else (mkv?.channels ?: 0)
+                val label = buildAudioTrackLabel(
+                    ordinal = n + 1,
+                    languageCode = langCode,
+                    trackName = trackName,
+                    channels = ch,
+                    locale = displayLocale
+                )
+                audioRaw.add(TrackOption(t.id, label))
             }
         } else {
             val info = try { s.mediaPlayer.trackInfo } catch (_: Throwable) { null }
+            val nativeEntries = ArrayList<Triple<Int, String?, Int>>()
             info?.forEachIndexed { i, ti ->
                 if (ti.trackType == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO) {
-                    val lang = try { ti.language } catch (_: Throwable) { null }?.takeIf { it.isNotBlank() && it != "und" }
-                    audio.add(TrackOption(i, lang?.let { languageName(it) } ?: "#${audio.size + 1}"))
+                    val rawLang = try { ti.language } catch (_: Throwable) { null }?.takeIf { it.isNotBlank() && !it.equals("und", ignoreCase = true) }
+                    val fmtCh = try {
+                        val f = ti.format
+                        if (f != null && f.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) f.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 0
+                    } catch (_: Throwable) { 0 }
+                    nativeEntries.add(Triple(i, rawLang, fmtCh))
                 }
             }
+            val matchedMkv = matchNativeMkvAudio(nativeEntries.map { it.second to it.third }, mkvAudio)
+            nativeEntries.forEachIndexed { idx, (trackId, rawLang, fmtCh) ->
+                val mkv = matchedMkv[idx]
+                val ch = if (fmtCh > 0) fmtCh else (mkv?.channels ?: 0)
+                val label = buildAudioTrackLabel(
+                    ordinal = idx + 1,
+                    languageCode = rawLang ?: mkv?.language,
+                    trackName = mkv?.name,
+                    channels = ch,
+                    locale = displayLocale
+                )
+                audioRaw.add(TrackOption(trackId, label))
+            }
         }
+        val audio = disambiguateTrackOptions(audioRaw)
+        val embeddedRaw = ArrayList<TrackOption>()
         embeddedSubs.forEachIndexed { i, e ->
-            val lang = e.language?.let { languageName(it) }
-            val label = when {
+            val lang = e.language?.let { formatTrackLanguageName(it, displayLocale) }
+            val baseLabel = when {
                 lang == null -> e.label
                 e.label.startsWith("#") || e.label.equals(lang, ignoreCase = true) -> lang
                 else -> "${e.label} · $lang"
             }
-            text.add(TrackOption(EMBEDDED_BASE - i, label))
+            val finalLabel = if (e.isForced && !baseLabel.contains("forced", ignoreCase = true) && !baseLabel.contains("форс", ignoreCase = true)) {
+                "$baseLabel (Forced)"
+            } else {
+                baseLabel
+            }
+            embeddedRaw.add(TrackOption(EMBEDDED_BASE - i, finalLabel))
         }
+        text.addAll(disambiguateTrackOptions(embeddedRaw))
         externalSubs.forEachIndexed { i, (name, _) -> text.add(TrackOption(EXTERNAL_BASE - i, name, external = true)) }
         _audioTracks.value = audio
         _textTracks.value = text
-        if (_selectedAudio.value !in audio.map { it.id }) {
+        val modeChanged = lastTracksPlaybackMode != s.isSoftwarePlayback
+        lastTracksPlaybackMode = s.isSoftwarePlayback
+        if (modeChanged || _selectedAudio.value !in audio.map { it.id }) {
             _selectedAudio.value = if (s.isSoftwarePlayback) {
                 s.selectedSoftwareAudioTrack()
             } else {
@@ -391,8 +496,177 @@ object MediaPlaybackController {
         }
     }
 
-    private fun languageName(code: String): String =
-        java.util.Locale.forLanguageTag(code).getDisplayLanguage().ifEmpty { try { java.util.Locale.Builder().setLanguage(code).build().getDisplayLanguage() } catch (_: Throwable) { "" } }.ifEmpty { code }
+    private fun pickBestForcedSubtitleIndex(list: List<EmbeddedSubtitle>): Int {
+        val forcedIndices = list.indices.filter { list[it].isForced }
+        if (forcedIndices.isEmpty()) return -1
+        val appLang = normalizeLanguageCode(displayLocale.language)
+        val matchingAppLang = forcedIndices.firstOrNull { idx ->
+            val subLang = list[idx].language?.let { normalizeLanguageCode(it) }
+            subLang != null && java.util.Locale.forLanguageTag(subLang).language.equals(appLang, ignoreCase = true)
+        }
+        return matchingAppLang ?: forcedIndices.first()
+    }
+
+    private val iso6392BTo2T = mapOf(
+        "alb" to "sqi", "arm" to "hye", "baq" to "eus", "bur" to "mya",
+        "chi" to "zho", "cze" to "ces", "dut" to "nld", "fre" to "fra",
+        "geo" to "kat", "ger" to "deu", "gre" to "ell", "ice" to "isl",
+        "mac" to "mkd", "mao" to "mri", "may" to "msa", "per" to "fas",
+        "rum" to "ron", "slo" to "slk", "tib" to "bod", "wel" to "cym"
+    )
+
+    private val iso6392TTo1: Map<String, String> by lazy {
+        val map = HashMap<String, String>(256)
+        for (iso1 in java.util.Locale.getISOLanguages()) {
+            val iso3 = try {
+                java.util.Locale.forLanguageTag(iso1).isO3Language
+            } catch (_: Throwable) {
+                ""
+            }
+            if (iso3.length == 3) {
+                map.putIfAbsent(iso3.lowercase(java.util.Locale.ROOT), iso1)
+            }
+        }
+        map
+    }
+
+    internal fun normalizeLanguageCode(code: String): String {
+        val trimmed = code.trim().replace('_', '-')
+        if (trimmed.isEmpty()) return ""
+        val sep = trimmed.indexOf('-')
+        val base = (if (sep >= 0) trimmed.substring(0, sep) else trimmed).lowercase(java.util.Locale.ROOT)
+        val iso2T = iso6392BTo2T[base] ?: base
+        val canonical = iso6392TTo1[iso2T] ?: iso2T
+        return if (sep >= 0) canonical + trimmed.substring(sep) else canonical
+    }
+
+    internal fun formatTrackLanguageName(code: String, locale: java.util.Locale = displayLocale): String {
+        val normalized = normalizeLanguageCode(code)
+        if (normalized.isEmpty()) return code
+        val parsed = java.util.Locale.forLanguageTag(normalized)
+        val display = parsed.getDisplayLanguage(locale)
+            .takeIf { it.isNotBlank() && !it.equals(normalized, ignoreCase = true) }
+            ?: try {
+                java.util.Locale.Builder().setLanguage(normalized.substringBefore('-')).build().getDisplayLanguage(locale)
+            } catch (_: Throwable) {
+                ""
+            }
+        val chosen = display.ifEmpty { code }
+        return chosen.replaceFirstChar { ch -> if (ch.isLowerCase()) ch.titlecase(locale) else ch.toString() }
+    }
+
+    internal fun buildAudioTrackLabel(
+        ordinal: Int,
+        languageCode: String?,
+        trackName: String?,
+        channels: Int,
+        locale: java.util.Locale = displayLocale
+    ): String {
+        val lang = languageCode?.takeIf { it.isNotBlank() && !it.equals("und", ignoreCase = true) }
+            ?.let { formatTrackLanguageName(it, locale) }
+        val cleanName = trackName?.trim()?.takeIf { it.isNotEmpty() }
+        val base = when {
+            lang != null && cleanName != null -> {
+                if (cleanName.contains(lang, ignoreCase = true)) cleanName else "$lang · $cleanName"
+            }
+            cleanName != null -> cleanName
+            lang != null -> lang
+            else -> "#$ordinal"
+        }
+        val chTag = when (channels) {
+            1 -> "1.0"
+            2 -> "2.0"
+            6 -> "5.1"
+            8 -> "7.1"
+            in 3..16 -> "${channels}ch"
+            else -> null
+        }
+        return if (chTag != null && !base.contains(chTag, ignoreCase = true)) "$base ($chTag)" else base
+    }
+
+    internal fun languagesCompatible(a: String?, b: String?): Boolean {
+        val na = a?.takeIf { it.isNotBlank() && !it.equals("und", ignoreCase = true) }
+            ?.let(::normalizeLanguageCode)?.substringBefore('-')
+        val nb = b?.takeIf { it.isNotBlank() && !it.equals("und", ignoreCase = true) }
+            ?.let(::normalizeLanguageCode)?.substringBefore('-')
+        if (na.isNullOrEmpty() || nb.isNullOrEmpty()) return true
+        return java.util.Locale.forLanguageTag(na).language.equals(
+            java.util.Locale.forLanguageTag(nb).language,
+            ignoreCase = true
+        )
+    }
+
+    internal fun matchSoftwareMkvAudio(
+        tracks: List<SoftwareAudioTrack>,
+        mkvAudio: List<MatroskaSubtitleExtractor.AudioTrackMeta>
+    ): List<MatroskaSubtitleExtractor.AudioTrackMeta?> {
+        if (mkvAudio.isEmpty()) return List(tracks.size) { null }
+        return tracks.mapIndexed { idx, t ->
+            val candidate = if (t.containerAudioOrdinal >= 0) {
+                mkvAudio.getOrNull(t.containerAudioOrdinal)
+            } else if (mkvAudio.size == tracks.size) {
+                mkvAudio.getOrNull(idx)
+            } else {
+                null
+            }
+            if (candidate != null && languagesCompatible(t.language, candidate.language)) candidate else null
+        }
+    }
+
+    internal fun matchNativeMkvAudio(
+        nativeTracks: List<Pair<String?, Int>>,
+        mkvAudio: List<MatroskaSubtitleExtractor.AudioTrackMeta>
+    ): List<MatroskaSubtitleExtractor.AudioTrackMeta?> {
+        if (mkvAudio.isEmpty()) return List(nativeTracks.size) { null }
+        if (mkvAudio.size == nativeTracks.size) {
+            return nativeTracks.mapIndexed { idx, (rawLang, _) ->
+                val candidate = mkvAudio[idx]
+                if (languagesCompatible(rawLang, candidate.language)) candidate else null
+            }
+        }
+        var cursor = 0
+        return nativeTracks.map { (rawLang, fmtCh) ->
+            if (rawLang == null) {
+                null
+            } else {
+                var exactMatch = -1
+                var langOnlyMatch = -1
+                for (m in cursor until mkvAudio.size) {
+                    val meta = mkvAudio[m]
+                    if (meta.language != null && languagesCompatible(rawLang, meta.language)) {
+                        if (langOnlyMatch < 0) langOnlyMatch = m
+                        if (fmtCh > 0 && (meta.channels == fmtCh || meta.channels == 0)) {
+                            exactMatch = m
+                            break
+                        }
+                    }
+                }
+                val chosen = if (exactMatch >= 0) exactMatch else langOnlyMatch
+                if (chosen >= 0) {
+                    cursor = chosen + 1
+                    mkvAudio[chosen]
+                } else {
+                    null
+                }
+            }
+        }
+    }
+
+    internal fun disambiguateTrackOptions(options: List<TrackOption>): List<TrackOption> {
+        val counts = HashMap<String, Int>()
+        for (opt in options) counts[opt.label] = (counts[opt.label] ?: 0) + 1
+        if (counts.values.all { it <= 1 }) return options
+        val seen = HashMap<String, Int>()
+        return options.map { opt ->
+            if ((counts[opt.label] ?: 0) > 1) {
+                val n = (seen[opt.label] ?: 0) + 1
+                seen[opt.label] = n
+                opt.copy(label = "${opt.label} #$n")
+            } else {
+                opt
+            }
+        }
+    }
 
     fun selectAudioTrack(id: Int) {
         val s = _session.value?.takeIf { !it.isClosed } ?: return
@@ -402,16 +676,21 @@ object MediaPlaybackController {
             return
         }
         val mp = s.mediaPlayer
+        val wasPlaying = _isPlaying.value
         val pos = try { mp.currentPosition } catch (_: Throwable) { 0 }
         try {
             mp.selectTrack(id)
             _selectedAudio.value = id
             mp.seekTo(pos.toLong(), MediaPlayer.SEEK_CLOSEST)
+            if (wasPlaying) applySpeed()
+            updateSubtitleNow(pos.toLong())
         } catch (_: Throwable) {}
     }
 
-    fun selectTextTrack(id: Int) {
+    fun selectTextTrack(id: Int, userInitiated: Boolean = true) {
+        if (userInitiated) userSelectedText = true
         subtitleJob?.cancel()
+        subtitleJob = null
         _subtitleText.value = null
         _subtitleCues.value = emptyList()
         activeSubtitle = when {
@@ -423,21 +702,32 @@ object MediaPlaybackController {
         startExternalSubtitles()
     }
 
+    private fun updateSubtitleNow(overridePosMs: Long? = null) {
+        val track = activeSubtitle
+        if (track == null) {
+            _subtitleCues.value = emptyList()
+            _subtitleText.value = null
+            return
+        }
+        val mp = player() ?: return
+        val p = overridePosMs ?: try { mp.currentPosition.toLong() } catch (_: Throwable) { 0L }
+        val cues = track.activeCuesAt(p)
+        _subtitleCues.value = cues
+        _subtitleText.value = cues
+            .filter { !it.isGraphical && it.text.isNotBlank() }
+            .joinToString("\n") { it.text }
+            .takeIf { it.isNotEmpty() }
+    }
+
     private fun startExternalSubtitles() {
         subtitleJob?.cancel()
-        val track = activeSubtitle ?: return
+        subtitleJob = null
+        if (activeSubtitle == null) return
+        updateSubtitleNow()
+        if (!_isPlaying.value) return
         subtitleJob = scope.launch {
-            while (isActive) {
-                val mp = player()
-                if (mp != null) {
-                    val p = try { mp.currentPosition.toLong() } catch (_: Throwable) { 0L }
-                    val cues = track.activeCuesAt(p)
-                    _subtitleCues.value = cues
-                    _subtitleText.value = cues
-                        .filter { !it.isGraphical && it.text.isNotBlank() }
-                        .joinToString("\n") { it.text }
-                        .takeIf { it.isNotEmpty() }
-                }
+            while (isActive && _isPlaying.value && activeSubtitle != null) {
+                updateSubtitleNow()
                 delay(100)
             }
         }
@@ -445,6 +735,10 @@ object MediaPlaybackController {
 
     fun loadSubtitles(uri: Uri, onResult: (Boolean) -> Unit = {}) {
         val ctx = appContext ?: run {
+            onResult(false)
+            return
+        }
+        val targetSession = _session.value ?: run {
             onResult(false)
             return
         }
@@ -500,13 +794,13 @@ object MediaPlaybackController {
                 val localTrack = SubtitleTrackParser.parse(bytes, name) ?: return@withContext null
                 name to localTrack
             }
-            if (parsed == null) {
+            if (parsed == null || _session.value !== targetSession || targetSession.isClosed) {
                 onResult(false)
                 return@launch
             }
             externalSubs.add(parsed)
             refreshTracks()
-            selectTextTrack(EXTERNAL_BASE - (externalSubs.size - 1))
+            selectTextTrack(EXTERNAL_BASE - (externalSubs.size - 1), userInitiated = true)
             onResult(true)
         }
     }
@@ -570,6 +864,7 @@ object MediaPlaybackController {
         val s = _session.value ?: return
         if (s.isClosed) return
         if (!s.isPrepared.value) { pendingAutoPlay = true; return }
+        pendingAutoPlay = false
         if (!requestFocus()) return
         try {
             val mp = s.mediaPlayer
@@ -589,9 +884,13 @@ object MediaPlaybackController {
         try { player()?.takeIf { it.isPlaying }?.pause() } catch (_: Throwable) {}
         _isPlaying.value = false
         pendingAutoPlay = false
+        subtitleJob?.cancel()
+        subtitleJob = null
+        updateSubtitleNow()
         setNoisyReceiver(false)
         if (abandonFocus) {
             resumeAfterTransientLoss = false
+            ducked = false
             abandonFocus()
         }
         notifyState()
@@ -600,7 +899,10 @@ object MediaPlaybackController {
     fun toggle() = if (_isPlaying.value) pause() else play()
 
     fun seekTo(ms: Long) {
-        try { player()?.seekTo(ms.toInt().coerceAtLeast(0)) } catch (_: Throwable) {}
+        val safeMs = ms.coerceIn(0L, Int.MAX_VALUE.toLong())
+        try { player()?.seekTo(safeMs.toInt()) } catch (_: Throwable) {}
+        _seekRevision.value++
+        updateSubtitleNow(safeMs)
         notifyState()
     }
 
@@ -619,8 +921,17 @@ object MediaPlaybackController {
         val target = _speed.value
         try {
             val current = try { mp.playbackParams.speed } catch (_: Throwable) { 1f }
-            if (current != target) mp.playbackParams = (try { mp.playbackParams } catch (_: Throwable) { PlaybackParams() }).setSpeed(target)
-        } catch (_: Throwable) {}
+            if (current != target) {
+                mp.playbackParams = (try { mp.playbackParams } catch (_: Throwable) { PlaybackParams() }).setSpeed(target)
+            }
+            val actual = try { mp.playbackParams.speed } catch (_: Throwable) { target }
+            if (actual > 0f && kotlin.math.abs(actual - target) > 0.01f) {
+                _speed.value = actual
+            }
+        } catch (_: Throwable) {
+            val actual = try { mp.playbackParams.speed } catch (_: Throwable) { 1f }
+            if (actual > 0f) _speed.value = actual
+        }
     }
 
     private fun onCompleted(s: MediaPlaybackSession) {
@@ -628,6 +939,11 @@ object MediaPlaybackController {
         if (hasNext()) {
             next(autoPlay = true)
         } else {
+            pendingAutoPlay = false
+            subtitleJob?.cancel()
+            subtitleJob = null
+            _subtitleText.value = null
+            _subtitleCues.value = emptyList()
             _isPlaying.value = false
             setNoisyReceiver(false)
             abandonFocus()
@@ -660,9 +976,10 @@ object MediaPlaybackController {
         playAtJob = scope.launch {
             var created: MediaPlaybackSession? = null
             try {
-                created = withContext(Dispatchers.IO) {
+                val opened = withContext(Dispatchers.IO) {
+                    var s: MediaPlaybackSession? = null
                     try {
-                        if (archivePfd != null) {
+                        s = if (archivePfd != null) {
                             MediaEngineImpl().createSession(archivePfd.fileDescriptor, item.archiveExt) as? MediaPlaybackSession
                         } else {
                             val parsedUri = uri!!.toUri()
@@ -679,29 +996,41 @@ object MediaPlaybackController {
                                 MediaEngineImpl().createSession(descriptor.fileDescriptor, ext) as? MediaPlaybackSession
                             }
                         }
+                        if (!isActive && s != null) {
+                            closeQuietly(s)
+                            null
+                        } else {
+                            s
+                        }
                     } catch (ce: CancellationException) {
+                        s?.let { closeQuietly(it) }
                         throw ce
                     } catch (_: Exception) {
+                        s?.let { closeQuietly(it) }
                         null
                     }
                 }
+                created = opened
                 if (!isActive || created == null) {
                     created?.let { closeQuietly(it) }
-                    if (archivePfd != null) {
-                        item.closeArchivePfd()
-                    }
+                    return@launch
+                }
+                val liveIdx = _queue.value.indexOfFirst { it === item }
+                if (liveIdx < 0) {
+                    closeQuietly(created)
+                    created = null
                     return@launch
                 }
                 created.sourceUri = uri
                 synchronized(known) { known[created] = true }
                 val previous = _session.value
                 try { previous?.mediaPlayer?.takeIf { it.isPlaying }?.pause() } catch (_: Exception) {}
-                _index.value = i
+                _index.value = liveIdx
                 switchTo(created, autoPlay)
                 created = null
                 if (previous != null) closeQuietly(previous)
             } catch (ce: CancellationException) {
-                created?.let { closeQuietly(it) }
+                created?.let { withContext(NonCancellable) { closeQuietly(it) } }
                 throw ce
             }
         }
@@ -743,15 +1072,45 @@ object MediaPlaybackController {
     }
 
     fun releaseFromUi(s: MediaPlaybackSession, keepPlaying: Boolean = !s.hasVideo): Boolean {
-        if (_session.value !== s) return false
-        if (_isPlaying.value && keepPlaying) return true
-        stop()
+        val current = _session.value
+        val owner = synchronized(queueOwnerLock) { queueOwnerSession }
+        val ownsCurrent = current === s || (owner === s && current != null)
+        if (!ownsCurrent) return false
+        val target = current
+        val shouldKeep = keepPlaying && !target.hasVideo && _isPlaying.value
+        if (shouldKeep) return true
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            stopIfCurrentIs(target)
+        } else {
+            runOnMain {
+                val live = _session.value
+                val liveOwner = synchronized(queueOwnerLock) { queueOwnerSession }
+                if (live === target || (liveOwner === s && live != null)) {
+                    val liveKeep = keepPlaying && !live.hasVideo && _isPlaying.value
+                    if (!liveKeep) stopIfCurrentIs(live)
+                }
+            }
+        }
         return true
     }
 
+    private fun stopIfCurrentIs(expected: MediaPlaybackSession?) {
+        if (expected != null && _session.value !== expected) return
+        stopOnMain()
+    }
+
     fun stop() {
+        runOnMain { stopOnMain() }
+    }
+
+    private fun stopOnMain() {
         val s = _session.value
         _session.value = null
+        synchronized(queueOwnerLock) { queueOwnerSession = null }
+        externalLaunchOwned = false
+        lastTracksPlaybackMode = null
+        switchJob?.cancel()
+        switchJob = null
         playAtJob?.cancel()
         playAtJob = null
         tracksRevisionJob?.cancel()
@@ -759,12 +1118,18 @@ object MediaPlaybackController {
         try { s?.mediaPlayer?.takeIf { it.isPlaying }?.pause() } catch (_: Throwable) {}
         _isPlaying.value = false
         pendingAutoPlay = false
+        ducked = false
         setNoisyReceiver(false)
         resumeAfterTransientLoss = false
         abandonFocus()
         subtitleJob?.cancel()
+        subtitleJob = null
         embeddedJob?.cancel()
+        embeddedJob = null
         activeSubtitle = null
+        externalSubs.clear()
+        embeddedSubs = emptyList()
+        userSelectedText = false
         _queue.value.forEach { it.closeArchivePfd() }
         synchronized(pendingArchiveItems) {
             pendingArchiveItems.values.forEach { it.closeArchivePfd() }
@@ -772,6 +1137,10 @@ object MediaPlaybackController {
         }
         _queue.value = emptyList()
         _index.value = 0
+        _selectedAudio.value = -1
+        _selectedText.value = -1
+        _audioTracks.value = emptyList()
+        _textTracks.value = emptyList()
         _subtitleText.value = null
         _subtitleCues.value = emptyList()
         if (s != null) closeQuietly(s)

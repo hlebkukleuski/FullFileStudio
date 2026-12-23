@@ -100,6 +100,43 @@ int ResolveFileDescriptor(JNIEnv* env, jobject fdObj) {
 
 std::mutex g_seccomp_mutex;
 bool g_seccomp_installed = false;
+bool g_html_sandbox_seccomp_installed = false;
+
+bool VerifyHtmlSandboxSeccomp() {
+    const int denied_domains[][2] = {
+        {AF_INET, SOCK_STREAM},
+        {AF_INET, SOCK_DGRAM},
+        {AF_INET6, SOCK_STREAM},
+        {AF_INET6, SOCK_DGRAM},
+        {AF_PACKET, SOCK_RAW},
+    };
+    for (const auto& pair : denied_domains) {
+        errno = 0;
+        int fd = socket(pair[0], pair[1], 0);
+        if (fd >= 0) {
+            close(fd);
+            return false;
+        }
+        if (errno != EACCES && errno != EPERM) {
+            return false;
+        }
+    }
+    /* Confirm AF_UNIX socket creation remains operational for Chromium Mojo socketpair IPC,
+     * while connect() is denied in the kernel (blocking /dev/socket/dnsproxyd & fwmarkd). */
+    int unix_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (unix_fd < 0) {
+        return false;
+    }
+    close(unix_fd);
+    errno = 0;
+    struct sockaddr dummy_addr {};
+    dummy_addr.sa_family = AF_UNSPEC;
+    int rc = connect(-1, &dummy_addr, sizeof(dummy_addr));
+    if (rc == 0 || (errno != EACCES && errno != EPERM)) {
+        return false;
+    }
+    return true;
+}
 
 bool VerifySeccompDenyList() {
     errno = 0;
@@ -315,6 +352,112 @@ Java_me_hlebkukleuski_fullfilestudio_core_security_SecurityArena_setupSeccompBPF
     g_seccomp_installed = true;
     bool verified = VerifySeccompDenyList();
     LOGI("seccomp: deny-list active, socket/connect verified=%d", verified ? 1 : 0);
+    return verified ? JNI_TRUE : JNI_FALSE;
+#else
+    return JNI_FALSE;
+#endif
+}
+
+/**
+ * Installs a kernel-enforced Seccomp-BPF filter tailored for the dedicated `:html_sandbox`
+ * Chromium WebView process:
+ *  - `socket()` and `socketpair()` are permitted ONLY for `AF_UNIX` (required for Chromium Mojo
+ *    IPC with its isolated renderer, SurfaceFlinger, and logd). ALL network socket families
+ *    (`AF_INET`, `AF_INET6`, `AF_NETLINK`, `AF_PACKET`, `AF_BLUETOOTH`, `AF_VSOCK`, etc.) fail
+ *    immediately in the kernel with `EACCES` across all current and future threads (`TSYNC`).
+ *  - Process execution (`execve`/`execveat`), tracing (`ptrace`/`process_vm_*`), `io_uring`,
+ *    kernel modules, mount/namespace escapes, and BPF/keyring syscalls fail with `EPERM`.
+ */
+extern "C" JNIEXPORT jboolean JNICALL
+Java_me_hlebkukleuski_fullfilestudio_core_security_SecurityArena_setupHtmlSandboxSeccompBPF(JNIEnv*, jobject) {
+#if defined(FFS_AUDIT_ARCH)
+    std::lock_guard<std::mutex> lock(g_seccomp_mutex);
+    if (g_html_sandbox_seccomp_installed || g_seccomp_installed) {
+        return VerifyHtmlSandboxSeccomp() ? JNI_TRUE : JNI_FALSE;
+    }
+
+    LOGI("seccomp: installing :html_sandbox kernel network-kill + exec-deny TSYNC filter");
+
+    constexpr uint32_t ARG0_LO = static_cast<uint32_t>(offsetof(struct seccomp_data, args[0]));
+    constexpr uint32_t ARG0_HI = ARG0_LO + 4U;
+
+    struct sock_filter filter[] = {
+        /* 1. Enforce native syscall ABI architecture */
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, FFS_AUDIT_ARCH, 1, 0),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+#if defined(__x86_64__)
+        BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x40000000, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+#endif
+        /* 2. Allow socket() and socketpair() ONLY when args[0] == AF_UNIX (64-bit exact check).
+         *    Deny connect() unconditionally with EACCES so Bionic getaddrinfo() -> /dev/socket/dnsproxyd
+         *    and /dev/socket/fwmarkd are blocked in the kernel even on builds with INTERNET permission,
+         *    while Chromium Mojo socketpair(AF_UNIX) + Binder ioctl IPC remain fully operational. */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_connect, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EACCES),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_socket, 1, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_socketpair, 0, 6),
+        /* Checked path (6 instructions): verify high32 == 0 and low32 == AF_UNIX, else EACCES */
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, ARG0_HI),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 3),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, ARG0_LO),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_UNIX, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EACCES),
+
+        /* 3. Deny exec, cross-process inspection, io_uring, and kernel privilege surface */
+        FFS_DENY(__NR_ptrace),
+        FFS_DENY(__NR_process_vm_readv),
+        FFS_DENY(__NR_process_vm_writev),
+        FFS_DENY(__NR_execve),
+        FFS_DENY(__NR_execveat),
+        FFS_DENY(__NR_bpf),
+        FFS_DENY(__NR_perf_event_open),
+        FFS_DENY(__NR_keyctl),
+        FFS_DENY(__NR_add_key),
+        FFS_DENY(__NR_request_key),
+        FFS_DENY(__NR_mount),
+        FFS_DENY(__NR_umount2),
+        FFS_DENY(__NR_pivot_root),
+        FFS_DENY(__NR_init_module),
+        FFS_DENY(__NR_finit_module),
+        FFS_DENY(__NR_delete_module),
+        FFS_DENY(__NR_kexec_load),
+#if defined(__NR_kexec_file_load)
+        FFS_DENY(__NR_kexec_file_load),
+#endif
+        FFS_DENY(__NR_swapon),
+        FFS_DENY(__NR_swapoff),
+        FFS_DENY(__NR_reboot),
+        FFS_DENY(__NR_setns),
+        FFS_DENY(__NR_unshare),
+        FFS_DENY(__NR_acct),
+#if defined(__NR_io_uring_setup)
+        FFS_DENY(__NR_io_uring_setup),
+        FFS_DENY(__NR_io_uring_enter),
+        FFS_DENY(__NR_io_uring_register),
+#endif
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog prog = {
+        static_cast<unsigned short>(sizeof(filter) / sizeof(filter[0])),
+        filter,
+    };
+
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
+        LOGE("seccomp(:html_sandbox): PR_SET_NO_NEW_PRIVS failed: %d", errno);
+        return JNI_FALSE;
+    }
+    if (syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &prog) != 0) {
+        LOGE("seccomp(:html_sandbox): filter install failed: %d", errno);
+        return JNI_FALSE;
+    }
+    g_html_sandbox_seccomp_installed = true;
+    bool verified = VerifyHtmlSandboxSeccomp();
+    LOGI("seccomp(:html_sandbox): network-kill active, verified=%d", verified ? 1 : 0);
     return verified ? JNI_TRUE : JNI_FALSE;
 #else
     return JNI_FALSE;

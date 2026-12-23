@@ -24,11 +24,14 @@ import android.os.DeadObjectException
 import android.os.ParcelFileDescriptor
 import android.os.RemoteException
 import android.os.SharedMemory
+import android.os.TransactionTooLargeException
 import android.system.Os
+import android.system.OsConstants
 import android.util.LruCache
 import java.io.FileInputStream
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
+import java.nio.charset.StandardCharsets
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -82,17 +85,26 @@ class ProxyDocumentSession(
         val sessionId: Int,
         val sharedMemory: SharedMemory,
         val roBuffer: java.nio.ByteBuffer,
-        val slotStride: Int
+        val slotStride: Int,
+        val ownedByClient: Boolean
     ) {
-        fun close(remoteSharedMemoryIdentity: Boolean = true) {
+        fun close() {
             try { SharedMemory.unmap(roBuffer) } catch (_: Throwable) {}
-            if (remoteSharedMemoryIdentity) {
+            if (ownedByClient) {
                 try { sharedMemory.close() } catch (_: Throwable) {}
             }
         }
     }
 
     fun getSessionId(): Int = sessionId
+
+    internal fun dupHostPfd(): ParcelFileDescriptor? = try {
+        synchronized(meshLock) {
+            hostPfd?.let { ParcelFileDescriptor.dup(it.fileDescriptor) }
+        }
+    } catch (_: Throwable) {
+        null
+    }
 
     private fun alignAshmemBytes(requiredBytes: Int): Int =
         (requiredBytes.coerceAtLeast(16_384) + 16_383) and -16_384
@@ -103,6 +115,7 @@ class ProxyDocumentSession(
     private val reconnectInFlight = AtomicBoolean(false)
     private val recoveryMutex = Mutex()
     private val meshLock = Any()
+    private val textExportLock = Any()
     private val overviewBufferLock = Any()
     private val regionBufferLock = Any()
     private var overviewArena: ClientTileArena? = null
@@ -111,6 +124,8 @@ class ProxyDocumentSession(
     @Volatile private var isClosed = false
     @Volatile private var cachedActiveSheetIndex = 0
     @Volatile private var currentRenderOptions = SessionRenderOptions()
+    private val filterReplayLock = Any()
+    private val appliedSheetFilterLogs = LinkedHashMap<Int, SheetFilterReplayLog>()
     @Volatile private var lastSyncedRenderOptions: SessionRenderOptions? = null
 
     @Volatile private var cachedPageCount = 1
@@ -144,12 +159,15 @@ class ProxyDocumentSession(
         try {
             val activeId = sessionId
             val ver = svc.getStateVersion(activeId)
+            if (ver <= 0L) return
             cachedPageCount = svc.getPageCount(activeId).coerceAtLeast(1)
             cachedDocWidth = svc.getDocumentWidth(activeId)
             cachedDocHeight = svc.getDocumentHeight(activeId)
             cachedColWidths = try { svc.getColumnWidths(activeId) ?: FloatArray(0) } catch (_: Throwable) { FloatArray(0) }
             cachedRowHeights = try { svc.getRowHeights(activeId) ?: FloatArray(0) } catch (_: Throwable) { FloatArray(0) }
             cachedLastError = svc.getLastError(activeId)
+            val remoteRestricted = try { svc.isCopyRestricted(activeId) } catch (_: Throwable) { cachedCopyRestricted }
+            cachedCopyRestricted = if (cachedCopyRestricted == true) true else remoteRestricted
             lastMetadataStateVersion = ver
         } catch (_: Throwable) {}
     }
@@ -188,13 +206,13 @@ class ProxyDocumentSession(
         }
     }
 
-    private fun releaseClientArenas(closeSharedMemory: Boolean) {
+    private fun releaseClientArenas() {
         synchronized(overviewBufferLock) {
-            overviewArena?.close(closeSharedMemory)
+            overviewArena?.close()
             overviewArena = null
         }
         synchronized(regionBufferLock) {
-            regionArena?.close(closeSharedMemory)
+            regionArena?.close()
             regionArena = null
         }
     }
@@ -202,7 +220,7 @@ class ProxyDocumentSession(
     fun onServiceDisconnected() {
         isServiceDisconnectedFlag = true
         lastSyncedRenderOptions = null
-        releaseClientArenas(closeSharedMemory = true)
+        releaseClientArenas()
     }
 
     suspend fun onServiceReconnected(svc: IIsolatedEngineService) {
@@ -250,23 +268,40 @@ class ProxyDocumentSession(
                     controller.openPfd(uri)
                 }
                 sourcePfd?.use { pfd ->
-                    val detachedDupPfd = ParcelFileDescriptor.dup(pfd.fileDescriptor)
-                    val newId = if (!sessionPassword.isNullOrEmpty()) {
-                        svc.openSessionWithPassword(detachedDupPfd, extension, sessionPassword)
-                    } else {
-                        svc.openSession(detachedDupPfd, extension)
+                    val newId = ParcelFileDescriptor.dup(pfd.fileDescriptor).use { detachedDupPfd ->
+                        if (!sessionPassword.isNullOrEmpty()) {
+                            svc.openSessionWithPassword(detachedDupPfd, extension, sessionPassword)
+                        } else {
+                            svc.openSession(detachedDupPfd, extension)
+                        }
                     }
 
                     if (newId >= 0) {
-                        try { detachedDupPfd.close() } catch (_: Exception) {}
+                        releaseClientArenas()
                         sessionId = newId
                         lastAppliedVersion.set(0L)
                         lastMetadataPageIndex = -1
                         lastMetadataStateVersion = -1L
+                        cachedCopyRestricted = if (cachedCopyRestricted == true) true else null
                         lastSyncedRenderOptions = null
                         synchronized(pageTextCache) { pageTextCache.evictAll() }
                         controller.updateActiveSessionId(newId)
                         try { svc.setActiveSheetIndex(newId, cachedActiveSheetIndex) } catch (_: Exception) {}
+                        val filterReplaySnapshot = synchronized(filterReplayLock) {
+                            appliedSheetFilterLogs.mapValues { (_, log) -> log.snapshot() }
+                        }
+                        if (filterReplaySnapshot.isNotEmpty()) {
+                            for ((sheetIdx, cmds) in filterReplaySnapshot) {
+                                if (cmds.isEmpty()) continue
+                                try {
+                                    svc.setActiveSheetIndex(newId, sheetIdx)
+                                    for (cmd in cmds) {
+                                        svc.applySheetFilterCommand(newId, cmd)
+                                    }
+                                } catch (_: Exception) {}
+                            }
+                            try { svc.setActiveSheetIndex(newId, cachedActiveSheetIndex) } catch (_: Exception) {}
+                        }
                         val companionsSnapshot = synchronized(meshLock) {
                             attachedCompanions.entries.mapNotNull { (resName, resPfd) ->
                                 try {
@@ -303,7 +338,6 @@ class ProxyDocumentSession(
                             }
                         }
                     } else {
-                        try { detachedDupPfd.close() } catch (_: Exception) {}
                         return false
                     }
                 } ?: return false
@@ -382,6 +416,7 @@ class ProxyDocumentSession(
             }
             cachedLastError
         } catch (_: DeadObjectException) {
+            onServiceDisconnected()
             scheduleAsyncRecovery()
             controller.serviceReconnectingMessage()
         } catch (_: Exception) {
@@ -404,14 +439,16 @@ class ProxyDocumentSession(
     override val isCopyRestricted: Boolean
         get() {
             cachedCopyRestricted?.let { return it }
-            if (isClosed) return false
-            val svc = controller.peekIsolatedService() ?: return false
+            if (isClosed) return true
+            val svc = controller.peekIsolatedService() ?: return true
             return try {
+                val ver = svc.getStateVersion(sessionId)
+                if (ver <= 0L) return true
                 val restricted = svc.isCopyRestricted(sessionId)
                 cachedCopyRestricted = restricted
                 restricted
             } catch (_: Exception) {
-                false
+                true
             }
         }
 
@@ -421,10 +458,28 @@ class ProxyDocumentSession(
         synchronized(pageTextCache) {
             pageTextCache.get(cacheKey)?.let { return it }
         }
-        val fetched = try {
-            controller.peekIsolatedService()?.getPageText(sessionId, pageIndex) ?: ""
-        } catch (_: Exception) {
-            ""
+        val svc = controller.peekIsolatedService() ?: return ""
+        val fetched = if (pageIndex == -1) {
+            fetchPageTextViaSharedMemory(svc, pageIndex) ?: try {
+                svc.getPageText(sessionId, pageIndex) ?: ""
+            } catch (_: Exception) {
+                ""
+            }
+        } else {
+            var tooLarge = false
+            val inline = try {
+                svc.getPageText(sessionId, pageIndex) ?: ""
+            } catch (_: TransactionTooLargeException) {
+                tooLarge = true
+                ""
+            } catch (_: Exception) {
+                ""
+            }
+            if (tooLarge || inline.length >= BINDER_TEXT_TRUNCATION_THRESHOLD) {
+                fetchPageTextViaSharedMemory(svc, pageIndex) ?: inline
+            } else {
+                inline
+            }
         }
         if (fetched.isNotEmpty() && fetched.length <= 512_000) {
             synchronized(pageTextCache) {
@@ -433,6 +488,39 @@ class ProxyDocumentSession(
         }
         return fetched
     }
+
+    private fun fetchPageTextViaSharedMemory(svc: IIsolatedEngineService, pageIndex: Int): String? =
+        synchronized(textExportLock) {
+            val activeId = sessionId
+            val sm = try {
+                svc.exportPageTextSharedMemory(activeId, pageIndex)
+            } catch (_: Throwable) {
+                null
+            } ?: return@synchronized null
+            val crossProcess = svc.asBinder() !is android.os.Binder
+            try {
+                val size = sm.size
+                if (size <= 0 || size > MAX_SHARED_TEXT_BYTES) {
+                    null
+                } else {
+                    val mapped = sm.mapReadOnly()
+                    try {
+                        val bytes = ByteArray(size)
+                        mapped.get(bytes)
+                        String(bytes, StandardCharsets.UTF_8)
+                    } finally {
+                        SharedMemory.unmap(mapped)
+                    }
+                }
+            } catch (_: Throwable) {
+                null
+            } finally {
+                if (crossProcess) {
+                    try { sm.close() } catch (_: Throwable) {}
+                }
+                try { svc.releasePageTextSharedMemory(activeId) } catch (_: Throwable) {}
+            }
+        }
 
     override fun getDocumentWidth(): Float {
         if (isClosed) return cachedDocWidth
@@ -512,6 +600,63 @@ class ProxyDocumentSession(
             controller.peekIsolatedService()?.getSelectedRangeText(sessionId, startRow, startCol, endRow, endCol) ?: ""
         } catch (_: Exception) {
             ""
+        }
+    }
+
+    override fun getSheetFilterStateJson(): String {
+        if (isClosed) return ""
+        return try {
+            controller.peekIsolatedService()?.getSheetFilterStateJson(sessionId) ?: ""
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    override fun getSheetFilterColumnValuesJson(col: Int): String {
+        if (isClosed) return ""
+        return try {
+            controller.peekIsolatedService()?.getSheetFilterColumnValuesJson(sessionId, col) ?: ""
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    override fun applySheetFilterCommand(commandJson: String): Boolean {
+        if (isClosed) return false
+        return try {
+            val svc = controller.peekIsolatedService() ?: return false
+            val changed = svc.applySheetFilterCommand(sessionId, commandJson)
+            if (changed) {
+                synchronized(pageTextCache) { pageTextCache.evictAll() }
+                val op = try { org.json.JSONObject(commandJson).optString("op") } catch (_: Exception) { "" }
+                val postStateJson = if (op == "toggleAutoFilter") {
+                    try { svc.getSheetFilterStateJson(sessionId) } catch (_: Throwable) { "" }
+                } else {
+                    ""
+                }
+                recordFilterCommandForRecovery(cachedActiveSheetIndex, commandJson, postStateJson)
+                refreshCachedMetadataFromService(svc)
+                applyStateVersionIfNewer(maxOf(lastMetadataStateVersion, lastAppliedVersion.get() + 1L))
+            }
+            changed
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun recordFilterCommandForRecovery(sheetIdx: Int, commandJson: String, postStateJson: String = "") {
+        var postHasFilter: Boolean? = null
+        var postFromFile: Boolean? = null
+        if (postStateJson.isNotBlank()) {
+            try {
+                val st = org.json.JSONObject(postStateJson)
+                postHasFilter = st.optBoolean("hasFilter", false)
+                postFromFile = st.optBoolean("fromFile", false)
+            } catch (_: Exception) {}
+        }
+        synchronized(filterReplayLock) {
+            val log = appliedSheetFilterLogs.getOrPut(sheetIdx) { SheetFilterReplayLog() }
+            log.record(commandJson, postHasFilter, postFromFile)
         }
     }
 
@@ -621,6 +766,25 @@ class ProxyDocumentSession(
         }
     }
 
+    override fun get3dSceneCapabilities(): Int {
+        if (isClosed || !is3dContent) return 0
+        val cachedScene = synchronized(meshLock) { hostMeshScene }
+        if (cachedScene != null) {
+            var mask = 0
+            val hasPreviewOnly = cachedScene.vertexCount <= 0 &&
+                cachedScene.preview?.let { !it.isRecycled } == true
+            if (cachedScene.isFlat2dDefault || hasPreviewOnly) mask = mask or 1
+            if (cachedScene.supportsModelColorOverride) mask = mask or 2
+            return mask
+        }
+        val svc = controller.peekIsolatedService() ?: return 0
+        return try {
+            svc.get3dSceneCapabilities(sessionId)
+        } catch (_: Throwable) {
+            0
+        }
+    }
+
     override fun render3dViewport(
         yawDeg: Float,
         pitchDeg: Float,
@@ -628,6 +792,21 @@ class ProxyDocumentSession(
         isLightTheme: Boolean,
         localeOrdinal: Int,
         bitmap: Bitmap
+    ) {
+        render3dViewport(yawDeg, pitchDeg, zoomPermille, isLightTheme, localeOrdinal, bitmap, 0f, 0f, false, 0)
+    }
+
+    override fun render3dViewport(
+        yawDeg: Float,
+        pitchDeg: Float,
+        zoomPermille: Int,
+        isLightTheme: Boolean,
+        localeOrdinal: Int,
+        bitmap: Bitmap,
+        panX: Float,
+        panY: Float,
+        isOrtho2d: Boolean,
+        modelColorOverride: Int
     ) {
         if (isClosed) return
         val renderedLocally = synchronized(meshLock) {
@@ -638,7 +817,10 @@ class ProxyDocumentSession(
                 renderer.animationTime = animationTime
                 renderer.animationClip = animationClip
                 try {
-                    renderer.renderOrbit(scene, yawDeg, pitchDeg, zoomPermille, isLightTheme, localeOrdinal, bitmap)
+                    renderer.renderOrbit(
+                        scene, yawDeg, pitchDeg, zoomPermille, isLightTheme, localeOrdinal, bitmap,
+                        panX = panX, panY = panY, ortho = isOrtho2d, modelColorOverride = modelColorOverride
+                    )
                 } catch (_: Throwable) {}
                 true
             } else {
@@ -647,7 +829,18 @@ class ProxyDocumentSession(
         }
         if (!renderedLocally) {
             configureRenderOptions(SessionRenderOptions(isLightTheme = isLightTheme, localeOrdinal = localeOrdinal))
-            renderTile(if (isLightTheme) 1 else 0, yawDeg.toInt(), pitchDeg.toInt(), zoomPermille, bitmap)
+            renderRemoteTile(
+                pageIndex = if (isLightTheme) 1 else 0,
+                tileX = yawDeg.toInt(),
+                tileY = pitchDeg.toInt(),
+                zoomPermille = zoomPermille,
+                bitmap = bitmap,
+                preRender = { svc, activeId ->
+                    try {
+                        svc.configure3dCamera(activeId, panX, panY, isOrtho2d, modelColorOverride)
+                    } catch (_: Throwable) {}
+                }
+            )
         }
     }
 
@@ -658,6 +851,18 @@ class ProxyDocumentSession(
             render3dViewport(tileX.toFloat(), tileY.toFloat(), zoomPermille, opts.isLightTheme, opts.localeOrdinal, bitmap)
             return
         }
+        renderRemoteTile(pageIndex, tileX, tileY, zoomPermille, bitmap)
+    }
+
+    private fun renderRemoteTile(
+        pageIndex: Int,
+        tileX: Int,
+        tileY: Int,
+        zoomPermille: Int,
+        bitmap: Bitmap,
+        preRender: ((IIsolatedEngineService, Int) -> Unit)? = null
+    ) {
+        if (isClosed) return
         val w = bitmap.width
         val h = bitmap.height
         if (w <= 0 || h <= 0) return
@@ -669,6 +874,7 @@ class ProxyDocumentSession(
             return
         }
 
+        var remoteFailed = false
         synchronized(overviewBufferLock) {
             if (isClosed || bitmap.isRecycled) return
             val requiredBytes = w * h * 4
@@ -676,9 +882,10 @@ class ProxyDocumentSession(
             val crossProcess = svc.asBinder() !is android.os.Binder
             try {
                 val activeId = sessionId
+                preRender?.invoke(svc, activeId)
                 var arena = overviewArena
                 if (arena == null || arena.sessionId != activeId || arena.slotStride < requiredBytes) {
-                    arena?.close(remoteSharedMemoryIdentity = crossProcess)
+                    arena?.close()
                     overviewArena = null
                     val sm = svc.acquireTileArena(activeId, false, alignedBytes) ?: return
                     val stride = sm.size / 2
@@ -686,13 +893,22 @@ class ProxyDocumentSession(
                         if (crossProcess) try { sm.close() } catch (_: Throwable) {}
                         return
                     }
-                    val ro = sm.mapReadOnly()
-                    arena = ClientTileArena(activeId, sm, ro, stride)
+                    val ro = try {
+                        sm.mapReadOnly()
+                    } catch (t: Throwable) {
+                        if (crossProcess) try { sm.close() } catch (_: Throwable) {}
+                        throw t
+                    }
+                    arena = ClientTileArena(activeId, sm, ro, stride, ownedByClient = crossProcess)
                     overviewArena = arena
                 }
                 syncRenderOptionsToService(svc, activeId)
                 val slot = svc.renderTileToArena(activeId, pageIndex, tileX, tileY, zoomPermille, w, h)
-                if (slot in 0..1 && !isClosed && !bitmap.isRecycled) {
+                if (slot < 0) {
+                    arena.close()
+                    overviewArena = null
+                    scheduleAsyncRecovery()
+                } else if (slot in 0..1 && !isClosed && !bitmap.isRecycled) {
                     val slice = arena.roBuffer.duplicate()
                     val base = slot * arena.slotStride
                     slice.limit(base + requiredBytes)
@@ -705,9 +921,12 @@ class ProxyDocumentSession(
                     }
                 }
             } catch (_: RemoteException) {
-                onServiceDisconnected()
-                scheduleAsyncRecovery()
+                remoteFailed = true
             } catch (_: Throwable) {}
+        }
+        if (remoteFailed) {
+            onServiceDisconnected()
+            scheduleAsyncRecovery()
         }
     }
 
@@ -732,6 +951,7 @@ class ProxyDocumentSession(
             return
         }
 
+        var remoteFailed = false
         synchronized(regionBufferLock) {
             if (isClosed || tileBitmap.isRecycled) return
             val requiredBytes = tw * th * 4
@@ -741,7 +961,7 @@ class ProxyDocumentSession(
                 val activeId = sessionId
                 var arena = regionArena
                 if (arena == null || arena.sessionId != activeId || arena.slotStride < requiredBytes) {
-                    arena?.close(remoteSharedMemoryIdentity = crossProcess)
+                    arena?.close()
                     regionArena = null
                     val sm = svc.acquireTileArena(activeId, true, alignedBytes) ?: return
                     val stride = sm.size / 2
@@ -749,8 +969,13 @@ class ProxyDocumentSession(
                         if (crossProcess) try { sm.close() } catch (_: Throwable) {}
                         return
                     }
-                    val ro = sm.mapReadOnly()
-                    arena = ClientTileArena(activeId, sm, ro, stride)
+                    val ro = try {
+                        sm.mapReadOnly()
+                    } catch (t: Throwable) {
+                        if (crossProcess) try { sm.close() } catch (_: Throwable) {}
+                        throw t
+                    }
+                    arena = ClientTileArena(activeId, sm, ro, stride, ownedByClient = crossProcess)
                     regionArena = arena
                 }
                 syncRenderOptionsToService(svc, activeId)
@@ -765,7 +990,11 @@ class ProxyDocumentSession(
                     tw,
                     th
                 )
-                if (slot in 0..1 && !isClosed && !tileBitmap.isRecycled) {
+                if (slot < 0) {
+                    arena.close()
+                    regionArena = null
+                    scheduleAsyncRecovery()
+                } else if (slot in 0..1 && !isClosed && !tileBitmap.isRecycled) {
                     val slice = arena.roBuffer.duplicate()
                     val base = slot * arena.slotStride
                     slice.limit(base + requiredBytes)
@@ -773,15 +1002,67 @@ class ProxyDocumentSession(
                     tileBitmap.copyPixelsFromBuffer(slice)
                 }
             } catch (_: RemoteException) {
-                onServiceDisconnected()
-                scheduleAsyncRecovery()
+                remoteFailed = true
             } catch (_: Throwable) {}
+        }
+        if (remoteFailed) {
+            onServiceDisconnected()
+            scheduleAsyncRecovery()
         }
     }
 
     override fun search(query: String, startPage: Int): Long {
         if (isClosed || query.isBlank()) return -1L
         return try { controller.peekIsolatedService()?.search(sessionId, query, startPage) ?: -1L } catch (_: Exception) { -1L }
+    }
+
+    /**
+     * Decodes untrusted encoded image bytes inside the seccomp-isolated `:render` process and
+     * copies back raw ARGB_8888 pixels over read-only [SharedMemory], avoiding native image
+     * codec exposure in `:app`.
+     */
+    fun decodeImageBlobIsolated(rawBytes: ByteArray, maxDimension: Int = 1440): Bitmap? {
+        if (isClosed || rawBytes.size <= 32 || rawBytes.size > MAX_ISOLATED_IMAGE_BLOB_BYTES) return null
+        val svc = controller.peekIsolatedService() ?: return null
+        var inSm: SharedMemory? = null
+        var outSm: SharedMemory? = null
+        return try {
+            val sm = SharedMemory.create("img_enc", rawBytes.size)
+            inSm = sm
+            val rw = sm.mapReadWrite()
+            try {
+                rw.put(rawBytes)
+            } finally {
+                SharedMemory.unmap(rw)
+            }
+            sm.setProtect(OsConstants.PROT_READ)
+            outSm = svc.decodeImageBlobIsolated(sm, maxDimension.coerceIn(16, 2048)) ?: return null
+            val outSize = outSm.size
+            if (outSize <= 8 || outSize > MAX_ISOLATED_DECODED_IMAGE_BYTES + 8) return null
+            val ro = outSm.mapReadOnly()
+            try {
+                val w = ro.int
+                val h = ro.int
+                if (w < 16 || h < 16 || w > 4096 || h > 4096) return null
+                val expected = w.toLong() * h.toLong() * 4L
+                if (expected + 8L != outSize.toLong()) return null
+                val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                try {
+                    bmp.copyPixelsFromBuffer(ro.slice())
+                    bmp
+                } catch (t: Throwable) {
+                    if (!bmp.isRecycled) bmp.recycle()
+                    throw t
+                }
+            } finally {
+                SharedMemory.unmap(ro)
+            }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            try { inSm?.close() } catch (_: Throwable) {}
+            try { outSm?.close() } catch (_: Throwable) {}
+        }
     }
 
     override fun close() {
@@ -808,8 +1089,7 @@ class ProxyDocumentSession(
             }
             attachedCompanions.clear()
         }
-        val crossProcess = svcToCall != null && svcToCall.asBinder() !is android.os.Binder
-        releaseClientArenas(closeSharedMemory = crossProcess)
+        releaseClientArenas()
         try { pfdToClose?.close() } catch (_: Throwable) {}
         try { svcToCall?.registerSessionStateCallback(idToClose, null) } catch (_: Throwable) {}
         try { svcToCall?.closeSession(idToClose) } catch (_: Throwable) {}
@@ -817,5 +1097,117 @@ class ProxyDocumentSession(
 
     companion object {
         private const val MAX_ENCODED_MESH_SCENE_BYTES = 128 * 1024 * 1024
+        private const val MAX_SHARED_TEXT_BYTES = 48 * 1024 * 1024
+        private const val MAX_ISOLATED_IMAGE_BLOB_BYTES = 8 * 1024 * 1024
+        private const val MAX_ISOLATED_DECODED_IMAGE_BYTES = 32 * 1024 * 1024
+        private const val BINDER_TEXT_TRUNCATION_THRESHOLD = 360_000
+    }
+}
+
+/**
+ * Compact, lossless per-sheet auto-filter command log for `:render` process crash recovery.
+ * Keeps `toggleAutoFilter` permanently pinned (never evicted by FIFO cap), collapses repeated
+ * edits/sorts on the same column so stale multi-hundred-KB value lists are not retained in RAM,
+ * and preserves exact `clearColumn` / `clearAll` semantics on file-defined (`fromFile = true`) sheets.
+ */
+internal class SheetFilterReplayLog {
+    private var autoFilterEnabledManually: Boolean = false
+    private var clearedAllAfterOpen: Boolean = false
+    private var hadUserFilterEditOnFileSheet: Boolean = false
+    private val clearedFileCols = LinkedHashSet<Int>()
+    private val clearedColsWithForce = LinkedHashSet<Int>()
+    private val columnCommands = LinkedHashMap<Int, String>()
+    private var sortCommand: String? = null
+
+    fun record(commandJson: String, postStateHasFilter: Boolean? = null, postStateFromFile: Boolean? = null) {
+        val obj = try { org.json.JSONObject(commandJson) } catch (_: Exception) { return }
+        when (obj.optString("op")) {
+            "toggleAutoFilter" -> {
+                if (postStateFromFile == true) {
+                    clearedAllAfterOpen = true
+                    hadUserFilterEditOnFileSheet = false
+                    clearedFileCols.clear()
+                    clearedColsWithForce.clear()
+                    columnCommands.clear()
+                    sortCommand = null
+                } else {
+                    autoFilterEnabledManually = postStateHasFilter ?: !autoFilterEnabledManually
+                    clearedAllAfterOpen = false
+                    hadUserFilterEditOnFileSheet = false
+                    clearedFileCols.clear()
+                    clearedColsWithForce.clear()
+                    columnCommands.clear()
+                    sortCommand = null
+                }
+            }
+            "clearAll" -> {
+                if (!autoFilterEnabledManually) clearedAllAfterOpen = true
+                hadUserFilterEditOnFileSheet = false
+                clearedFileCols.clear()
+                clearedColsWithForce.clear()
+                columnCommands.clear()
+                sortCommand = null
+            }
+            "setColumnFilter", "setColumnCustomFilter" -> {
+                val col = obj.optInt("col", -1)
+                if (col >= 0) {
+                    if (!clearedAllAfterOpen && !autoFilterEnabledManually) {
+                        hadUserFilterEditOnFileSheet = true
+                    }
+                    columnCommands.remove(col)
+                    columnCommands[col] = commandJson
+                }
+            }
+            "clearColumn" -> {
+                val col = obj.optInt("col", -1)
+                if (col >= 0) {
+                    val currentSortCol = sortCommand?.let {
+                        try { org.json.JSONObject(it).optInt("col", -1) } catch (_: Exception) { -1 }
+                    } ?: -1
+                    if (currentSortCol == col) {
+                        // On a file-defined autoFilter sheet that may have started with initialSortCol != col,
+                        // clearing the newly-sorted column left the live sheet unsorted (sortCol = -1).
+                        // Pin an explicit clear-sort command so recovery does not resurrect initialSortCol.
+                        sortCommand = if (!clearedAllAfterOpen && !autoFilterEnabledManually) {
+                            """{"op":"sort","col":-1}"""
+                        } else {
+                            null
+                        }
+                    }
+                    val hadLiveUserFilterOnCol = columnCommands.remove(col) != null
+                    if (!clearedAllAfterOpen && !autoFilterEnabledManually) {
+                        clearedFileCols.add(col)
+                        if (hadLiveUserFilterOnCol || hadUserFilterEditOnFileSheet) {
+                            clearedColsWithForce.add(col)
+                        }
+                    }
+                }
+            }
+            "sort" -> {
+                val col = obj.optInt("col", -1)
+                val cleared = col < 0 || obj.isNull("asc")
+                if (cleared && (clearedAllAfterOpen || autoFilterEnabledManually)) {
+                    sortCommand = null
+                } else {
+                    sortCommand = commandJson
+                }
+            }
+        }
+    }
+
+    fun snapshot(): List<String> {
+        val out = ArrayList<String>(clearedFileCols.size + columnCommands.size + 3)
+        if (autoFilterEnabledManually) out.add("""{"op":"toggleAutoFilter"}""")
+        if (clearedAllAfterOpen) out.add("""{"op":"clearAll"}""")
+        for (col in clearedFileCols) {
+            if (col in clearedColsWithForce) {
+                out.add("""{"op":"clearColumn","col":$col,"forceUserModified":true}""")
+            } else {
+                out.add("""{"op":"clearColumn","col":$col}""")
+            }
+        }
+        out.addAll(columnCommands.values)
+        sortCommand?.let { out.add(it) }
+        return out
     }
 }

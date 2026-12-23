@@ -58,6 +58,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 private const val LIGHT_THEME_PAGE_FLAG = 1 shl 30
+private const val MAX_DB_PAGE_TEXT_ROWS = 50_000
+private const val MAX_DB_PAGE_TEXT_CHARS = 4_000_000
 
 private val DARK_SHEET_BG_COLOR = Color.rgb(0x12, 0x12, 0x12)
 private val DARK_SHEET_CELL_BG_COLOR = Color.rgb(0x1E, 0x1E, 0x2E)
@@ -227,9 +229,9 @@ abstract class BaseInMemoryTableDatabaseSession(
 
     override fun fetchVisibleRows(offsetIndex: Long, limit: Int): List<List<String>> {
         val tbl = tables.getOrNull(getActiveSheetIndex()) ?: return emptyList()
+        if (offsetIndex >= tbl.rows.size.toLong() || limit <= 0) return emptyList()
         val start = offsetIndex.coerceAtLeast(0L).toInt()
-        if (start >= tbl.rows.size || limit <= 0) return emptyList()
-        val end = minOf(tbl.rows.size, start + limit)
+        val end = minOf(tbl.rows.size.toLong(), start.toLong() + limit.toLong()).toInt()
         return tbl.rows.subList(start, end)
     }
 
@@ -264,8 +266,9 @@ abstract class BaseInMemoryTableDatabaseSession(
         val targetIdx = if (cleanIdx in tables.indices) cleanIdx else getActiveSheetIndex()
         val tbl = tables.getOrNull(targetIdx) ?: return ""
         val sb = StringBuilder(tbl.columnNames.joinToString("\t"))
-        val cap = minOf(tbl.rows.size, 2000)
+        val cap = minOf(tbl.rows.size, MAX_DB_PAGE_TEXT_ROWS)
         for (i in 0 until cap) {
+            if (sb.length >= MAX_DB_PAGE_TEXT_CHARS) break
             sb.append('\n').append(tbl.rows[i].joinToString("\t"))
         }
         return sb.toString()
@@ -1038,7 +1041,7 @@ class ColumnarAndNoSqlDatabaseSession(
         }
 
         /* Fallback when a .jsonl/.ndjson file actually holds a single top-level JSON array "[{...}, ...]" */
-        if (columnsSet.isEmpty() && firstNonWsByte == '['.code) {
+        if (columnsSet.isEmpty() && firstNonWsByte == '['.code && totalFileSize <= 16L * 1024L * 1024L) {
             val arrayRecords = ArrayList<LinkedHashMap<String, String>>()
             BufferedReader(InputStreamReader(openStreamingSourceInputStream(totalFileSize), StandardCharsets.UTF_8), 64 * 1024).use { reader ->
                 val text = reader.readText()
@@ -1123,25 +1126,25 @@ class ColumnarAndNoSqlDatabaseSession(
                             d.toString()
                         }
                         0x02, 0x0D, 0x0E -> {
-                            if (pos + 4 > docEnd) break
+                            if (docEnd - pos < 4) break
                             val sLen = bb.getInt(pos)
                             pos += 4
-                            if (sLen < 1 || pos + sLen > docEnd) break
+                            if (sLen < 1 || sLen > docEnd - pos) break
                             val s = String(bytes, pos, sLen - 1, StandardCharsets.UTF_8)
                             pos += sLen
                             s
                         }
                         0x03, 0x04 -> {
-                            if (pos + 4 > docEnd) break
+                            if (docEnd - pos < 4) break
                             val subLen = bb.getInt(pos)
-                            if (subLen < 5 || pos + subLen > docEnd) break
+                            if (subLen < 5 || subLen > docEnd - pos) break
                             pos += subLen
                             if (elemType == 0x03) "{Object}" else "[Array]"
                         }
                         0x05 -> {
-                            if (pos + 5 > docEnd) break
+                            if (docEnd - pos < 5) break
                             val bLen = bb.getInt(pos)
-                            if (bLen < 0 || pos + 5 + bLen > docEnd) break
+                            if (bLen < 0 || bLen > docEnd - pos - 5) break
                             pos += 5 + bLen
                             "[BLOB $bLen B]"
                         }
@@ -1181,20 +1184,20 @@ class ColumnarAndNoSqlDatabaseSession(
                             "/$pattern/$opts"
                         }
                         0x0C -> {
-                            if (pos + 4 > docEnd) break
+                            if (docEnd - pos < 4) break
                             val sLen = bb.getInt(pos)
                             pos += 4
-                            if (sLen < 1 || pos + sLen + 12 > docEnd) break
+                            if (sLen < 1 || sLen > docEnd - pos - 12) break
                             val ns = String(bytes, pos, sLen - 1, StandardCharsets.UTF_8)
                             pos += sLen + 12
                             "DBPointer($ns)"
                         }
                         0x0F -> {
-                            if (pos + 4 > docEnd) break
+                            if (docEnd - pos < 4) break
                             val scopedLen = bb.getInt(pos)
-                            if (scopedLen < 14 || pos + scopedLen > docEnd) break
+                            if (scopedLen < 14 || scopedLen > docEnd - pos) break
                             val sLen = bb.getInt(pos + 4)
-                            val codeStr = if (sLen >= 1 && 8 + sLen <= scopedLen) {
+                            val codeStr = if (sLen >= 1 && sLen <= scopedLen - 8) {
                                 String(bytes, pos + 8, sLen - 1, StandardCharsets.UTF_8)
                             } else "{Code}"
                             pos += scopedLen
@@ -1449,7 +1452,11 @@ class ColumnarAndNoSqlDatabaseSession(
         val targetIdx = if (cleanIdx in tables.indices) cleanIdx else getActiveSheetIndex()
         val tbl = tables.getOrNull(targetIdx) ?: return ""
         val sb = StringBuilder(tbl.columnNames.joinToString("\t"))
-        for (i in 0 until minOf(tbl.rows.size, 2000)) sb.append('\n').append(tbl.rows[i].joinToString("\t"))
+        val cap = minOf(tbl.rows.size, MAX_DB_PAGE_TEXT_ROWS)
+        for (i in 0 until cap) {
+            if (sb.length >= MAX_DB_PAGE_TEXT_CHARS) break
+            sb.append('\n').append(tbl.rows[i].joinToString("\t"))
+        }
         return sb.toString()
     }
 
@@ -1522,6 +1529,11 @@ interface SqliteCursor : AutoCloseable {
 interface SqliteDbConnection : AutoCloseable {
     fun execSQL(sql: String)
     fun query(sql: String, args: Array<String>? = null): SqliteCursor
+    fun queryCancellable(
+        sql: String,
+        args: Array<String>? = null,
+        cancellationSignal: android.os.CancellationSignal? = null
+    ): SqliteCursor = query(sql, args)
 }
 
 class AndroidSqliteCursor(private val cursor: Cursor) : SqliteCursor {
@@ -1547,6 +1559,15 @@ class AndroidSqliteConnection(private val db: SQLiteDatabase) : SqliteDbConnecti
 
     override fun query(sql: String, args: Array<String>?): SqliteCursor {
         val cursor = db.rawQuery(sql, args)
+        return AndroidSqliteCursor(cursor)
+    }
+
+    override fun queryCancellable(
+        sql: String,
+        args: Array<String>?,
+        cancellationSignal: android.os.CancellationSignal?
+    ): SqliteCursor {
+        val cursor = db.rawQuery(sql, args, cancellationSignal)
         return AndroidSqliteCursor(cursor)
     }
 
@@ -1609,6 +1630,45 @@ class SqliteDatabaseSession(
 
     private val metadataExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "sqlite-meta-loader").apply { isDaemon = true }
+    }
+    private val activeSignalsLock = Any()
+    private val activeCancellationSignals = HashSet<android.os.CancellationSignal>()
+
+    private fun cancelAllInFlightQueries() {
+        val snapshot = synchronized(activeSignalsLock) {
+            activeCancellationSignals.toList().also { activeCancellationSignals.clear() }
+        }
+        for (sig in snapshot) {
+            try { sig.cancel() } catch (_: Throwable) {}
+        }
+    }
+
+    private inline fun <T> withBoundedQuery(
+        conn: SqliteDbConnection,
+        sql: String,
+        args: Array<String>? = null,
+        timeoutMs: Long = VIEW_QUERY_TIMEOUT_MS,
+        block: (SqliteCursor) -> T
+    ): T {
+        val signal = android.os.CancellationSignal()
+        val alreadyClosed = synchronized(activeSignalsLock) {
+            if (isClosed) true else { activeCancellationSignals.add(signal); false }
+        }
+        if (alreadyClosed) {
+            try { signal.cancel() } catch (_: Throwable) {}
+            throw IllegalStateException("Database connection is closed")
+        }
+        val watchdog = queryWatchdog.schedule(
+            { try { signal.cancel() } catch (_: Throwable) {} },
+            timeoutMs,
+            java.util.concurrent.TimeUnit.MILLISECONDS
+        )
+        return try {
+            conn.queryCancellable(sql, args, signal).use(block)
+        } finally {
+            watchdog.cancel(false)
+            synchronized(activeSignalsLock) { activeCancellationSignals.remove(signal) }
+        }
     }
 
     private val rowWindowLock = Any()
@@ -1718,6 +1778,12 @@ class SqliteDatabaseSession(
                 }
 
                 if (openedConn == null) {
+                    if (android.os.Process.isIsolated()) {
+                        throw IllegalArgumentException(
+                            "Failed to open SQLite database in isolated sandbox: ${directOpenError?.message ?: "Invalid SQLite file"}",
+                            directOpenError
+                        )
+                    }
                     var tempFile: File? = null
                     try {
                         tempFile = me.hlebkukleuski.fullfilestudio.core.engine.ScratchFiles.createTempFile("sqlite_inspect_", ".db", resolveEffectiveCacheDir())
@@ -1804,6 +1870,12 @@ class SqliteDatabaseSession(
     companion object {
         private const val CELL_CACHE_WINDOW_ROWS = 128
         private const val SQL_MILESTONE_STRIDE = 4096L
+        private const val MAX_VIEW_COUNT_PROBE = 100_000
+        private const val VIEW_QUERY_TIMEOUT_MS = 3_000L
+        private const val SEARCH_TOTAL_TIMEOUT_MS = 10_000L
+        private val queryWatchdog = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { runnable ->
+            Thread(runnable, "sqlite-query-watchdog").apply { isDaemon = true }
+        }
         fun escapeIdentifier(name: String): String = "\"" + name.replace("\"", "\"\"") + "\""
     }
 
@@ -1976,10 +2048,34 @@ class SqliteDatabaseSession(
                 }
             }
         }
+        if (meta.isView) {
+            val signal = android.os.CancellationSignal()
+            synchronized(activeSignalsLock) { if (!isClosed) activeCancellationSignals.add(signal) else signal.cancel() }
+            val watchdog = queryWatchdog.schedule(
+                { try { signal.cancel() } catch (_: Throwable) {} },
+                VIEW_QUERY_TIMEOUT_MS,
+                java.util.concurrent.TimeUnit.MILLISECONDS
+            )
+            val raw = try {
+                conn.queryCancellable("SELECT * FROM $escaped LIMIT $limitCount OFFSET $safeOffset;", null, signal)
+            } catch (t: Throwable) {
+                watchdog.cancel(false)
+                synchronized(activeSignalsLock) { activeCancellationSignals.remove(signal) }
+                throw t
+            }
+            return object : SqliteCursor by raw {
+                override fun close() {
+                    watchdog.cancel(false)
+                    synchronized(activeSignalsLock) { activeCancellationSignals.remove(signal) }
+                    raw.close()
+                }
+            }
+        }
         return conn.query("SELECT * FROM $escaped LIMIT $limitCount OFFSET $safeOffset;")
     }
 
     private fun scheduleTableMetaLoad(targetIndex: Int) {
+        cancelAllInFlightQueries()
         val tokenToLoad: Long
         val listenerToNotify: Runnable?
         synchronized(rowWindowLock) {
@@ -2051,8 +2147,14 @@ class SqliteDatabaseSession(
                 } catch (_: Exception) {}
 
                 if (cols.isEmpty()) {
-                    conn.query("SELECT * FROM ${escapeIdentifier(tableName)} LIMIT 1;").use { c ->
-                        cols.addAll(c.columnNames)
+                    if (isView) {
+                        withBoundedQuery(conn, "SELECT * FROM ${escapeIdentifier(tableName)} LIMIT 1;") { c ->
+                            cols.addAll(c.columnNames)
+                        }
+                    } else {
+                        conn.query("SELECT * FROM ${escapeIdentifier(tableName)} LIMIT 1;").use { c ->
+                            cols.addAll(c.columnNames)
+                        }
                     }
                 }
 
@@ -2061,11 +2163,25 @@ class SqliteDatabaseSession(
                 }
 
                 val escaped = escapeIdentifier(tableName)
-                conn.query("SELECT COUNT(*) FROM $escaped;").use { c ->
-                    if (c.moveToFirst()) {
-                        count = c.getLong(0)
-                    } else {
-                        throw IllegalStateException("Failed to count rows in table \"$tableName\"")
+                if (isView) {
+                    // Bound VIEW row counting & enforce sqlite3_interrupt timeout so recursive CTE views cannot hang :render
+                    withBoundedQuery(
+                        conn,
+                        "SELECT COUNT(*) FROM (SELECT 1 FROM $escaped LIMIT ${MAX_VIEW_COUNT_PROBE + 1});"
+                    ) { c ->
+                        if (c.moveToFirst()) {
+                            count = c.getLong(0).coerceAtMost(MAX_VIEW_COUNT_PROBE.toLong())
+                        } else {
+                            throw IllegalStateException("Failed to count rows in view \"$tableName\"")
+                        }
+                    }
+                } else {
+                    conn.query("SELECT COUNT(*) FROM $escaped;").use { c ->
+                        if (c.moveToFirst()) {
+                            count = c.getLong(0)
+                        } else {
+                            throw IllegalStateException("Failed to count rows in table \"$tableName\"")
+                        }
                     }
                 }
 
@@ -2173,7 +2289,9 @@ class SqliteDatabaseSession(
         }
     }
 
-    override fun getPageText(pageIndex: Int): String {
+    override fun getPageText(pageIndex: Int): String = getPageTextWithTimeout(pageIndex, VIEW_QUERY_TIMEOUT_MS)
+
+    private fun getPageTextWithTimeout(pageIndex: Int, timeoutMs: Long): String {
         val cleanIdx = pageIndex and LIGHT_THEME_PAGE_FLAG.inv()
         val conn: SqliteDbConnection
         val tableName: String
@@ -2186,11 +2304,16 @@ class SqliteDatabaseSession(
         }
         return try {
             val sb = StringBuilder()
-            conn.query("SELECT * FROM ${escapeIdentifier(tableName)} LIMIT 2000;").use { c ->
+            withBoundedQuery(
+                conn = conn,
+                sql = "SELECT * FROM ${escapeIdentifier(tableName)} LIMIT $MAX_DB_PAGE_TEXT_ROWS;",
+                timeoutMs = timeoutMs
+            ) { c ->
                 val colCount = c.columnCount
                 var firstRow = true
                 while (c.moveToNext()) {
-                    if (synchronized(stateLock) { isClosed }) return ""
+                    if (synchronized(stateLock) { isClosed }) break
+                    if (sb.length >= MAX_DB_PAGE_TEXT_CHARS) break
                     if (!firstRow) sb.append('\n')
                     firstRow = false
                     for (col in 0 until colCount) {
@@ -2204,7 +2327,7 @@ class SqliteDatabaseSession(
                     }
                 }
             }
-            sb.toString()
+            if (synchronized(stateLock) { isClosed }) "" else sb.toString()
         } catch (_: Exception) {
             ""
         } finally {
@@ -2218,10 +2341,19 @@ class SqliteDatabaseSession(
     }
 
     override fun search(query: String, startPage: Int): Long {
+        return searchWithBudget(query, startPage, SEARCH_TOTAL_TIMEOUT_MS)
+    }
+
+    internal fun searchWithBudget(query: String, startPage: Int, totalBudgetMs: Long): Long {
         if (query.isBlank()) return -1L
         val tableCount = synchronized(stateLock) { tables.size }
+        val deadlineNanos = System.nanoTime() + totalBudgetMs.coerceAtLeast(1L) * 1_000_000L
         for (i in startPage.coerceAtLeast(0) until tableCount) {
-            if (getPageText(i).contains(query, ignoreCase = true)) {
+            if (synchronized(stateLock) { isClosed }) return -1L
+            val remainingMs = (deadlineNanos - System.nanoTime()) / 1_000_000L
+            if (remainingMs <= 0L) return -1L
+            val perTableTimeoutMs = minOf(VIEW_QUERY_TIMEOUT_MS, remainingMs)
+            if (getPageTextWithTimeout(i, perTableTimeoutMs).contains(query, ignoreCase = true)) {
                 return i.toLong()
             }
         }
@@ -2754,7 +2886,10 @@ class SqliteDatabaseSession(
             activeTableToken++
             stateVersionCounter++
             stateLock.notifyAll()
-
+        }
+        // Immediately interrupt any in-flight SQLite query (including infinite CTE views) before waiting
+        cancelAllInFlightQueries()
+        synchronized(stateLock) {
             val deadline = System.currentTimeMillis() + 3000L
             while (inFlightOperations > 0) {
                 val rem = deadline - System.currentTimeMillis()

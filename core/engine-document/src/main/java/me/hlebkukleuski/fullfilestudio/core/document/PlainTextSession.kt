@@ -18,10 +18,14 @@ import android.text.TextPaint
 import java.nio.ByteBuffer
 import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets
+import java.util.Locale
 import me.hlebkukleuski.fullfilestudio.core.engine.DocumentSession
 import me.hlebkukleuski.fullfilestudio.core.security.ZeroCacheReadableSource
 
-class PlainTextSession(private val pfd: ParcelFileDescriptor) : DocumentSession {
+class PlainTextSession(
+    private val pfd: ParcelFileDescriptor,
+    private val extension: String = ""
+) : DocumentSession {
     @Volatile private var isClosed = false
     @Volatile private var lastErrorMsg: String? = null
     private val source = ZeroCacheReadableSource(pfd.fileDescriptor)
@@ -29,6 +33,7 @@ class PlainTextSession(private val pfd: ParcelFileDescriptor) : DocumentSession 
 
     private var detectedCharset: Charset = StandardCharsets.UTF_8
     private var bomSkipBytes: Int = 0
+    private var isHtmlDocument: Boolean = extension.lowercase(Locale.ROOT).trim() in HTML_EXTENSIONS
 
     override val pageCount: Int
 
@@ -53,6 +58,11 @@ class PlainTextSession(private val pfd: ParcelFileDescriptor) : DocumentSession 
                     val result = detectCharsetAndValidateText(arr, r)
                     detectedCharset = result.first
                     bomSkipBytes = result.second
+                    if (!isHtmlDocument && r > bomSkipBytes) {
+                        val head = String(arr, bomSkipBytes, r - bomSkipBytes, detectedCharset).trimStart()
+                        isHtmlDocument = head.startsWith("<!DOCTYPE", ignoreCase = true) ||
+                            head.startsWith("<html", ignoreCase = true)
+                    }
                 } catch (e: IllegalArgumentException) {
                     lastErrorMsg = e.message
                 }
@@ -71,6 +81,10 @@ class PlainTextSession(private val pfd: ParcelFileDescriptor) : DocumentSession 
 
         fun detectCharsetAndValidateText(sample: ByteArray, length: Int): Pair<Charset, Int> =
             me.hlebkukleuski.fullfilestudio.core.security.TextEncodingDetector.detectCharsetAndValidateText(sample, length)
+
+        private val HTML_EXTENSIONS = setOf("html", "htm", "xhtml")
+        private const val MAX_PLAIN_TEXT_REFLOW_BYTES = 4L * 1024L * 1024L
+        private const val MAX_HTML_DOCUMENT_BYTES = 32L * 1024L * 1024L
     }
 
     override fun getPageText(pageIndex: Int): String {
@@ -79,7 +93,8 @@ class PlainTextSession(private val pfd: ParcelFileDescriptor) : DocumentSession 
         if (pageIndex == -1) {
             val availBytes = (source.size - bomSkipBytes).coerceAtLeast(0L)
             if (availBytes <= 0L) return ""
-            val maxReflowBytes = minOf(availBytes, 4L * 1024L * 1024L).toInt()
+            val capBytes = if (isHtmlDocument) MAX_HTML_DOCUMENT_BYTES else MAX_PLAIN_TEXT_REFLOW_BYTES
+            val maxReflowBytes = minOf(availBytes, capBytes).toInt()
             val alignedLen = if (detectedCharset == StandardCharsets.UTF_16LE || detectedCharset == StandardCharsets.UTF_16BE) {
                 maxReflowBytes and -2
             } else {

@@ -55,6 +55,9 @@ import me.hlebkukleuski.fullfilestudio.feature.gpl.mobi.MobiParser
 private const val GPL_LIGHT_THEME_PAGE_FLAG = 1 shl 30
 private const val GPL_ILLUSTRATION_ONLY_PAGE_FLAG = 1 shl 29
 private const val GPL_PAGE_INDEX_MASK = 0x000FFFFF
+private const val MAX_DJVU_CHUNK_BYTES = 32 * 1024 * 1024
+private const val MAX_DJVU_RASTER_DIM = 16384
+private const val MAX_DJVU_RASTER_PIXELS = 24_000_000L
 
 class DjvuDocumentSession(private val pfd: ParcelFileDescriptor) : DocumentSession {
     @Volatile private var isClosed = false
@@ -74,8 +77,12 @@ class DjvuDocumentSession(private val pfd: ParcelFileDescriptor) : DocumentSessi
             DjvuDocument(object : DjvuByteSource {
                 override val size: Long get() = source.size
                 override fun read(offset: Long, length: Int): ByteArray {
+                    if (length <= 0 || offset < 0L || offset >= source.size) return ByteArray(0)
                     val safeLen = minOf(length.toLong(), (source.size - offset).coerceAtLeast(0L)).toInt()
                     if (safeLen <= 0) return ByteArray(0)
+                    if (safeLen > MAX_DJVU_CHUNK_BYTES) {
+                        throw IllegalStateException("DjVu chunk size ($safeLen bytes) exceeds safe memory limit")
+                    }
                     val buf = ByteBuffer.allocateDirect(safeLen)
                     val read = source.readAt(offset, buf)
                     if (read <= 0) return ByteArray(0)
@@ -85,13 +92,27 @@ class DjvuDocumentSession(private val pfd: ParcelFileDescriptor) : DocumentSessi
                     return out
                 }
             }) { bytes ->
-                val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                if (bmp == null) null else {
-                    val px = IntArray(bmp.width * bmp.height)
-                    bmp.getPixels(px, 0, bmp.width, 0, 0, bmp.width, bmp.height)
-                    val raster = DjvuRaster(bmp.width, bmp.height, px)
-                    bmp.recycle()
-                    raster
+                if (bytes.isEmpty() || bytes.size > MAX_DJVU_CHUNK_BYTES) return@DjvuDocument null
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                val outW = bounds.outWidth
+                val outH = bounds.outHeight
+                if (outW <= 0 || outH <= 0 ||
+                    outW > MAX_DJVU_RASTER_DIM || outH > MAX_DJVU_RASTER_DIM ||
+                    outW.toLong() * outH.toLong() > MAX_DJVU_RASTER_PIXELS
+                ) {
+                    return@DjvuDocument null
+                }
+                val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return@DjvuDocument null
+                try {
+                    val w = bmp.width
+                    val h = bmp.height
+                    if (w <= 0 || h <= 0 || w.toLong() * h.toLong() > MAX_DJVU_RASTER_PIXELS) return@DjvuDocument null
+                    val px = IntArray(w * h)
+                    bmp.getPixels(px, 0, w, 0, 0, w, h)
+                    DjvuRaster(w, h, px)
+                } finally {
+                    if (!bmp.isRecycled) bmp.recycle()
                 }
             }
         } catch (e: Throwable) {
@@ -510,7 +531,11 @@ class AccessDatabaseSession(
         val targetIdx = if (cleanIdx in tables.indices) cleanIdx else getActiveSheetIndex()
         val tbl = tables.getOrNull(targetIdx) ?: return ""
         val sb = StringBuilder(tbl.columnNames.joinToString("\t"))
-        for (i in 0 until minOf(tbl.rows.size, 2000)) sb.append('\n').append(tbl.rows[i].joinToString("\t"))
+        val cap = minOf(tbl.rows.size, 50_000)
+        for (i in 0 until cap) {
+            if (sb.length >= 4_000_000) break
+            sb.append('\n').append(tbl.rows[i].joinToString("\t"))
+        }
         return sb.toString()
     }
 }

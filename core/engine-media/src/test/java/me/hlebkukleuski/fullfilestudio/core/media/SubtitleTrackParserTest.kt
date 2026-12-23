@@ -138,4 +138,121 @@ class SubtitleTrackParserTest {
         writeSeg(0x80, ByteArray(0))
         return out.toByteArray()
     }
+
+    @Test(timeout = 2000L)
+    fun duplicateTimestampSubtitleSamplesRunInLinearTime() {
+        val sampleData = "Hello".toByteArray(Charsets.UTF_8)
+        val samples = ArrayList<Triple<Long, Long, ByteArray>>(20_000)
+        repeat(19_999) { samples.add(Triple(1_000_000L, -1L, sampleData)) }
+        samples.add(Triple(2_500_000L, -1L, sampleData))
+        val track = SubtitleTrackParser.fromTimedSamples("application/x-subrip", samples, 10_000L)
+        org.junit.Assert.assertNotNull(track)
+        org.junit.Assert.assertTrue(track!!.cues.isNotEmpty())
+        org.junit.Assert.assertEquals(2_500L, track.cues.first().endMs)
+    }
+
+    @Test
+    fun stripsAssVectorDrawingsPreservesLiteralAngleBracketsAndSkipsWebVttNotes() {
+        val ass = """
+            [Script Info]
+            Title: Test
+            [Events]
+            Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+            Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\p1}m 0 0 l 100 0 100 100 0 100{\p0}
+            Dialogue: 0,0:00:04.00,0:00:06.00,Default,,0,0,0,,Before {\p1}m 0 0 l 50 50{\p0} After
+            Dialogue: 0,0:00:07.00,0:00:09.00,Default,,0,0,0,,{\pos(100,200)}Hello\NWorld
+        """.trimIndent()
+        val assTrack = SubtitleTrackParser.parse(ass.toByteArray(Charsets.UTF_8), "anime.ass")
+        org.junit.Assert.assertNotNull(assTrack)
+        assertEquals(null, assTrack!!.textAt(2_000L))
+        assertEquals("Before  After", assTrack.textAt(5_000L))
+        assertEquals("Hello\nWorld", assTrack.textAt(8_000L))
+
+        // Embedded MKV ASS drawing block must also strip coordinates
+        val mkvAssSamples = listOf(
+            Triple(1_000_000L, 2_000_000L, "0,0,Default,,0,0,0,,{\\p1}m 0 0 l 20 20{\\p0}".toByteArray(Charsets.UTF_8)),
+            Triple(4_000_000L, 2_000_000L, "1,0,Default,,0,0,0,,{\\pos(10,20)}Visible".toByteArray(Charsets.UTF_8))
+        )
+        val mkvTrack = SubtitleTrackParser.fromTimedSamples("text/x-ssa", mkvAssSamples)
+        org.junit.Assert.assertNotNull(mkvTrack)
+        assertEquals(null, mkvTrack!!.textAt(1_500L))
+        assertEquals("Visible", mkvTrack.textAt(4_500L))
+
+        // WebVTT NOTE block containing --> must be skipped; literal <Music> and x < 5 && y > 3 preserved; HTML tags stripped
+        val vtt = """
+            WEBVTT
+
+            NOTE
+            00:00:00.000 --> 00:00:02.000
+            Comment line that must not appear
+
+            00:00:03.000 --> 00:00:06.000
+            <i><Music></i> x < 5 and y > 3<br/><font color="#ff0">Line 2</font>
+        """.trimIndent()
+        val vttTrack = SubtitleTrackParser.parse(vtt.toByteArray(Charsets.UTF_8), "test.vtt")
+        org.junit.Assert.assertNotNull(vttTrack)
+        assertEquals(null, vttTrack!!.textAt(1_000L))
+        assertEquals("<Music> x < 5 and y > 3\nLine 2", vttTrack.textAt(4_000L))
+    }
+
+    @Test(timeout = 2000L)
+    fun duplicateLrcTimestampsRunInLinearTimeAndCodecPreservesForcedDefaultFlagsAndSortsCues() {
+        val sb = StringBuilder()
+        repeat(15_000) { sb.append("[00:01.00]Dup\n") }
+        sb.append("[00:03.00]Next\n")
+        val lrcTrack = SubtitleTrackParser.parse(sb.toString().toByteArray(Charsets.UTF_8), "lyrics.lrc")
+        org.junit.Assert.assertNotNull(lrcTrack)
+        assertEquals(3_000L, lrcTrack!!.cues.first().endMs)
+
+        // Unsorted cues passed to SubtitleTrack must be sorted so binary search finds all cues
+        val unsorted = SubtitleTrack(
+            listOf(
+                SubtitleCue(5_000L, 6_000L, "Later"),
+                SubtitleCue(1_000L, 2_000L, "Earlier")
+            )
+        )
+        assertEquals("Earlier", unsorted.textAt(1_500L))
+        assertEquals("Later", unsorted.textAt(5_500L))
+
+        val encoded = SubtitleTrackCodec.encode(
+            listOf(
+                EmbeddedSubtitle("Russian Forced", "rus", unsorted, isDefault = true, isForced = true),
+                EmbeddedSubtitle("English", "eng", unsorted, isDefault = false, isForced = false)
+            )
+        )
+        val decoded = SubtitleTrackCodec.decode(encoded)
+        assertEquals(2, decoded.size)
+        assertTrue(decoded[0].isDefault && decoded[0].isForced)
+        org.junit.Assert.assertFalse(decoded[1].isDefault || decoded[1].isForced)
+    }
+
+    @Test
+    fun stripsAssOverridesInSrtPreservesLiteralBracesAndHandlesMissingBlankLines() {
+        val srt = """
+            1
+            00:00:01,000 --> 00:00:03,000
+            {\an8}МОСКВА, 1986 {Stage note}
+            2
+            00:00:04,000 --> 00:00:06,000
+            {\pos(320,50)}{\i1}Whisper{\i0}
+        """.trimIndent()
+        val track = SubtitleTrackParser.parse(srt.toByteArray(Charsets.UTF_8), "movie.srt")
+        assertNotNull(track)
+        assertEquals("МОСКВА, 1986 {Stage note}", track!!.textAt(2_000L))
+        assertEquals("Whisper", track.textAt(5_000L))
+    }
+
+    @Test
+    fun xiphLacingSplitsValidFramesAndRejectsOversizedRunWithoutOverflow() {
+        // 2 frames: [0x01 = 2 frames, 0x02 = frame0 len 2, 'A', 'B', 'C', 'D', 'E']
+        val valid = byteArrayOf(1, 2, 'A'.code.toByte(), 'B'.code.toByte(), 'C'.code.toByte(), 'D'.code.toByte(), 'E'.code.toByte())
+        val frames = MatroskaSubtitleExtractor.extractLacedFrames(valid, lacing = 1)
+        assertEquals(2, frames.size)
+        assertEquals("AB", String(frames[0], Charsets.US_ASCII))
+        assertEquals("CDE", String(frames[1], Charsets.US_ASCII))
+
+        // Crafted Xiph run declaring size > raw.size must be rejected cleanly
+        val bad = byteArrayOf(1, 255.toByte(), 255.toByte(), 10, 0, 1)
+        assertTrue(MatroskaSubtitleExtractor.extractLacedFrames(bad, lacing = 1).isEmpty())
+    }
 }

@@ -74,6 +74,14 @@
             android:isolatedProcess="true"
             android:exported="false" />
 
+        <activity
+            android:name=".browser.HtmlSandboxActivity"
+            android:exported="false"
+            android:process=":html_sandbox"
+            android:theme="@style/Theme.FullFileStudio"
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|uiMode|locale|layoutDirection|fontScale|density" />
+
         <provider
             android:name="ai.onnxruntime.TelemetryInitializer"
             android:authorities="${applicationId}.onnxruntime_telemetry_initializer"
@@ -88,6 +96,20 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/clipboard_export_paths" />
         </provider>
+
+        <receiver
+            android:name=".clipboard.ClipboardShareCopyReceiver"
+            android:exported="false" />
+
+        <activity
+            android:name=".clipboard.ClipboardShareCopyActivity"
+            android:enabled="@bool/enable_legacy_share_copy_activity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.NoDisplay"
+            tools:ignore="ExportedActivity" />
 
         <service
             android:name=".service.MediaPlaybackNotificationService"

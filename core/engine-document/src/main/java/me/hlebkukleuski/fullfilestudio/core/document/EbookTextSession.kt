@@ -1617,23 +1617,129 @@ internal fun decodeHtmlEntities(text: String): String = HTML_ENTITY_REGEX.replac
     }
 }
 
+/**
+ * Single-pass linear O(N) HTML-to-rich-text converter used for MOBI/AZW3/MHTML plain text.
+ * Never uses backtracking wildcard regexes (`<head[\s\S]*?</head>` / `[^>]+>`), so adversarial
+ * inputs with thousands of unclosed tags run in strictly linear time and bounded memory.
+ */
 fun stripMobiHtmlToRichText(html: String, imageCount: Int): String {
-    val withBreaks = html
-        .replace(Regex("<head[\\s\\S]*?</head>", RegexOption.IGNORE_CASE), "")
-        .replace(Regex("<style[\\s\\S]*?</style>", RegexOption.IGNORE_CASE), "")
-        .replace(Regex("<(br|p|div|tr|li|blockquote)[^>]*>", RegexOption.IGNORE_CASE), "\n")
-        .replace(Regex("<h1[^>]*>", RegexOption.IGNORE_CASE), "\n<h1>")
-        .replace(Regex("</h1>", RegexOption.IGNORE_CASE), "</h1>\n")
-        .replace(Regex("<h[2-4][^>]*>", RegexOption.IGNORE_CASE), "\n<h2>")
-        .replace(Regex("</h[2-4]>", RegexOption.IGNORE_CASE), "</h2>\n")
-        .replace(Regex("<(b|strong)[^>]*>", RegexOption.IGNORE_CASE), "<b>")
-        .replace(Regex("</(b|strong)>", RegexOption.IGNORE_CASE), "</b>")
-        .replace(Regex("<(i|em)[^>]*>", RegexOption.IGNORE_CASE), "<i>")
-        .replace(Regex("</(i|em)>", RegexOption.IGNORE_CASE), "</i>")
-        .replace(Regex("<(?!/?(?:h1|h2|b|i)>)[^>]+>"), "")
-        .let { decodeHtmlEntities(it) }
+    val len = html.length
+    val out = StringBuilder(minOf(len, 65_536))
+    var i = 0
+    var noMoreCloseHead = false
+    var noMoreCloseStyle = false
+    var noMoreCloseScript = false
 
-    val sb = StringBuilder()
+    while (i < len) {
+        val lt = html.indexOf('<', i)
+        if (lt < 0) {
+            out.append(html, i, len)
+            break
+        }
+        if (lt > i) {
+            out.append(html, i, lt)
+        }
+
+        // Skip HTML comments verbatim
+        if (lt + 4 <= len && html.startsWith("<!--", lt)) {
+            val closeComment = html.indexOf("-->", lt + 4)
+            i = if (closeComment >= 0) closeComment + 3 else len
+            continue
+        }
+
+        val nextIdx = lt + 1
+        if (nextIdx >= len) {
+            out.append('<')
+            break
+        }
+        val first = html[nextIdx]
+        val isTagStart = first == '/' || first == '!' || first == '?' ||
+            (first in 'a'..'z') || (first in 'A'..'Z')
+        if (!isTagStart) {
+            out.append('<')
+            i = nextIdx
+            continue
+        }
+
+        val gt = html.indexOf('>', nextIdx)
+        if (gt < 0) {
+            // No more '>' anywhere in the rest of the document; emit literally in O(N).
+            out.append(html, lt, len)
+            break
+        }
+
+        val isClose = first == '/'
+        val nameStart = if (isClose) nextIdx + 1 else nextIdx
+        var nameEnd = nameStart
+        while (nameEnd < gt) {
+            val ch = html[nameEnd]
+            if ((ch in 'a'..'z') || (ch in 'A'..'Z') || (ch in '0'..'9') || ch == '-' || ch == ':') {
+                nameEnd++
+            } else {
+                break
+            }
+        }
+        val tagName = if (nameEnd > nameStart) html.substring(nameStart, nameEnd).lowercase(java.util.Locale.ROOT) else ""
+        val afterTag = gt + 1
+
+        if (!isClose) {
+            when (tagName) {
+                "head" -> {
+                    if (!noMoreCloseHead) {
+                        val closeEnd = findLinearClosingTagEnd(html, afterTag, "</head")
+                        if (closeEnd >= 0) {
+                            i = closeEnd
+                            continue
+                        }
+                        noMoreCloseHead = true
+                    }
+                    i = afterTag
+                    continue
+                }
+                "style" -> {
+                    if (!noMoreCloseStyle) {
+                        val closeEnd = findLinearClosingTagEnd(html, afterTag, "</style")
+                        if (closeEnd >= 0) {
+                            i = closeEnd
+                            continue
+                        }
+                        noMoreCloseStyle = true
+                    }
+                    i = afterTag
+                    continue
+                }
+                "script" -> {
+                    if (!noMoreCloseScript) {
+                        val closeEnd = findLinearClosingTagEnd(html, afterTag, "</script")
+                        if (closeEnd >= 0) {
+                            i = closeEnd
+                            continue
+                        }
+                        noMoreCloseScript = true
+                    }
+                    i = afterTag
+                    continue
+                }
+                "br", "p", "div", "tr", "li", "blockquote" -> out.append('\n')
+                "h1" -> out.append("\n<h1>")
+                "h2", "h3", "h4" -> out.append("\n<h2>")
+                "b", "strong" -> out.append("<b>")
+                "i", "em" -> out.append("<i>")
+            }
+        } else {
+            when (tagName) {
+                "h1" -> out.append("</h1>\n")
+                "h2", "h3", "h4" -> out.append("</h2>\n")
+                "b", "strong" -> out.append("</b>")
+                "i", "em" -> out.append("</i>")
+            }
+        }
+        i = afterTag
+    }
+
+    val withBreaks = decodeHtmlEntities(out.toString())
+
+    val sb = StringBuilder(withBreaks.length + imageCount * 12)
     if (imageCount > 0) {
         sb.append("[IMAGE:0]\n")
     }
@@ -1647,6 +1753,22 @@ fun stripMobiHtmlToRichText(html: String, imageCount: Int): String {
         sb.append("[IMAGE:$imgIdx]\n")
     }
     return sb.toString().trim()
+}
+
+private fun findLinearClosingTagEnd(html: String, fromIndex: Int, needle: String): Int {
+    val len = html.length
+    var pos = fromIndex
+    while (pos < len) {
+        val found = html.indexOf(needle, pos, ignoreCase = true)
+        if (found < 0) return -1
+        val after = found + needle.length
+        if (after < len && (html[after] == '>' || html[after] == '/' || html[after].isWhitespace())) {
+            val gt = html.indexOf('>', after)
+            return if (gt >= 0) gt + 1 else len
+        }
+        pos = after
+    }
+    return -1
 }
 
 class KindleDrmNoticeSession(

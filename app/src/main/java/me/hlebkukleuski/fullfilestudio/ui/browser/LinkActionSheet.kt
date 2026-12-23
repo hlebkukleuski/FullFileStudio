@@ -17,7 +17,6 @@
 
 package me.hlebkukleuski.fullfilestudio.ui.browser
 
-import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -104,7 +103,7 @@ fun LinkActionSheet(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = url,
+                        text = url.take(4096),
                         color = palette.secondaryText,
                         fontFamily = FontFamily.Monospace,
                         fontSize = 11.sp,
@@ -124,8 +123,12 @@ fun LinkActionSheet(
             }
             Spacer(Modifier.height(12.dp))
             LinkSheetRow(AppIcons.ContentCopy, strings.copyLinkAction) {
-                clipboard?.setPrimaryClip(ClipData.newPlainText("URL", url))
-                Toast.makeText(context, strings.linkCopiedMessage, Toast.LENGTH_SHORT).show()
+                val boundedUrl = url.take(4096)
+                try {
+                    clipboard?.setPrimaryClip(ClipData.newPlainText("URL", boundedUrl))
+                    Toast.makeText(context, strings.linkCopiedMessage, Toast.LENGTH_SHORT).show()
+                } catch (_: RuntimeException) {
+                }
                 onDismiss()
             }
             if (isWeb && onOpenInCurrentBrowser != null) {
@@ -148,10 +151,11 @@ fun LinkActionSheet(
                 }
             }
             LinkSheetRow(AppIcons.Share, strings.shareLinkAction) {
-                val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, url)
+                val boundedUrl = url.take(4096)
+                val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, boundedUrl)
                 try {
                     context.startActivity(Intent.createChooser(send, null))
-                } catch (_: ActivityNotFoundException) {
+                } catch (_: RuntimeException) {
                 }
                 onDismiss()
             }

@@ -646,6 +646,16 @@ object AppIcons {
             addPath(pathData = addPathNodes("M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z"), fill = SolidColor(Color.Black))
         }
     }
+    val Filter: ImageVector by lazy {
+        vectorIcon("Filter", autoMirror = false) {
+            addPath(pathData = addPathNodes("M3 4h18l-7 8.5V19l-4 2v-8.5L3 4z"), fill = SolidColor(Color.Black))
+        }
+    }
+    val ExitToApp: ImageVector by lazy {
+        vectorIcon("ExitToApp", autoMirror = true) {
+            addPath(pathData = addPathNodes("M10.09 15.59L11.5 17l5-5-5-5-1.41 1.41L12.67 11H3v2h9.67l-2.58 2.59zM19 3H5c-1.11 0-2 .9-2 2v4h2V5h14v14H5v-4H3v4c0 1.1.89 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2z"), fill = SolidColor(Color.Black))
+        }
+    }
 
     private inline fun vectorIcon(
         name: String,

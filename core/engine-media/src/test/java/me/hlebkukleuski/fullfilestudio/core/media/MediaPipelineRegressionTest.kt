@@ -376,4 +376,134 @@ class MediaPipelineRegressionTest {
         clock.detachAudio(null)
         assertEquals(1_150_000L, clock.nowUs())
     }
+
+    @Test
+    fun matroskaHeaderProbeExtractsAudioNamesChannelsAndForcedSubtitleFlags() {
+        fun ebmlId(id: Long): ByteArray {
+            val out = java.io.ByteArrayOutputStream()
+            var shift = 24
+            while (shift > 0 && ((id ushr shift) and 0xFFL) == 0L) shift -= 8
+            while (shift >= 0) { out.write(((id ushr shift) and 0xFFL).toInt()); shift -= 8 }
+            return out.toByteArray()
+        }
+        fun ebmlSize(n: Int): ByteArray = when {
+            n < 0x7F -> byteArrayOf((0x80 or n).toByte())
+            n < 0x3FFF -> byteArrayOf((0x40 or (n ushr 8)).toByte(), (n and 0xFF).toByte())
+            else -> byteArrayOf(
+                (0x20 or (n ushr 16)).toByte(),
+                ((n ushr 8) and 0xFF).toByte(),
+                (n and 0xFF).toByte()
+            )
+        }
+        fun el(id: Long, body: ByteArray): ByteArray = ebmlId(id) + ebmlSize(body.size) + body
+        fun uEl(id: Long, v: Int): ByteArray = el(id, byteArrayOf(v.toByte()))
+        fun sEl(id: Long, s: String): ByteArray = el(id, s.toByteArray(Charsets.UTF_8))
+
+        val audioTrack1 = el(
+            0xAEL,
+            uEl(0xD7L, 1) + uEl(0x83L, 2) + sEl(0x86L, "A_AAC") +
+                sEl(0x22B59CL, "rus") + sEl(0x536EL, "Дубляж") +
+                el(0xE1L, uEl(0x9FL, 6)) + uEl(0x88L, 1)
+        )
+        val audioTrack2 = el(
+            0xAEL,
+            uEl(0xD7L, 2) + uEl(0x83L, 2) + sEl(0x86L, "A_AAC") +
+                sEl(0x22B59CL, "ger") + sEl(0x536EL, "Original") +
+                el(0xE1L, uEl(0x9FL, 2)) + uEl(0x88L, 0)
+        )
+        val forcedSubTrack = el(
+            0xAEL,
+            uEl(0xD7L, 3) + uEl(0x83L, 0x11) + sEl(0x86L, "S_TEXT/UTF8") +
+                sEl(0x22B59CL, "rus") + sEl(0x536EL, "Надписи") +
+                uEl(0x88L, 1) + uEl(0x55AAL, 1)
+        )
+        val tracks = el(0x1654AE6BL, audioTrack1 + audioTrack2 + forcedSubTrack)
+        val info = el(0x1549A966L, el(0x2AD7B1L, byteArrayOf(0x0F, 0x42, 0x40))) // 1_000_000 ns
+        val subPayload = "Надпись на стене".toByteArray(Charsets.UTF_8)
+        val block = byteArrayOf(0x83.toByte(), 0x00, 0x00, 0x00) + subPayload
+        val cluster = el(0x1F43B675L, uEl(0xE7L, 1) + el(0xA0L, el(0xA1L, block) + el(0x9BL, byteArrayOf(0x07, 0xD0.toByte()))))
+        val mkv = el(0x1A45DFA3L, byteArrayOf(0x42, 0x86.toByte(), 0x81.toByte(), 0x01)) +
+            el(0x18538067L, info + tracks + cluster)
+
+        val reader = MatroskaSubtitleExtractor.Reader { off, dst, dstOff, len ->
+            if (off >= mkv.size) -1 else {
+                val n = minOf(len.toLong(), mkv.size - off).toInt()
+                System.arraycopy(mkv, off.toInt(), dst, dstOff, n)
+                n
+            }
+        }
+        val audioMeta = MatroskaSubtitleExtractor.readAudioTrackMetadata(reader, mkv.size.toLong())
+        assertEquals(2, audioMeta.size)
+        assertEquals("Дубляж", audioMeta[0].name)
+        assertEquals("rus", audioMeta[0].language)
+        assertEquals(6, audioMeta[0].channels)
+        assertTrue(audioMeta[0].isDefault)
+        assertEquals("Original", audioMeta[1].name)
+        assertEquals("ger", audioMeta[1].language)
+        assertEquals(2, audioMeta[1].channels)
+        assertFalse(audioMeta[1].isDefault)
+
+        val subs = MatroskaSubtitleExtractor.read(reader, mkv.size.toLong())
+        assertEquals(1, subs.size)
+        assertTrue("Forced flag (0x55AA) must be preserved on MKV subtitle track", subs[0].isForced)
+        assertTrue("Default flag (0x88) must be preserved on MKV subtitle track", subs[0].isDefault)
+        assertEquals("Надписи", subs[0].label)
+        assertEquals("Надпись на стене", subs[0].track.textAt(500L))
+    }
+
+    @Test(timeout = 2000L)
+    fun matroskaDepthCapPreventsStackOverflowAndClampsNegativeRelativeTimecodes() {
+        // Build 400-level deeply nested ID_AUDIO (0xE1) inside a TrackEntry -> must not StackOverflow
+        var nested = ebmlElement(0x9FL, byteArrayOf(2))
+        repeat(400) {
+            nested = ebmlElement(0xE1L, nested)
+        }
+        val trackEntry = ebmlElement(
+            0xAEL,
+            ebmlElement(0xD7L, byteArrayOf(1)) + ebmlElement(0x83L, byteArrayOf(2)) + nested
+        )
+        val tracks = ebmlElement(0x1654AE6BL, trackEntry)
+        val mkvNested = ebmlElement(0x1A45DFA3L, ebmlElement(0x4286L, byteArrayOf(1))) +
+            ebmlElement(0x18538067L, tracks)
+        val nestedReader = MatroskaSubtitleExtractor.Reader { off, dst, dstOff, len ->
+            if (off >= mkvNested.size) -1 else {
+                val n = minOf(len.toLong(), mkvNested.size - off).toInt()
+                System.arraycopy(mkvNested, off.toInt(), dst, dstOff, n)
+                n
+            }
+        }
+        val parsed = MatroskaSubtitleExtractor.readAudioTrackMetadata(nestedReader, mkvNested.size.toLong())
+        assertEquals(1, parsed.size)
+
+        // Negative relative block timecode (clusterTc = 0, rel = -500) must clamp to startMs == 0
+        val subTrack = ebmlElement(
+            0xAEL,
+            ebmlElement(0xD7L, byteArrayOf(1)) + ebmlElement(0x83L, byteArrayOf(0x11)) +
+                ebmlElement(0x86L, "S_TEXT/UTF8".toByteArray())
+        )
+        val relNeg500 = (-500).toShort()
+        val block = byteArrayOf(
+            0x81.toByte(),
+            ((relNeg500.toInt() ushr 8) and 0xFF).toByte(),
+            (relNeg500.toInt() and 0xFF).toByte(),
+            0x00
+        ) + "Preroll line".toByteArray(Charsets.UTF_8)
+        val cluster = ebmlElement(
+            0x1F43B675L,
+            ebmlElement(0xE7L, byteArrayOf(0)) + ebmlElement(0xA0L, ebmlElement(0xA1L, block) + ebmlElement(0x9BL, byteArrayOf(0x07, 0xD0.toByte())))
+        )
+        val mkvNeg = ebmlElement(0x1A45DFA3L, ebmlElement(0x4286L, byteArrayOf(1))) +
+            ebmlElement(0x18538067L, ebmlElement(0x1654AE6BL, subTrack) + cluster)
+        val negReader = MatroskaSubtitleExtractor.Reader { off, dst, dstOff, len ->
+            if (off >= mkvNeg.size) -1 else {
+                val n = minOf(len.toLong(), mkvNeg.size - off).toInt()
+                System.arraycopy(mkvNeg, off.toInt(), dst, dstOff, n)
+                n
+            }
+        }
+        val subs = MatroskaSubtitleExtractor.read(negReader, mkvNeg.size.toLong())
+        assertEquals(1, subs.size)
+        assertEquals(0L, subs[0].track.cues.single().startMs)
+        assertEquals("Preroll line", subs[0].track.textAt(500L))
+    }
 }

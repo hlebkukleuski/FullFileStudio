@@ -132,7 +132,7 @@ object LegalLicensePolicy {
 
 object ServerEndpoints {
     @Volatile
-    var baseUrl: String = "https://hlebkukleuski.github.io/FullFileStudio"
+    var baseUrl: String = "https://fullfile.studio"
 
     val privacyPolicyWebUrl: String get() = "$baseUrl/privacy.html"
     val termsOfServiceWebUrl: String get() = "$baseUrl/terms.html"
@@ -282,6 +282,31 @@ interface DocumentSession : AutoCloseable {
         renderTile(encoded, yawDeg.toInt(), pitchDeg.toInt(), zoomPermille, bitmap)
     }
 
+    fun render3dViewport(
+        yawDeg: Float,
+        pitchDeg: Float,
+        zoomPermille: Int,
+        isLightTheme: Boolean,
+        localeOrdinal: Int,
+        bitmap: Bitmap,
+        panX: Float,
+        panY: Float,
+        isOrtho2d: Boolean,
+        modelColorOverride: Int
+    ) {
+        configure3dCamera(panX, panY, isOrtho2d, modelColorOverride)
+        render3dViewport(yawDeg, pitchDeg, zoomPermille, isLightTheme, localeOrdinal, bitmap)
+    }
+
+    fun configure3dCamera(panX: Float, panY: Float, isOrtho2d: Boolean, modelColorOverride: Int) {}
+
+    /**
+     * Bitmask of 3D scene capabilities for remote fallback parity:
+     * bit 0 (`1`) = flat 2D CAD default mode;
+     * bit 1 (`2`) = supports 1-tap solid model color override.
+     */
+    fun get3dSceneCapabilities(): Int = 0
+
     fun search(query: String, startPage: Int = 0): Long = -1L
 
     fun getSheetNames(): List<String> = emptyList()
@@ -291,6 +316,9 @@ interface DocumentSession : AutoCloseable {
     fun getRowHeights(): FloatArray = FloatArray(0)
     fun getCellText(row: Int, col: Int): String = ""
     fun getSelectedRangeText(startRow: Int, startCol: Int, endRow: Int, endCol: Int): String = ""
+    fun getSheetFilterStateJson(): String = ""
+    fun getSheetFilterColumnValuesJson(col: Int): String = ""
+    fun applySheetFilterCommand(commandJson: String): Boolean = false
 
     fun getLastError(): String? = null
 

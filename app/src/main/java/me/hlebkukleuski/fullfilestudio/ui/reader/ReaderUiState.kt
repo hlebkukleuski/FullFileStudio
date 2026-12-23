@@ -31,6 +31,10 @@ data class PersistedViewerState(
     val panOffsetY: Float = 0f,
     val orbitYaw: Float = 25f,
     val orbitPitch: Float = -20f,
+    val orbitPanX: Float = 0f,
+    val orbitPanY: Float = 0f,
+    val orbitIs2dMode: Boolean? = null,
+    val modelColorOverride: Int = 0,
     val reflowFontScale: Float = 1f,
     val htmlBrowserMode: Boolean? = null,
     val htmlZoomPercent: Int = 100,
@@ -43,7 +47,8 @@ internal data class SessionStateFrame(
     val isArchive: Boolean,
     val archiveEntries: List<String>,
     val activeSessionId: Int,
-    val viewerState: PersistedViewerState = PersistedViewerState()
+    val viewerState: PersistedViewerState = PersistedViewerState(),
+    val lastOpenedUri: Uri? = null
 )
 
 enum class UiErrorCategory {

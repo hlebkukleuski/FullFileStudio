@@ -23,30 +23,45 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.net.http.SslError
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.view.MotionEvent
 import android.view.View
 import android.webkit.CookieManager
 import android.webkit.GeolocationPermissions
+import android.webkit.JsPromptResult
+import android.webkit.JsResult
 import android.webkit.PermissionRequest
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.ServiceWorkerClient
+import android.webkit.ServiceWorkerController
 import android.webkit.SslErrorHandler
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.webkit.WebViewDatabase
+import java.io.ByteArrayInputStream
+import java.util.concurrent.atomic.AtomicBoolean
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+import androidx.webkit.WebViewRenderProcess
+import androidx.webkit.WebViewRenderProcessClient
 import java.util.Locale
 
-enum class BrowserLoadError { NETWORK, CERTIFICATE }
+enum class BrowserLoadError { NETWORK, CERTIFICATE, RENDERER_CRASHED }
 
 @Stable
 class IsolatedWebSession(private val context: Context, private val darkMode: Boolean) {
@@ -79,28 +94,97 @@ class IsolatedWebSession(private val context: Context, private val darkMode: Boo
         private set
     var webView by mutableStateOf<WebView?>(null)
         private set
+    var isRendererUnresponsive by mutableStateOf(false)
+        private set
+    var fullscreenCustomView by mutableStateOf<View?>(null)
+        private set
 
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var defaultUserAgent: String = ""
+    private var activeUnresponsiveRenderer: WebViewRenderProcess? = null
+    private var customViewCallback: WebChromeClient.CustomViewCallback? = null
+    private var lastAutoRecoveredCrashUrl: String? = null
+    private var terminatedByUserForUrl: String? = null
+    @Volatile
+    private var destroyed: Boolean = false
+    private var loadGeneration: Int = 0
+    private var lastUserTouchUptimeMs: Long = 0L
     var downloadBlockedMessage: String = ""
 
     fun attach(initialUrl: String) {
-        if (webView != null) return
-        wipeBrowsingData()
-        webView = createWebView().also { it.loadUrl(initialUrl) }
+        if (destroyed || webView != null || loadGeneration > 0) return
+        val targetGen = ++loadGeneration
         url = initialUrl
         isSecure = initialUrl.startsWith("https://", ignoreCase = true)
+        installEphemeralServiceWorkerBlocker()
+        wipeBrowsingData {
+            if (destroyed || targetGen != loadGeneration || webView != null) return@wipeBrowsingData
+            webView = createWebView().also { it.loadUrl(initialUrl) }
+        }
     }
 
     fun loadUrl(target: String) {
+        if (destroyed) return
         val safe = WebLinks.normalizeWebUrl(target) ?: return
         loadError = null
+        terminatedByUserForUrl = null
         webView?.loadUrl(safe)
     }
 
     fun reload() {
+        if (destroyed) return
         loadError = null
-        val wv = webView ?: return
+        lastAutoRecoveredCrashUrl = null
+        terminatedByUserForUrl = null
+        isRendererUnresponsive = false
+        activeUnresponsiveRenderer = null
+        val wv = webView ?: run {
+            val targetUrl = WebLinks.normalizeWebUrl(url) ?: return
+            val targetGen = ++loadGeneration
+            wipeBrowsingData {
+                if (destroyed || targetGen != loadGeneration || webView != null) return@wipeBrowsingData
+                webView = createWebView().also { it.loadUrl(targetUrl) }
+            }
+            return
+        }
         if (wv.url.isNullOrBlank() || wv.url == "about:blank") loadUrl(url) else wv.reload()
+    }
+
+    fun dismissUnresponsiveWarning() {
+        isRendererUnresponsive = false
+    }
+
+    fun terminateHungRenderer() {
+        val proc = activeUnresponsiveRenderer
+        activeUnresponsiveRenderer = null
+        isRendererUnresponsive = false
+        terminatedByUserForUrl = url
+        val terminated = if (proc != null) {
+            try { proc.terminate() } catch (_: Throwable) { false }
+        } else {
+            false
+        }
+        if (!terminated) {
+            val wv = webView
+            webView = null
+            exitFullscreenCustomView()
+            isLoading = false
+            loadError = BrowserLoadError.RENDERER_CRASHED
+            if (wv != null) {
+                try {
+                    wv.stopLoading()
+                    wv.loadUrl("about:blank")
+                    (wv.parent as? android.view.ViewGroup)?.removeView(wv)
+                    wv.destroy()
+                } catch (_: Throwable) {}
+            }
+        }
+    }
+
+    fun exitFullscreenCustomView() {
+        try { customViewCallback?.onCustomViewHidden() } catch (_: Throwable) {}
+        customViewCallback = null
+        fullscreenCustomView = null
     }
 
     fun stop() {
@@ -155,45 +239,98 @@ class IsolatedWebSession(private val context: Context, private val darkMode: Boo
     }
 
     fun destroy() {
-        val wv = webView ?: return
-        webView = null
-        try {
-            wv.stopLoading()
-            wv.loadUrl("about:blank")
-            wv.clearHistory()
-            wv.clearCache(true)
-            wv.clearFormData()
-            (wv.parent as? android.view.ViewGroup)?.removeView(wv)
-            wv.removeAllViews()
-            wv.destroy()
-        } catch (_: Throwable) {
+        if (destroyed) return
+        destroyed = true
+        exitFullscreenCustomView()
+        webView?.let { wv ->
+            webView = null
+            try {
+                wv.stopLoading()
+                wv.loadUrl("about:blank")
+                wv.clearHistory()
+                wv.clearCache(true)
+                wv.clearFormData()
+                (wv.parent as? android.view.ViewGroup)?.removeView(wv)
+                wv.removeAllViews()
+                wv.destroy()
+            } catch (_: Throwable) {
+            }
         }
         wipeBrowsingData()
     }
 
-    private fun wipeBrowsingData() {
+    private fun installEphemeralServiceWorkerBlocker() {
         try {
-            CookieManager.getInstance().removeAllCookies(null)
-            CookieManager.getInstance().flush()
+            val sw = ServiceWorkerController.getInstance()
+            sw.serviceWorkerWebSettings.apply {
+                blockNetworkLoads = true
+                allowFileAccess = false
+                allowContentAccess = false
+                cacheMode = WebSettings.LOAD_NO_CACHE
+            }
+            sw.setServiceWorkerClient(object : ServiceWorkerClient() {
+                override fun shouldInterceptRequest(request: WebResourceRequest?): WebResourceResponse =
+                    WebResourceResponse(
+                        "text/plain",
+                        "UTF-8",
+                        403,
+                        "Service Workers disabled in ephemeral browser",
+                        mapOf("Cache-Control" to "no-store"),
+                        ByteArrayInputStream(ByteArray(0))
+                    )
+            })
         } catch (_: Throwable) {
         }
+    }
+
+    private fun wipeBrowsingData(onDone: (() -> Unit)? = null) {
         try { WebStorage.getInstance().deleteAllData() } catch (_: Throwable) {}
         try {
             val db = WebViewDatabase.getInstance(context)
             db.clearHttpAuthUsernamePassword()
         } catch (_: Throwable) {
         }
+        installEphemeralServiceWorkerBlocker()
+        val fired = AtomicBoolean(false)
+        val finish = {
+            if (fired.compareAndSet(false, true) && onDone != null) {
+                mainHandler.post { onDone() }
+            }
+        }
+        if (onDone != null) {
+            mainHandler.postDelayed({ finish() }, STORAGE_WIPE_TIMEOUT_MS)
+        }
+        try {
+            val cm = CookieManager.getInstance()
+            cm.removeAllCookies { _ ->
+                try { cm.flush() } catch (_: Throwable) {}
+                finish()
+            }
+        } catch (_: Throwable) {
+            finish()
+        }
     }
 
     private fun showLink(target: String, message: String? = null) {
+        val trimmed = target.trim()
+        if (trimmed.isEmpty() || trimmed.length > MAX_LINK_URL_LENGTH) return
+        val lower = trimmed.lowercase(Locale.ROOT)
+        if (lower.startsWith("data:") || lower.startsWith("blob:") || lower.startsWith("javascript:")) return
         pendingLinkMessage = message
-        pendingLink = target
+        pendingLink = trimmed
     }
 
-    @SuppressLint("SetJavaScriptEnabled")
+    @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
     private fun createWebView(): WebView = WebView(context).apply {
         importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
         isLongClickable = true
+        setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, true)
+        setOnTouchListener { _, event ->
+            if (event.actionMasked == MotionEvent.ACTION_DOWN || event.actionMasked == MotionEvent.ACTION_UP) {
+                lastUserTouchUptimeMs = SystemClock.uptimeMillis()
+            }
+            false
+        }
         settings.apply {
             javaScriptEnabled = true
             javaScriptCanOpenWindowsAutomatically = false
@@ -222,25 +359,69 @@ class IsolatedWebSession(private val context: Context, private val darkMode: Boo
             }
         }
         defaultUserAgent = settings.userAgentString.orEmpty()
+        if (isDesktopMode && defaultUserAgent.isNotEmpty()) {
+            settings.userAgentString = desktopUserAgent(defaultUserAgent)
+        }
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_VIEW_RENDERER_CLIENT_BASIC_USAGE)) {
+            try {
+                WebViewCompat.setWebViewRenderProcessClient(
+                    this,
+                    object : WebViewRenderProcessClient() {
+                        override fun onRenderProcessUnresponsive(view: WebView, renderer: WebViewRenderProcess?) {
+                            mainHandler.post {
+                                if (!destroyed && this@IsolatedWebSession.webView === view) {
+                                    activeUnresponsiveRenderer = renderer
+                                    isRendererUnresponsive = true
+                                }
+                            }
+                        }
+
+                        override fun onRenderProcessResponsive(view: WebView, renderer: WebViewRenderProcess?) {
+                            mainHandler.post {
+                                if (!destroyed && this@IsolatedWebSession.webView === view) {
+                                    activeUnresponsiveRenderer = null
+                                    isRendererUnresponsive = false
+                                }
+                            }
+                        }
+                    }
+                )
+            } catch (_: Throwable) {}
+        }
         setFindListener { activeMatchOrdinal, numberOfMatches, isDoneCounting ->
-            if (isDoneCounting) {
+            if (!destroyed && this@IsolatedWebSession.webView === this && isDoneCounting) {
                 this@IsolatedWebSession.findMatches = numberOfMatches
                 this@IsolatedWebSession.findActiveIndex = if (numberOfMatches > 0) activeMatchOrdinal + 1 else 0
             }
         }
         setDownloadListener { downloadUrl, _, _, _, _ ->
-            showLink(downloadUrl, downloadBlockedMessage)
+            if (destroyed || this@IsolatedWebSession.webView !== this) return@setDownloadListener
+            val hasRecentUserTouch = (SystemClock.uptimeMillis() - lastUserTouchUptimeMs) in 0L..USER_GESTURE_WINDOW_MS
+            if (!hasRecentUserTouch) return@setDownloadListener
+            val normalized = downloadUrl
+                ?.takeIf { it.length <= MAX_LINK_URL_LENGTH }
+                ?.let { WebLinks.normalizeWebUrl(it) }
+            if (normalized != null) {
+                showLink(normalized, downloadBlockedMessage)
+            }
         }
         setOnLongClickListener { view ->
+            if (destroyed || this@IsolatedWebSession.webView !== view) return@setOnLongClickListener false
             val hit = (view as WebView).hitTestResult
-            val extra = hit.extra
+            val extra = hit.extra?.trim()
             when (hit.type) {
                 WebView.HitTestResult.SRC_ANCHOR_TYPE,
                 WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE,
                 WebView.HitTestResult.IMAGE_TYPE -> {
-                    if (!extra.isNullOrBlank()) {
+                    val lower = extra?.lowercase(Locale.ROOT).orEmpty()
+                    if (!extra.isNullOrBlank() &&
+                        extra.length <= MAX_LINK_URL_LENGTH &&
+                        !lower.startsWith("data:") &&
+                        !lower.startsWith("blob:") &&
+                        !lower.startsWith("javascript:")
+                    ) {
                         showLink(extra)
                         true
                     } else {
@@ -252,6 +433,7 @@ class IsolatedWebSession(private val context: Context, private val darkMode: Boo
         }
         webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                if (destroyed || this@IsolatedWebSession.webView !== view) return true
                 val target = request.url ?: return true
                 val scheme = target.scheme?.lowercase(Locale.ROOT)
                 if (scheme == "http" || scheme == "https") return false
@@ -260,6 +442,7 @@ class IsolatedWebSession(private val context: Context, private val darkMode: Boo
             }
 
             override fun onPageStarted(view: WebView, startedUrl: String?, favicon: Bitmap?) {
+                if (destroyed || this@IsolatedWebSession.webView !== view) return
                 this@IsolatedWebSession.isLoading = true
                 this@IsolatedWebSession.loadError = null
                 startedUrl?.let {
@@ -270,6 +453,7 @@ class IsolatedWebSession(private val context: Context, private val darkMode: Boo
             }
 
             override fun onPageFinished(view: WebView, finishedUrl: String?) {
+                if (destroyed || this@IsolatedWebSession.webView !== view) return
                 this@IsolatedWebSession.isLoading = false
                 this@IsolatedWebSession.progress = 1f
                 finishedUrl?.takeIf { it != "about:blank" }?.let {
@@ -281,11 +465,13 @@ class IsolatedWebSession(private val context: Context, private val darkMode: Boo
             }
 
             override fun doUpdateVisitedHistory(view: WebView, historyUrl: String?, isReload: Boolean) {
+                if (destroyed || this@IsolatedWebSession.webView !== view) return
                 historyUrl?.takeIf { it != "about:blank" }?.let { this@IsolatedWebSession.url = it }
                 refreshNavigation(view)
             }
 
             override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                if (destroyed || this@IsolatedWebSession.webView !== view) return
                 if (request.isForMainFrame) {
                     this@IsolatedWebSession.loadError = BrowserLoadError.NETWORK
                     this@IsolatedWebSession.isLoading = false
@@ -295,6 +481,7 @@ class IsolatedWebSession(private val context: Context, private val darkMode: Boo
             @SuppressLint("WebViewClientOnReceivedSslError")
             override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {
                 handler.cancel()
+                if (destroyed || this@IsolatedWebSession.webView !== view) return
                 this@IsolatedWebSession.loadError = BrowserLoadError.CERTIFICATE
                 this@IsolatedWebSession.isLoading = false
                 this@IsolatedWebSession.isSecure = false
@@ -302,15 +489,27 @@ class IsolatedWebSession(private val context: Context, private val darkMode: Boo
 
             override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
                 val lastUrl = this@IsolatedWebSession.url
-                if (this@IsolatedWebSession.webView === view) {
+                if (!destroyed && this@IsolatedWebSession.webView === view) {
+                    exitFullscreenCustomView()
                     this@IsolatedWebSession.webView = null
+                    activeUnresponsiveRenderer = null
+                    isRendererUnresponsive = false
+                    isLoading = false
                     try {
                         (view.parent as? android.view.ViewGroup)?.removeView(view)
                         view.destroy()
                     } catch (_: Throwable) {
                     }
-                    this@IsolatedWebSession.webView = createWebView().also { replacement ->
-                        WebLinks.normalizeWebUrl(lastUrl)?.let(replacement::loadUrl)
+                    val userTerminated = (terminatedByUserForUrl != null && terminatedByUserForUrl == lastUrl)
+                    terminatedByUserForUrl = null
+                    // Guard against crash-reload loops AND never auto-reload a hung script the user just stopped
+                    if (!userTerminated && lastAutoRecoveredCrashUrl != lastUrl && !detail.didCrash()) {
+                        lastAutoRecoveredCrashUrl = lastUrl
+                        this@IsolatedWebSession.webView = createWebView().also { replacement ->
+                            WebLinks.normalizeWebUrl(lastUrl)?.let(replacement::loadUrl)
+                        }
+                    } else {
+                        this@IsolatedWebSession.loadError = BrowserLoadError.RENDERER_CRASHED
                     }
                 }
                 return true
@@ -318,10 +517,12 @@ class IsolatedWebSession(private val context: Context, private val darkMode: Boo
         }
         webChromeClient = object : WebChromeClient() {
             override fun onProgressChanged(view: WebView, newProgress: Int) {
+                if (destroyed || this@IsolatedWebSession.webView !== view) return
                 this@IsolatedWebSession.progress = (newProgress / 100f).coerceIn(0f, 1f)
             }
 
             override fun onReceivedTitle(view: WebView, receivedTitle: String?) {
+                if (destroyed || this@IsolatedWebSession.webView !== view) return
                 receivedTitle?.takeIf { it.isNotBlank() && it != "about:blank" }?.let { this@IsolatedWebSession.title = it }
             }
 
@@ -343,6 +544,48 @@ class IsolatedWebSession(private val context: Context, private val darkMode: Boo
             }
 
             override fun onCreateWindow(view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: android.os.Message?): Boolean = false
+
+            override fun onJsAlert(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
+                result?.cancel()
+                return true
+            }
+
+            override fun onJsConfirm(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
+                result?.cancel()
+                return true
+            }
+
+            override fun onJsPrompt(
+                view: WebView?,
+                url: String?,
+                message: String?,
+                defaultValue: String?,
+                result: JsPromptResult?
+            ): Boolean {
+                result?.cancel()
+                return true
+            }
+
+            override fun onJsBeforeUnload(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
+                result?.confirm()
+                return true
+            }
+
+            override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                if (destroyed || this@IsolatedWebSession.webView !== this@apply || view == null) {
+                    callback?.onCustomViewHidden()
+                    return
+                }
+                exitFullscreenCustomView()
+                customViewCallback = callback
+                fullscreenCustomView = view
+            }
+
+            override fun onHideCustomView() {
+                if (destroyed || this@IsolatedWebSession.webView !== this@apply) return
+                customViewCallback = null
+                fullscreenCustomView = null
+            }
         }
     }
 
@@ -354,6 +597,9 @@ class IsolatedWebSession(private val context: Context, private val darkMode: Boo
     companion object {
         const val MIN_ZOOM = 50
         const val MAX_ZOOM = 250
+        private const val MAX_LINK_URL_LENGTH = 4096
+        private const val USER_GESTURE_WINDOW_MS = 1500L
+        private const val STORAGE_WIPE_TIMEOUT_MS = 500L
 
         fun desktopUserAgent(mobile: String): String {
             if (mobile.isBlank()) return mobile

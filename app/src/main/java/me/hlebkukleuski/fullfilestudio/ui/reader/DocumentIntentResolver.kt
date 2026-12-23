@@ -70,10 +70,17 @@ class DocumentIntentResolver(private val appContext: Context) {
     }
 
     fun validateUriSecurity(uri: Uri) {
-        if (uri.scheme.equals("content", ignoreCase = true) &&
-            uri.authority.equals("${appContext.packageName}.fileprovider", ignoreCase = true)
-        ) {
-            throw SecurityException("Access to internal FileProvider URI is not permitted.")
+        if (uri.scheme.equals("content", ignoreCase = true)) {
+            val rawAuthority = uri.authority.orEmpty().trim()
+            val normalizedAuthority = rawAuthority.substringAfterLast('@').lowercase(Locale.ROOT)
+            val pkg = appContext.packageName.lowercase(Locale.ROOT)
+            if (normalizedAuthority == pkg ||
+                normalizedAuthority == "$pkg.fileprovider" ||
+                normalizedAuthority == "$pkg.clipboard" ||
+                normalizedAuthority.startsWith("$pkg.")
+            ) {
+                throw SecurityException("Access to internal application ContentProvider URI is not permitted.")
+            }
         }
 
         if (uri.scheme.equals("file", ignoreCase = true) && !uri.path.isNullOrEmpty()) {
@@ -96,13 +103,20 @@ class DocumentIntentResolver(private val appContext: Context) {
             }
         } catch (sec: SecurityException) {
             throw sec
-        } catch (_: Throwable) {
+        } catch (_: UnsupportedOperationException) {
+            // Host JVM unit-test shadow where fstat is not implemented
+        } catch (e: Throwable) {
+            throw SecurityException("Unable to verify opened file descriptor attributes.", e)
         }
 
+        val procFdDirExists = try { File("/proc/self/fd").isDirectory } catch (_: Throwable) { false }
         val resolvedFdTarget = try {
             val rawFd = pfd.fd
             if (rawFd >= 0) Os.readlink("/proc/self/fd/$rawFd") else null
-        } catch (_: Throwable) {
+        } catch (e: Throwable) {
+            if (procFdDirExists) {
+                throw SecurityException("Unable to verify opened descriptor target path.", e)
+            }
             null
         }
         if (!resolvedFdTarget.isNullOrEmpty() && resolvedFdTarget.startsWith("/")) {
@@ -258,17 +272,81 @@ class DocumentIntentResolver(private val appContext: Context) {
         return (uri.lastPathSegment ?: uri.path ?: "").substringAfterLast('/').trim()
     }
 
-    fun findPersistedTreeCompanionPfd(baseFileName: String, missingResourceName: String): ParcelFileDescriptor? {
+    /**
+     * Auto-resolves a companion resource from previously persisted SAF trees ONLY when the opened
+     * [sourceUri] itself resides inside that exact SAF tree (same provider authority and matching
+     * document location), preventing an untrusted file opened from another folder or app from
+     * pulling unrelated private files out of previously granted SAF directories.
+     */
+    fun findPersistedTreeCompanionPfd(
+        sourceUri: Uri,
+        baseFileName: String,
+        missingResourceName: String
+    ): ParcelFileDescriptor? {
+        if (!sourceUri.scheme.equals("content", ignoreCase = true)) return null
+        val sourceAuthority = sourceUri.authority?.substringAfterLast('@') ?: return null
+        val sourceDocId = try {
+            if (DocumentsContract.isDocumentUri(appContext, sourceUri)) {
+                DocumentsContract.getDocumentId(sourceUri)
+            } else {
+                null
+            }
+        } catch (_: Throwable) {
+            null
+        } ?: return null
+        if (baseFileName.isBlank()) return null
+
         val perms = try {
             appContext.contentResolver.persistedUriPermissions.filter { it.isReadPermission }
         } catch (_: Throwable) {
             emptyList()
         }
         for (perm in perms) {
-            val found = resolveTreeCompanionPfd(perm.uri, baseFileName, missingResourceName)
+            val treeUri = perm.uri
+            if (!DocumentsContract.isTreeUri(treeUri)) continue
+            if (!treeUri.authority?.substringAfterLast('@').equals(sourceAuthority, ignoreCase = true)) continue
+            val rootDocId = try { DocumentsContract.getTreeDocumentId(treeUri) } catch (_: Throwable) { null } ?: continue
+            // Ensure sourceDocId belongs to this persisted tree before searching companions inside it
+            val belongsToTree = sourceDocId == rootDocId ||
+                sourceDocId.startsWith("$rootDocId/") ||
+                (rootDocId.endsWith(":") && sourceDocId.startsWith(rootDocId))
+            if (!belongsToTree) continue
+            val parentDirDocId = sourceDocId.substringBeforeLast('/', rootDocId).ifEmpty { rootDocId }
+            val found = resolveTreeCompanionInParent(treeUri, parentDirDocId, baseFileName, missingResourceName)
             if (found != null) return found
         }
         return null
+    }
+
+    private fun resolveTreeCompanionInParent(
+        treeUri: Uri,
+        parentDocId: String,
+        baseFileName: String,
+        missingResourceName: String
+    ): ParcelFileDescriptor? {
+        val normalizedMissing = missingResourceName.trim().replace('\\', '/')
+        if (normalizedMissing.split('/').any { it == ".." }) return null
+        val targetNames = buildCompanionCandidateNames(baseFileName, normalizedMissing)
+        if (targetNames.isEmpty()) return null
+        val relativeSegments = normalizedMissing.trimStart('/').split('/').filter { it.isNotEmpty() && it != "." }
+        val matchDocId = findDocumentIdInTree(
+            treeUri = treeUri,
+            parentDocId = parentDocId,
+            relativeSegments = relativeSegments,
+            candidateExactNames = targetNames,
+            maxDepth = relativeSegments.size.coerceIn(0, 2)
+        ) ?: return null
+        val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, matchDocId)
+        return try {
+            openSeekableDescriptor(
+                uri = docUri,
+                virtualDupProvider = { null },
+                bufferingErrorPrefix = "",
+                onBufferingProgress = {}
+            )
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     fun resolveTreeCompanionPfd(
@@ -277,7 +355,9 @@ class DocumentIntentResolver(private val appContext: Context) {
         missingResourceName: String
     ): ParcelFileDescriptor? {
         if (!DocumentsContract.isTreeUri(treeUri)) return null
-        val targetNames = buildCompanionCandidateNames(baseFileName, missingResourceName)
+        val normalizedMissing = missingResourceName.trim().replace('\\', '/')
+        if (normalizedMissing.split('/').any { it == ".." }) return null
+        val targetNames = buildCompanionCandidateNames(baseFileName, normalizedMissing)
         if (targetNames.isEmpty()) return null
         val rootDocId = try {
             DocumentsContract.getTreeDocumentId(treeUri)
@@ -288,7 +368,7 @@ class DocumentIntentResolver(private val appContext: Context) {
         val matchDocId = findDocumentIdInTree(
             treeUri = treeUri,
             parentDocId = rootDocId,
-            relativeSegments = missingResourceName.replace('\\', '/').trimStart('/').split('/').filter { it.isNotEmpty() && it != "." && it != ".." },
+            relativeSegments = normalizedMissing.trimStart('/').split('/').filter { it.isNotEmpty() && it != "." },
             candidateExactNames = targetNames,
             maxDepth = 3
         ) ?: return null
@@ -589,17 +669,18 @@ class DocumentIntentResolver(private val appContext: Context) {
 
         fun extractIncomingIntentUri(intent: Intent?): Uri? {
             if (intent == null) return null
-            intent.data?.let { return it }
-            val clip = intent.clipData
-            if (clip != null && clip.itemCount > 0) {
-                clip.getItemAt(0)?.uri?.let { return it }
-            }
-            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
-            } else {
-                @Suppress("DEPRECATION")
-                intent.getParcelableExtra(Intent.EXTRA_STREAM) as? Uri
-            }
+            val candidate = intent.data
+                ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
+                ?: if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM) as? Uri
+                }
+            if (candidate == null) return null
+            val scheme = candidate.scheme?.lowercase(Locale.ROOT) ?: return null
+            // External Intents may ONLY open `content://` or `file://` documents — never internal `virtual://`
+            return if (scheme == "content" || scheme == "file") candidate else null
         }
 
         fun clearConsumedIntentPayload(intent: Intent?) {

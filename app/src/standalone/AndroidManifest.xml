@@ -28,7 +28,7 @@
             android:process=":browser"
             android:theme="@style/Theme.FullFileStudio"
             android:windowSoftInputMode="adjustResize"
-            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|uiMode|locale|layoutDirection" />
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|uiMode|locale|layoutDirection|fontScale|density" />
 
         <provider
             android:name="androidx.core.content.FileProvider"

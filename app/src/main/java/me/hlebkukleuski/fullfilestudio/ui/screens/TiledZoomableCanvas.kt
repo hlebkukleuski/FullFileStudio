@@ -29,7 +29,13 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalActivity
+import android.content.pm.ActivityInfo
+import androidx.compose.runtime.DisposableEffect
 import androidx.activity.compose.PredictiveBackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import me.hlebkukleuski.fullfilestudio.browser.HtmlSandboxActivity
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.VectorConverter
@@ -45,7 +51,6 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.magnifier
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -84,6 +89,8 @@ import kotlinx.coroutines.withContext
 import me.hlebkukleuski.fullfilestudio.core.document.mesh.MeshScene
 import me.hlebkukleuski.fullfilestudio.core.engine.DocumentSession
 import me.hlebkukleuski.fullfilestudio.data.settings.AppLanguage
+import me.hlebkukleuski.fullfilestudio.data.settings.AppThemeMode
+import me.hlebkukleuski.fullfilestudio.ui.theme.LocalAppSettingsManager
 import me.hlebkukleuski.fullfilestudio.ocr.PaddleOcrManager
 import me.hlebkukleuski.fullfilestudio.ui.i18n.stringsForLanguage
 import me.hlebkukleuski.fullfilestudio.ui.reader.PersistedViewerState
@@ -103,14 +110,24 @@ import me.hlebkukleuski.fullfilestudio.ui.viewer.OfflineHtmlViewer
 import me.hlebkukleuski.fullfilestudio.ui.viewer.PresentationFloatingControlRail
 import me.hlebkukleuski.fullfilestudio.ui.viewer.PresentationFloatingSearchBar
 import me.hlebkukleuski.fullfilestudio.ui.viewer.REFLOW_IMAGE_MARKER_REGEX
-import me.hlebkukleuski.fullfilestudio.ui.viewer.RecognizedCharUi
-import me.hlebkukleuski.fullfilestudio.ui.viewer.RecognizedLineUi
 import me.hlebkukleuski.fullfilestudio.ui.viewer.computeDocumentPageBoundsOnBuffer
-import me.hlebkukleuski.fullfilestudio.ui.viewer.normalizeRectToPage
+import me.hlebkukleuski.fullfilestudio.ui.viewer.mapOcrPayloadToUi
 import me.hlebkukleuski.fullfilestudio.ui.viewer.ReflowDocumentViewport
 import me.hlebkukleuski.fullfilestudio.ui.viewer.SpeakerNotesDialog
+import me.hlebkukleuski.fullfilestudio.ui.viewer.SpreadsheetColumnFilterDialog
 import me.hlebkukleuski.fullfilestudio.ui.viewer.SpreadsheetDockedCopyBar
+import me.hlebkukleuski.fullfilestudio.ui.viewer.SpreadsheetFilterColumnUi
+import me.hlebkukleuski.fullfilestudio.ui.viewer.SpreadsheetFilterStateUi
+import me.hlebkukleuski.fullfilestudio.ui.viewer.SpreadsheetFilterStatusBar
 import me.hlebkukleuski.fullfilestudio.ui.viewer.SpreadsheetSheetTabsRow
+import me.hlebkukleuski.fullfilestudio.ui.viewer.buildClearAllFiltersCommand
+import me.hlebkukleuski.fullfilestudio.ui.viewer.buildClearColumnFilterCommand
+import me.hlebkukleuski.fullfilestudio.ui.viewer.buildSetColumnCustomFilterCommand
+import me.hlebkukleuski.fullfilestudio.ui.viewer.buildSetColumnFilterCommand
+import me.hlebkukleuski.fullfilestudio.ui.viewer.buildSortColumnCommand
+import me.hlebkukleuski.fullfilestudio.ui.viewer.buildToggleAutoFilterCommand
+import me.hlebkukleuski.fullfilestudio.ui.viewer.parseSheetFilterColumnValuesJson
+import me.hlebkukleuski.fullfilestudio.ui.viewer.parseSheetFilterStateJson
 import me.hlebkukleuski.fullfilestudio.ui.viewer.TableRowLayoutMeta
 import me.hlebkukleuski.fullfilestudio.ui.viewer.ViewerBottomControlBar
 import me.hlebkukleuski.fullfilestudio.ui.viewer.ViewerCanvasController
@@ -152,6 +169,7 @@ fun TiledZoomableCanvas(
     onAttachCompanionFolder: (() -> Unit)? = null,
     onCopyFileRequest: (suspend () -> Boolean)? = null,
     onCopyLargeTextRequest: suspend (String) -> Boolean = { false },
+    documentTitleProvider: () -> String = { "" },
     isExternalDrawerOpen: Boolean = false
 ) {
     if (session == null) return
@@ -162,6 +180,7 @@ fun TiledZoomableCanvas(
             session = mediaPlaybackSession,
             onOpenFileRequest = onOpenFileRequest,
             onOpenSettingsRequest = onOpenSettingsRequest,
+            onNavigateBack = onNavigateBack,
             onCopyFileRequest = onCopyFileRequest,
             modifier = modifier
         )
@@ -170,6 +189,7 @@ fun TiledZoomableCanvas(
 
     val palette = LocalAppPalette.current
     val strings = LocalAppStrings.current
+    val settingsManager = LocalAppSettingsManager.current
     val currentLang = remember(strings) {
         AppLanguage.entries.firstOrNull { strings == stringsForLanguage(it) } ?: AppLanguage.EN
     }
@@ -342,29 +362,117 @@ fun TiledZoomableCanvas(
 
     var direct3dScene by remember(session) { mutableStateOf<MeshScene?>(null) }
     var direct3dUnavailable by remember(session) { mutableStateOf(false) }
-    LaunchedEffect(session, flags.is3D, frame.stateChangeTrigger, frame.isInitialMetaLoaded) {
+
+    var sheetFilterState by remember(session) { mutableStateOf<SpreadsheetFilterStateUi?>(null) }
+    var activeSheetFilterColumn by remember(session) { mutableStateOf<SpreadsheetFilterColumnUi?>(null) }
+    LaunchedEffect(session, flags.isSpreadsheet, transform.activeSheetIndex, frame.stateChangeTrigger, frame.isInitialMetaLoaded) {
+        if (!flags.isSpreadsheet || !frame.isInitialMetaLoaded) {
+            sheetFilterState = null
+            activeSheetFilterColumn = null
+            return@LaunchedEffect
+        }
+        val expectedSheet = transform.activeSheetIndex
+        val parsed = withContext(Dispatchers.IO) {
+            val activeNow = try { session.getActiveSheetIndex() } catch (_: Exception) { expectedSheet }
+            if (activeNow != expectedSheet) return@withContext null
+            try { parseSheetFilterStateJson(session.getSheetFilterStateJson()) } catch (_: Exception) { null }
+        }
+        if (parsed != null && controller.transform.activeSheetIndex == expectedSheet) {
+            sheetFilterState = parsed
+        }
+    }
+
+    fun openSpreadsheetFilterColumn(col: Int) {
+        coroutineScope.launch(Dispatchers.IO) {
+            val colUi = try {
+                parseSheetFilterColumnValuesJson(session.getSheetFilterColumnValuesJson(col))
+            } catch (_: Exception) {
+                null
+            }
+            withContext(Dispatchers.Main) {
+                if (colUi != null) {
+                    activeSheetFilterColumn = colUi
+                }
+            }
+        }
+    }
+
+    fun executeSpreadsheetFilterCommand(commandJson: String, closeDialog: Boolean = true) {
+        coroutineScope.launch(Dispatchers.IO) {
+            val changed = try { session.applySheetFilterCommand(commandJson) } catch (_: Exception) { false }
+            val refreshed = try { parseSheetFilterStateJson(session.getSheetFilterStateJson()) } catch (_: Exception) { null }
+            withContext(Dispatchers.Main) {
+                if (closeDialog) activeSheetFilterColumn = null
+                if (refreshed != null) sheetFilterState = refreshed
+                if (changed) {
+                    clearAllSelections()
+                    clearActiveSearchHighlight()
+                    controller.replaceSearchJob(null)
+                    controller.updateSearch {
+                        it.copy(
+                            lastExecutedQuery = "",
+                            hasExecuted = false,
+                            isSearching = false,
+                            results = emptyList(),
+                            selectedMatchIndex = -1,
+                            isDropdownExpanded = false
+                        )
+                    }
+                    controller.updateTransform { it.copy(offset = Offset(it.offset.x, 0f)) }
+                    controller.updateFrame { it.copy(stateChangeTrigger = it.stateChangeTrigger + 1) }
+                }
+            }
+        }
+    }
+    LaunchedEffect(session, flags.is3D, frame.stateChangeTrigger, frame.isInitialMetaLoaded, direct3dUnavailable) {
         if (!flags.is3D || !frame.isInitialMetaLoaded) {
             direct3dScene = null
             return@LaunchedEffect
         }
         val proxy = session as? ProxyDocumentSession
-        if (proxy != null && !direct3dUnavailable) {
-            val loaded = withContext(Dispatchers.Default) { proxy.getHostMeshScene() }
-            val animDur = withContext(Dispatchers.Default) { session.getAnimationDuration() }
-            val clipList = withContext(Dispatchers.Default) { session.getAnimationClips() }
-            direct3dScene = loaded?.takeIf { it.vertexCount > 0 }
-            if (loaded != null && loaded.vertexCount > 0) {
-                controller.updateOrbit3d { orb ->
-                    orb.copy(
-                        animClips = clipList,
-                        animDuration = animDur,
-                        animPlaying = if (animDur <= 0f) false else orb.animPlaying,
-                        animTime = if (animDur <= 0f) -1f else orb.animTime
-                    )
-                }
+        val directSource = session as? me.hlebkukleuski.fullfilestudio.core.document.mesh.MeshSceneSource
+        val loaded = if ((proxy != null || directSource != null) && !direct3dUnavailable) {
+            withContext(Dispatchers.Default) {
+                proxy?.getHostMeshScene() ?: directSource?.exportMeshScene()
             }
         } else {
-            direct3dScene = null
+            null
+        }
+        val animDur = withContext(Dispatchers.Default) { session.getAnimationDuration() }
+        val clipList = withContext(Dispatchers.Default) { session.getAnimationClips() }
+        direct3dScene = loaded?.takeIf { it.vertexCount > 0 }
+        val flatDefault: Boolean
+        val supportsColor: Boolean
+        if (loaded != null && loaded.vertexCount > 0) {
+            flatDefault = loaded.isFlat2dDefault
+            supportsColor = loaded.supportsModelColorOverride
+        } else {
+            val caps = withContext(Dispatchers.IO) {
+                try { session.get3dSceneCapabilities() } catch (_: Throwable) { 0 }
+            }
+            flatDefault = (caps and 1) != 0
+            supportsColor = (caps and 2) != 0
+        }
+        controller.updateOrbit3d { orb ->
+            val shouldAutoInit = !orb.hasInitializedSceneMode
+            val effective2d = when {
+                orb.hasExplicitModeToggle -> orb.is2dMode
+                shouldAutoInit -> flatDefault
+                else -> orb.is2dMode
+            }
+            orb.copy(
+                default2dMode = flatDefault,
+                supportsModelColor = supportsColor,
+                modelColorOverride = if (supportsColor) orb.modelColorOverride else 0,
+                is2dMode = effective2d,
+                hasInitializedSceneMode = true,
+                yaw = if (shouldAutoInit && !orb.hasExplicitModeToggle && flatDefault) 0f else orb.yaw,
+                pitch = if (shouldAutoInit && !orb.hasExplicitModeToggle && flatDefault) 0f else orb.pitch,
+                animClips = clipList,
+                animDuration = animDur,
+                animPlaying = if (animDur <= 0f) false else orb.animPlaying,
+                animTime = if (animDur <= 0f) -1f else orb.animTime
+            )
         }
     }
     val useDirectZeroCopy3d = flags.is3D && !direct3dUnavailable && direct3dScene != null
@@ -389,22 +497,48 @@ fun TiledZoomableCanvas(
     LaunchedEffect(Unit) { PaddleOcrManager.initialize(appContext) }
 
     val hasUiStateToDismiss = transform.isHtmlBrowserMode || search.isVisible ||
-        slide.showSpeakerNotesDialog || selection.hasActiveTextSelection || transform.scale > 1.05f
+        slide.showSpeakerNotesDialog || selection.hasActiveTextSelection || transform.scale > 1.05f ||
+        (flags.is3D && (abs(orbit3d.panX) > 0.05f || abs(orbit3d.panY) > 0.05f))
 
     BackHandler(enabled = !isExternalDrawerOpen && hasUiStateToDismiss) {
         when {
-            transform.isHtmlBrowserMode -> controller.updateTransform { it.copy(isHtmlBrowserMode = false) }
             selection.hasActiveTextSelection -> clearAllSelections()
             search.isVisible -> {
                 controller.updateSearch { it.copy(isVisible = false, query = "", isDropdownExpanded = false) }
+                controller.replaceSearchJob(null)
                 clearActiveSearchHighlight()
+                htmlController.clearMatches()
+                focusManager.clearFocus()
             }
+            transform.isHtmlBrowserMode -> controller.updateTransform { it.copy(isHtmlBrowserMode = false) }
             slide.showSpeakerNotesDialog -> controller.updateSlide { it.copy(showSpeakerNotesDialog = false) }
+            flags.is3D && (transform.scale > 1.05f || abs(orbit3d.panX) > 0.05f || abs(orbit3d.panY) > 0.05f) -> {
+                controller.reset3dCamera()
+                controller.updateTransform { it.copy(scale = 1f, offset = Offset.Zero) }
+            }
             transform.scale > 1.05f -> {
                 controller.updateTransform { it.copy(scale = 1f, offset = Offset.Zero) }
                 tileCache.activeTileZoomPermille = 0
             }
         }
+    }
+
+    val hostActivity = LocalActivity.current
+    DisposableEffect(hostActivity, flags.isPresentation) {
+        val act = hostActivity
+        if (act == null || !flags.isPresentation) {
+            onDispose { }
+        } else {
+            val previous = act.requestedOrientation
+            act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            onDispose { act.requestedOrientation = previous }
+        }
+    }
+
+    LaunchedEffect(session) {
+        predictiveBackScale.snapTo(1f)
+        predictiveBackAlpha.snapTo(1f)
+        predictiveBackCornerRadius.snapTo(0f)
     }
 
     PredictiveBackHandler(enabled = !isExternalDrawerOpen && onNavigateBack != null && !hasUiStateToDismiss) { progress ->
@@ -417,11 +551,17 @@ fun TiledZoomableCanvas(
             }
             onNavigateBack?.invoke()
         } catch (_: CancellationException) {
-            predictiveBackScale.animateTo(1f, tween(250, easing = FastOutSlowInEasing))
-            predictiveBackAlpha.animateTo(1f, tween(250, easing = FastOutSlowInEasing))
-            predictiveBackCornerRadius.animateTo(0f, tween(250, easing = FastOutSlowInEasing))
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                predictiveBackScale.animateTo(1f, tween(250, easing = FastOutSlowInEasing))
+                predictiveBackAlpha.animateTo(1f, tween(250, easing = FastOutSlowInEasing))
+                predictiveBackCornerRadius.animateTo(0f, tween(250, easing = FastOutSlowInEasing))
+            }
         } finally {
-            predictiveBackScale.snapTo(1f); predictiveBackAlpha.snapTo(1f); predictiveBackCornerRadius.snapTo(0f)
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                predictiveBackScale.snapTo(1f)
+                predictiveBackAlpha.snapTo(1f)
+                predictiveBackCornerRadius.snapTo(0f)
+            }
         }
     }
 
@@ -471,6 +611,40 @@ fun TiledZoomableCanvas(
         if (!controller.search.isVisible) focusSearchFieldOnOpen = false
         controller.updateSearch { it.copy(isVisible = true, query = q, hasExecuted = false) }
         triggerDocumentSearch()
+    }
+
+    val htmlSandboxLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == HtmlSandboxActivity.RESULT_VIEW_SOURCE) {
+            hasManualHtmlModeToggle = true
+            clearAllSelections()
+            controller.updateTransform { it.copy(isHtmlBrowserMode = false) }
+        }
+    }
+
+    fun openInHtmlJsSandbox() {
+        val htmlPayload = reflow.rawFullText.ifBlank { cleanCurrentPageNativeText }
+        val docTitle = documentTitleProvider().ifBlank { strings.openHtmlJsSandboxButton }
+        val activeThemeMode = settingsManager?.themeMode?.value
+            ?: if (palette.isDark) AppThemeMode.DARK else AppThemeMode.LIGHT
+        val intent = HtmlSandboxActivity.createLaunchIntent(
+            context = appContext,
+            htmlSource = htmlPayload,
+            title = docTitle,
+            initialJavascriptEnabled = true,
+            themeMode = activeThemeMode,
+            language = currentLang
+        )
+        if (intent == null) {
+            Toast.makeText(appContext, strings.errorRenderFailed, Toast.LENGTH_SHORT).show()
+            return
+        }
+        try {
+            htmlSandboxLauncher.launch(intent)
+        } catch (_: Throwable) {
+            Toast.makeText(appContext, strings.errorRenderFailed, Toast.LENGTH_SHORT).show()
+        }
     }
 
     fun copyActiveSelection(fullPageTextForReflow: String) {
@@ -530,6 +704,7 @@ fun TiledZoomableCanvas(
         val snapReflow = useReflowLayout
         val snapReflowText = fullReflowText
         val snapPages = controller.transform.totalPages
+        val snapActiveSheet = if (flags.isSpreadsheet) controller.transform.activeSheetIndex else -1
         val allowOcr = !flags.isHexSession && !flags.isSpreadsheet && !flags.is3D && !snapReflow
         copyAllJob = coroutineScope.launch {
             try {
@@ -555,7 +730,8 @@ fun TiledZoomableCanvas(
                         },
                         onProgress = { page, total ->
                             withContext(Dispatchers.Main) { copyAllProgress = page to total }
-                        }
+                        },
+                        spreadsheetSheetIndex = snapActiveSheet
                     )
                 }
                 deliverCopiedText(collected.text, collected.usedOcr)
@@ -570,11 +746,9 @@ fun TiledZoomableCanvas(
         val request = onCopyFileRequest ?: return
         coroutineScope.launch {
             val ok = try { request() } catch (ce: CancellationException) { throw ce } catch (_: Throwable) { false }
-            Toast.makeText(
-                appContext,
-                if (ok) strings.copiedFileMessage else strings.copyFileFailedMessage,
-                Toast.LENGTH_SHORT
-            ).show()
+            if (!ok) {
+                Toast.makeText(appContext, strings.copyFileFailedMessage, Toast.LENGTH_SHORT).show()
+            }
         }
     }
 
@@ -644,6 +818,8 @@ fun TiledZoomableCanvas(
                             if (liveBmp != null && !liveBmp.isRecycled) {
                                 val bmpCopy = try { liveBmp.copy(Bitmap.Config.ARGB_8888, false) } catch (_: Throwable) { null }
                                 if (bmpCopy != null) {
+                                    val bmpCopyW = bmpCopy.width.toFloat()
+                                    val bmpCopyH = bmpCopy.height.toFloat()
                                     val snapPage = fr.renderedPage
                                     val snapZ = fr.renderedZoomPermille
                                     val snapTX = fr.renderedTileX
@@ -668,10 +844,9 @@ fun TiledZoomableCanvas(
                                         }
                                         if (payload.chars.isNotEmpty() && controller.frame.renderedPage == snapPage) {
                                             val pageBounds = computeDocumentPageBoundsOnBuffer(
-                                                bmpCopy.width.toFloat(), bmpCopy.height.toFloat(), snapDocW, snapDocH, snapZ, snapTX, snapTY, false
+                                                bmpCopyW, bmpCopyH, snapDocW, snapDocH, snapZ, snapTX, snapTY, false
                                             )
-                                            val lList = payload.lines.map { RecognizedLineUi(it.text, it.rect, normalizeRectToPage(android.graphics.RectF(it.rect), pageBounds)) }
-                                            val cList = payload.chars.map { RecognizedCharUi(it.text, it.lineIndex, android.graphics.RectF(it.rect), normalizeRectToPage(android.graphics.RectF(it.rect), pageBounds)) }
+                                            val (lList, cList) = mapOcrPayloadToUi(payload, pageBounds)
                                             if (controller.selection.selStartChar < 0) {
                                                 controller.updateSelection { it.copy(ocrLines = lList, ocrChars = cList, ocrSourceZoomPermille = snapZ) }
                                             }
@@ -690,9 +865,17 @@ fun TiledZoomableCanvas(
                 onCopyFile = if (onCopyFileRequest != null) ::copyCurrentFile else null,
                 onReset3dCamera = {
                     controller.reset3dCamera()
-                    controller.updateTransform { it.copy(scale = 1f, fontScaleMultiplier = 1f) }
+                    controller.updateTransform { it.copy(scale = 1f, fontScaleMultiplier = 1f, offset = Offset.Zero) }
+                },
+                is3d2dMode = orbit3d.is2dMode,
+                onToggle3dViewMode = { mode2d -> controller.set3dViewMode(mode2d) },
+                supportsModelColor = orbit3d.supportsModelColor,
+                selectedModelColor = orbit3d.modelColorOverride,
+                onSelectModelColor = { color ->
+                    controller.updateOrbit3d { it.copy(modelColorOverride = color) }
                 },
                 onOpenSettingsRequest = onOpenSettingsRequest, onOpenFileRequest = onOpenFileRequest,
+                onNavigateBack = onNavigateBack,
                 stateChangeTrigger = frame.stateChangeTrigger,
                 onResourcesProvided = { controller.updateFrame { it.copy(stateChangeTrigger = it.stateChangeTrigger + 1) } },
                 onAttachCompanionFolder = onAttachCompanionFolder,
@@ -706,12 +889,47 @@ fun TiledZoomableCanvas(
             )
         }
 
+        if (flags.isSpreadsheet) {
+            sheetFilterState?.let { filterUi ->
+                SpreadsheetFilterStatusBar(
+                    state = filterUi,
+                    onToggleAutoFilter = { executeSpreadsheetFilterCommand(buildToggleAutoFilterCommand()) },
+                    onOpenColumnFilter = ::openSpreadsheetFilterColumn,
+                    onClearAllFilters = { executeSpreadsheetFilterCommand(buildClearAllFiltersCommand()) }
+                )
+            }
+        }
+
+        activeSheetFilterColumn?.let { colUi ->
+            SpreadsheetColumnFilterDialog(
+                column = colUi,
+                onDismiss = { activeSheetFilterColumn = null },
+                onSort = { asc ->
+                    executeSpreadsheetFilterCommand(buildSortColumnCommand(colUi.col, asc), closeDialog = true)
+                },
+                onApplyValues = { values, allSelected, excludeMode ->
+                    executeSpreadsheetFilterCommand(
+                        buildSetColumnFilterCommand(colUi.col, values, allSelected, excludeMode),
+                        closeDialog = true
+                    )
+                },
+                onApplyCustomRule = { matchAll, criteria ->
+                    executeSpreadsheetFilterCommand(
+                        buildSetColumnCustomFilterCommand(colUi.col, matchAll, criteria),
+                        closeDialog = true
+                    )
+                },
+                onClearColumn = {
+                    executeSpreadsheetFilterCommand(buildClearColumnFilterCommand(colUi.col), closeDialog = true)
+                }
+            )
+        }
+
         BoxWithConstraints(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
                 .clipToBounds()
-                .systemGestureExclusion()
                 .onGloballyPositioned { viewportRootOffset.value = it.positionInRoot() }
                 .then(magnifierModifier)
         ) {
@@ -796,6 +1014,7 @@ fun TiledZoomableCanvas(
                     controller = htmlController,
                     blockedExternalUrlPrompt = frame.blockedExternalUrlPrompt,
                     onBlockedUrlChanged = { url -> controller.updateFrame { it.copy(blockedExternalUrlPrompt = url) } },
+                    onOpenInJsSandbox = ::openInHtmlJsSandbox,
                     modifier = Modifier.fillMaxSize()
                 )
             } else if (useReflowLayout && pageText.isNotBlank()) {
@@ -824,7 +1043,8 @@ fun TiledZoomableCanvas(
                     onDismissSearchDropdown = { controller.updateSearch { it.copy(isDropdownExpanded = false) } },
                     onCopySelection = ::copyActiveSelection, onNavigateToPage = ::navigateToPageSmoothly,
                     selectionMenu = selectionMenu, rootOffset = { viewportRootOffset.value }, onFindInDocument = ::findInDocument,
-                    paddingHorizPx = paddingHorizPx, paddingVertPx = paddingVertPx
+                    paddingHorizPx = paddingHorizPx, paddingVertPx = paddingVertPx,
+                    preferredLanguageCode = currentLang.code, ocrDispatcher = OCR_BACKGROUND_DISPATCHER
                 )
             } else {
                 val gestureContext = remember(session, flags, controller) {
@@ -847,7 +1067,9 @@ fun TiledZoomableCanvas(
                         onCopySelection = { copyActiveSelection("") },
                         onFindInDocument = ::findInDocument,
                         onTextRecognized = { count -> supportSettings?.onLongTextRecognized(count) },
-                        onNavigateToPage = ::navigateToPageSmoothly
+                        onNavigateToPage = ::navigateToPageSmoothly,
+                        spreadsheetFilterRange = { sheetFilterState?.headerCellRange() },
+                        onSpreadsheetFilterHeaderTap = ::openSpreadsheetFilterColumn
                     )
                 }
                 if (useDirectZeroCopy3d && direct3dScene != null) {
@@ -949,6 +1171,7 @@ fun TiledZoomableCanvas(
                     currentPage = transform.currentPage, totalPages = transform.totalPages, scale = transform.scale, isSearchVisible = search.isVisible,
                     hasSpeakerNotes = currentSlideSpeakerNotes.isNotEmpty(), activeSlideTotalAnimSteps = slide.totalAnimSteps,
                     currentSlideAnimStep = slide.currentAnimStep, onOpenSettingsRequest = onOpenSettingsRequest, onOpenFileRequest = onOpenFileRequest,
+                    onNavigateBack = onNavigateBack,
                     onToggleSearch = {
                         val nextVis = !controller.search.isVisible
                         if (!nextVis) {
@@ -991,11 +1214,14 @@ fun TiledZoomableCanvas(
             SpreadsheetSheetTabsRow(frame.sheetNames, transform.activeSheetIndex) { index ->
                 clearActiveSearchHighlight()
                 clearAllSelections()
-                controller.updateTransform { it.copy(activeSheetIndex = index, offset = Offset.Zero) }
+                activeSheetFilterColumn = null
                 controller.updateFrame { it.copy(sessionError = null) }
                 coroutineScope.launch(Dispatchers.IO) {
                     try { session.setActiveSheetIndex(index) } catch (_: Exception) {}
+                    val refreshedFilter = try { parseSheetFilterStateJson(session.getSheetFilterStateJson()) } catch (_: Exception) { null }
                     withContext(Dispatchers.Main) {
+                        sheetFilterState = refreshedFilter
+                        controller.updateTransform { it.copy(activeSheetIndex = index, offset = Offset.Zero) }
                         controller.updateFrame { it.copy(stateChangeTrigger = it.stateChangeTrigger + 1) }
                     }
                 }
@@ -1029,6 +1255,11 @@ fun TiledZoomableCanvas(
                     controller.updateSearch { it.copy(isDropdownExpanded = false) }
                     controller.updateTransform { it.copy(isHtmlBrowserMode = !it.isHtmlBrowserMode) }
                 },
+                onOpenHtmlJsSandbox = if (flags.isHtmlSession && !session.isCopyRestricted) {
+                    ::openInHtmlJsSandbox
+                } else {
+                    null
+                },
                 onZoomIn = {
                     val tr = controller.transform
                     if (flags.isHtmlSession && tr.isHtmlBrowserMode && !session.isCopyRestricted) {
@@ -1053,6 +1284,9 @@ fun TiledZoomableCanvas(
                     val tr = controller.transform
                     if (flags.isHtmlSession && tr.isHtmlBrowserMode && !session.isCopyRestricted) {
                         controller.updateTransform { it.copy(htmlBrowserZoomPercent = 100) }
+                    } else if (flags.is3D) {
+                        controller.reset3dCamera()
+                        controller.updateTransform { it.copy(scale = 1f, fontScaleMultiplier = 1f, offset = Offset.Zero) }
                     } else {
                         controller.updateTransform { it.copy(scale = 1f, fontScaleMultiplier = 1f, offset = Offset.Zero) }
                         tileCache.activeTileZoomPermille = 0

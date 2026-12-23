@@ -197,10 +197,12 @@ internal class DocxReader(
             val xpp = XmlSecurity.openSecurePullParser(bytes, namespaceAware = true)
             val stack = ArrayList<Node>()
             var root: Node? = null
+            var nodeCount = 0
             var ev = xpp.eventType
             while (ev != XmlPullParser.END_DOCUMENT) {
                 when (ev) {
                     XmlPullParser.START_TAG -> {
+                        if (stack.size >= MAX_XML_DEPTH || ++nodeCount > MAX_XML_NODES) return null
                         val attrCount = xpp.attributeCount
                         val attrs = if (attrCount > 0) {
                             val m = HashMap<String, String>(attrCount * 2)
@@ -222,7 +224,9 @@ internal class DocxReader(
                             val t = xpp.text
                             if (t != null && t.isNotEmpty()) {
                                 val top = stack.last()
-                                top.text = if (top.text.isEmpty()) t else top.text + t
+                                if (top.text.length + t.length <= MAX_XML_NODE_TEXT_CHARS) {
+                                    top.text = if (top.text.isEmpty()) t else top.text + t
+                                }
                             }
                         }
                     }
@@ -424,7 +428,8 @@ internal class DocxReader(
             val author = c.attr("author")?.trim() ?: ""
             val initials = c.attr("initials")?.trim() ?: ""
             val sb = StringBuilder()
-            fun collectText(node: Node) {
+            fun collectText(node: Node, depth: Int) {
+                if (depth > MAX_XML_DEPTH) return
                 for (ch in node.children) {
                     when (ch.name) {
                         "t" -> sb.append(ch.text)
@@ -432,14 +437,14 @@ internal class DocxReader(
                         "br", "cr" -> sb.append('\n')
                         "p" -> {
                             if (sb.isNotEmpty() && sb.last() != '\n') sb.append('\n')
-                            collectText(ch)
+                            collectText(ch, depth + 1)
                         }
                         "del" -> {}
-                        else -> collectText(ch)
+                        else -> collectText(ch, depth + 1)
                     }
                 }
             }
-            collectText(c)
+            collectText(c, 0)
             commentMap[id] = comments.size
             comments.add(WComment(author, initials, sb.toString().trim()))
         }
@@ -2098,6 +2103,10 @@ internal class DocxReader(
             }
             return out
         }
+
+        private const val MAX_XML_DEPTH = 128
+        private const val MAX_XML_NODES = 250_000
+        private const val MAX_XML_NODE_TEXT_CHARS = 2_000_000
 
         private val SYMBOL_MAP: Map<Int, Char> = run {
             val m = HashMap<Int, Char>()

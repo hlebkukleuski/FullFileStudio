@@ -31,30 +31,72 @@ object MeshCamera {
     fun compute(
         width: Int, height: Int, yawDeg: Float, pitchDeg: Float, scale: Float, isYUp: Boolean,
         minX: Float, maxX: Float, minY: Float, maxY: Float, minZ: Float, maxZ: Float,
-        mv: FloatArray, mvp: FloatArray
+        mv: FloatArray, mvp: FloatArray,
+        panX: Float = 0f,
+        panY: Float = 0f,
+        ortho: Boolean = false,
+        flipY: Boolean = false,
+        isFlat2dPlanOverride: Boolean? = null
     ) {
         val projection = FloatArray(16)
         val view = FloatArray(16)
         val model = FloatArray(16)
-        val rangeX = (maxX - minX).let { if (it.isFinite() && it > 0f) it else 1f }
-        val rangeY = (maxY - minY).let { if (it.isFinite() && it > 0f) it else 1f }
-        val rangeZ = (maxZ - minZ).let { if (it.isFinite() && it > 0f) it else 1f }
-        val maxDim = maxOf(rangeX, rangeY, rangeZ).coerceAtLeast(1e-3f)
+        val rawRangeX = (maxX - minX).let { if (it.isFinite() && it >= 0f) it else 0f }
+        val rawRangeY = (maxY - minY).let { if (it.isFinite() && it >= 0f) it else 0f }
+        val rawRangeZ = (maxZ - minZ).let { if (it.isFinite() && it >= 0f) it else 0f }
+        val isFlat2dPlan = isFlat2dPlanOverride ?: (maxOf(rawRangeX, rawRangeY) > 0f && rawRangeZ < maxOf(rawRangeX, rawRangeY) * 0.005f)
+        val rangeX = if (rawRangeX > 0f) rawRangeX else 1f
+        val rangeY = if (rawRangeY > 0f) rawRangeY else 1f
+        val rangeZ = if (rawRangeZ > 0f) rawRangeZ else 1f
+        val maxDim = maxOf(rangeX, rangeY, if (isFlat2dPlan) rawRangeZ else rangeZ).coerceAtLeast(1e-3f)
         val aspect = width.toFloat() / height.toFloat().coerceAtLeast(1f)
-        val radius = (0.5f * sqrt(rangeX * rangeX + rangeY * rangeY + rangeZ * rangeZ)).coerceAtLeast(maxDim * 0.5f)
-        val halfFovY = Math.toRadians(22.5).toFloat()
-        val halfFov = minOf(halfFovY, kotlin.math.atan(kotlin.math.tan(halfFovY) * aspect))
-        val fitDist = maxOf(radius / kotlin.math.sin(halfFov) * 1.05f, maxDim * 2.25f)
-        val eyeDist = fitDist / scale.coerceAtLeast(0.05f)
-        val nearPlane = (maxDim * 0.01f).coerceAtLeast(0.001f)
-        val farPlane = (eyeDist + maxDim * 12f).coerceAtLeast(100f)
-        Matrix.perspectiveM(projection, 0, 45f, aspect, nearPlane, farPlane)
-        Matrix.scaleM(projection, 0, 1f, -1f, 1f)
-        val cx = if (minX.isFinite()) minX + rangeX / 2f else 0f
-        val cy = if (minY.isFinite()) minY + rangeY / 2f else 0f
-        val cz = if (minZ.isFinite()) minZ + rangeZ / 2f else 0f
+        val radius = (0.5f * sqrt(
+            rawRangeX * rawRangeX + rawRangeY * rawRangeY + rawRangeZ * rawRangeZ
+        )).coerceAtLeast(maxDim * 0.5f)
+        val safeScale = scale.coerceAtLeast(0.05f)
+        val eyeDist: Float
+        if (ortho) {
+            val pad = 1.08f
+            val fitHalfH = if (isFlat2dPlan && abs(yawDeg) < 0.01f && abs(pitchDeg) < 0.01f) {
+                maxOf(rangeY * 0.5f * pad, (rangeX * 0.5f * pad) / aspect.coerceAtLeast(1e-3f))
+            } else {
+                maxOf(radius * pad, (radius * pad) / aspect.coerceAtLeast(1e-3f))
+            }.coerceAtLeast(1e-4f)
+            val visHalfH = fitHalfH / safeScale
+            val visHalfW = visHalfH * aspect
+            eyeDist = maxOf(radius * 3f, maxDim * 3f, 2f)
+            val nearPlane = (maxDim * 0.001f).coerceAtLeast(1e-4f)
+            val farPlane = eyeDist + maxOf(radius * 6f, maxDim * 6f, 100f)
+            Matrix.orthoM(projection, 0, -visHalfW, visHalfW, -visHalfH, visHalfH, nearPlane, farPlane)
+        } else {
+            val halfFovY = Math.toRadians(22.5).toFloat()
+            val halfFov = minOf(halfFovY, kotlin.math.atan(kotlin.math.tan(halfFovY) * aspect))
+            val fitDist = maxOf(radius / kotlin.math.sin(halfFov) * 1.05f, maxDim * 2.25f)
+            eyeDist = fitDist / safeScale
+            val nearMin = (maxDim * 0.0005f).coerceAtLeast(1e-4f)
+            val nearMax = (maxDim * 0.05f).coerceAtLeast(nearMin)
+            val nearPlane = (eyeDist * 0.02f).coerceIn(nearMin, nearMax)
+            val farPlane = (eyeDist + maxDim * 12f).coerceAtLeast(100f)
+            Matrix.perspectiveM(projection, 0, 45f, aspect, nearPlane, farPlane)
+        }
+        if (panX != 0f || panY != 0f) {
+            for (col in 0 until 4) {
+                val i = col * 4
+                val wRow = projection[i + 3]
+                projection[i] += panX * wRow
+                projection[i + 1] -= panY * wRow
+            }
+        }
+        if (flipY) {
+            for (col in 0 until 4) {
+                val i = col * 4
+                projection[i + 1] = -projection[i + 1]
+            }
+        }
+        val cx = if (minX.isFinite()) minX + rawRangeX / 2f else 0f
+        val cy = if (minY.isFinite()) minY + rawRangeY / 2f else 0f
+        val cz = if (minZ.isFinite()) minZ + rawRangeZ / 2f else 0f
         Matrix.setLookAtM(view, 0, 0f, 0f, eyeDist, 0f, 0f, 0f, 0f, 1f, 0f)
-        val isFlat2dPlan = rangeZ < maxOf(rangeX, rangeY) * 0.005f
         Matrix.setIdentityM(model, 0)
         Matrix.rotateM(model, 0, -pitchDeg, 1f, 0f, 0f)
         Matrix.rotateM(model, 0, yawDeg, 0f, 1f, 0f)
@@ -118,13 +160,24 @@ class SoftwareMeshRasterizer {
         }
     }
 
-    fun render(scene: MeshScene, bitmap: Bitmap, yawDeg: Float, pitchDeg: Float, zoom: Float, isLight: Boolean, maxTriangles: Int) {
+    fun render(
+        scene: MeshScene,
+        bitmap: Bitmap,
+        yawDeg: Float,
+        pitchDeg: Float,
+        zoom: Float,
+        isLight: Boolean,
+        maxTriangles: Int,
+        panX: Float = 0f,
+        panY: Float = 0f,
+        ortho: Boolean = false,
+        modelColorOverride: Int = 0
+    ) {
         val w = bitmap.width
         val h = bitmap.height
         if (w <= 0 || h <= 0) return
         val bg = if (isLight) Color.rgb(0xF5, 0xF7, 0xFA) else Color.rgb(0x12, 0x12, 0x12)
         val defaultTri = if (isLight) Color.rgb(172, 180, 194) else Color.rgb(208, 214, 224)
-        val defaultWire = if (isLight) Color.rgb(0, 121, 107) else Color.rgb(0, 230, 118)
         val color = FloatArray(w * h * 3)
         val bgR = Color.red(bg) / 255f
         val bgG = Color.green(bg) / 255f
@@ -135,9 +188,13 @@ class SoftwareMeshRasterizer {
         val depth = FloatArray(w * h) { Float.MAX_VALUE }
         val mv = FloatArray(16)
         val mvp = FloatArray(16)
-        MeshCamera.compute(w, h, yawDeg, pitchDeg, zoom, scene.isYUp, scene.minX, scene.maxX, scene.minY, scene.maxY, scene.minZ, scene.maxZ, mv, mvp)
+        MeshCamera.compute(
+            w, h, yawDeg, pitchDeg, zoom, scene.isYUp, scene.minX, scene.maxX, scene.minY, scene.maxY, scene.minZ, scene.maxZ,
+            mv, mvp, panX = panX, panY = panY, ortho = ortho, flipY = false, isFlat2dPlanOverride = scene.isFlat2dPlan
+        )
         val v = scene.vertices
         val polys = min(scene.polygonCount, maxTriangles)
+        val effectiveColorOverride = if (scene.supportsModelColorOverride) modelColorOverride else 0
         val textures = scene.textures.map { tex(it) }
         val translucentList = ArrayList<Int>()
         val lines = ArrayList<Int>()
@@ -148,7 +205,8 @@ class SoftwareMeshRasterizer {
                 lines.add(p)
                 continue
             }
-            if (isTranslucent(scene, p, textures, defaultTri)) translucentList.add(p) else drawTriangle(scene, p, mv, mvp, w, h, color, depth, textures, defaultTri, false)
+            if (isTranslucent(scene, p, textures, defaultTri)) translucentList.add(p)
+            else drawTriangle(scene, p, mv, mvp, w, h, color, depth, textures, defaultTri, false, isLight, effectiveColorOverride)
         }
         val order = translucentList.sortedByDescending { p ->
             var z = 0f
@@ -158,8 +216,8 @@ class SoftwareMeshRasterizer {
             }
             -z
         }
-        for (p in order) drawTriangle(scene, p, mv, mvp, w, h, color, depth, textures, defaultTri, true)
-        for (p in lines) drawLine(scene, p, mvp, w, h, color, depth, defaultWire)
+        for (p in order) drawTriangle(scene, p, mv, mvp, w, h, color, depth, textures, defaultTri, true, isLight, effectiveColorOverride)
+        for (p in lines) drawLine(scene, p, mvp, w, h, color, depth, isLight)
         val out = IntArray(w * h)
         for (i in out.indices) {
             out[i] = Color.rgb(
@@ -219,7 +277,9 @@ class SoftwareMeshRasterizer {
 
     private fun drawTriangle(
         scene: MeshScene, p: Int, mv: FloatArray, mvp: FloatArray, w: Int, h: Int,
-        color: FloatArray, depth: FloatArray, textures: List<Tex?>, defaultTri: Int, blend: Boolean
+        color: FloatArray, depth: FloatArray, textures: List<Tex?>, defaultTri: Int, blend: Boolean,
+        isLight: Boolean = false,
+        modelColorOverride: Int = 0
     ) {
         val v = scene.vertices
         val b = p * 9
@@ -267,8 +327,16 @@ class SoftwareMeshRasterizer {
             }
             val vc = scene.vertexColors?.getOrElse(p * 3 + k) { 0 } ?: 0
             val c = when {
+                modelColorOverride != 0 && tex == null -> {
+                    val orig = when {
+                        vc != 0 -> vc
+                        base != 0 -> base
+                        else -> defaultTri
+                    }
+                    (Color.alpha(orig) shl 24) or (modelColorOverride and 0xFFFFFF)
+                }
                 vc != 0 -> vc
-                base != 0 -> base
+                base != 0 -> if (scene.isCadDrawing && tex == null) MeshColorAdaptation.adaptCadColor(base, isLight) else base
                 tex != null -> Color.WHITE
                 else -> defaultTri
             }
@@ -319,9 +387,9 @@ class SoftwareMeshRasterizer {
     ) {
         if (a.cw <= 0f || b.cw <= 0f || c.cw <= 0f) return
         val ia = 1f / a.cw; val ib = 1f / b.cw; val ic = 1f / c.cw
-        val ax = (a.cx * ia + 1f) * 0.5f * w; val ay = (a.cy * ia + 1f) * 0.5f * h
-        val bx = (b.cx * ib + 1f) * 0.5f * w; val by = (b.cy * ib + 1f) * 0.5f * h
-        val cx = (c.cx * ic + 1f) * 0.5f * w; val cy = (c.cy * ic + 1f) * 0.5f * h
+        val ax = (a.cx * ia + 1f) * 0.5f * w; val ay = (1f - a.cy * ia) * 0.5f * h
+        val bx = (b.cx * ib + 1f) * 0.5f * w; val by = (1f - b.cy * ib) * 0.5f * h
+        val cx = (c.cx * ic + 1f) * 0.5f * w; val cy = (1f - c.cy * ic) * 0.5f * h
         val az = a.cz * ia; val bz = b.cz * ib; val cz = c.cz * ic
         val area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
         if (abs(area) < 1e-9f) return
@@ -413,7 +481,7 @@ class SoftwareMeshRasterizer {
         }
     }
 
-    private fun drawLine(scene: MeshScene, p: Int, mvp: FloatArray, w: Int, h: Int, color: FloatArray, depth: FloatArray, defaultWire: Int) {
+    private fun drawLine(scene: MeshScene, p: Int, mvp: FloatArray, w: Int, h: Int, color: FloatArray, depth: FloatArray, isLight: Boolean) {
         val v = scene.vertices
         val b = p * 9
         val pts = FloatArray(6)
@@ -422,10 +490,10 @@ class SoftwareMeshRasterizer {
             val cw = mvp[3] * x + mvp[7] * y + mvp[11] * z + mvp[15]
             if (cw <= 1e-6f) return
             pts[k * 3] = ((mvp[0] * x + mvp[4] * y + mvp[8] * z + mvp[12]) / cw + 1f) * 0.5f * w
-            pts[k * 3 + 1] = ((mvp[1] * x + mvp[5] * y + mvp[9] * z + mvp[13]) / cw + 1f) * 0.5f * h
+            pts[k * 3 + 1] = (1f - (mvp[1] * x + mvp[5] * y + mvp[9] * z + mvp[13]) / cw) * 0.5f * h
             pts[k * 3 + 2] = (mvp[2] * x + mvp[6] * y + mvp[10] * z + mvp[14]) / cw
         }
-        val c = scene.polyColors.getOrElse(p) { 0 }.let { if (it != 0) it else defaultWire }
+        val c = MeshColorAdaptation.adaptCadColor(scene.polyColors.getOrElse(p) { 0 }, isLight)
         val r = Color.red(c) / 255f
         val g = Color.green(c) / 255f
         val bl = Color.blue(c) / 255f

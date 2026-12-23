@@ -40,6 +40,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import java.util.Locale
 import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -56,6 +57,7 @@ import me.hlebkukleuski.fullfilestudio.core.engine.PackedTileKey
 import me.hlebkukleuski.fullfilestudio.core.engine.SessionRenderOptions
 import me.hlebkukleuski.fullfilestudio.data.settings.AppLanguage
 import me.hlebkukleuski.fullfilestudio.ocr.PaddleOcrManager
+import me.hlebkukleuski.fullfilestudio.ocr.hasNativeBoundsMarkers
 import me.hlebkukleuski.fullfilestudio.ui.reader.PersistedViewerState
 import me.hlebkukleuski.fullfilestudio.ui.reader.ProxyDocumentSession
 
@@ -191,8 +193,15 @@ internal fun ViewerMetadataAndAnimationEffects(
         }
     }
 
-    LaunchedEffect(reflow.rawFullText, transform.fontScaleMultiplier, normalReflowTextColor, accentHeadingColor) {
-        val parsed = if (reflow.rawFullText.isEmpty()) {
+    LaunchedEffect(
+        reflow.rawFullText,
+        transform.fontScaleMultiplier,
+        transform.isHtmlBrowserMode,
+        flags.isHtmlSession,
+        normalReflowTextColor,
+        accentHeadingColor
+    ) {
+        val parsed = if (reflow.rawFullText.isEmpty() || (flags.isHtmlSession && transform.isHtmlBrowserMode)) {
             StructuredReflowDocument(AnnotatedString(""), "", emptyList(), emptyList())
         } else {
             withContext(Dispatchers.Default) {
@@ -239,7 +248,11 @@ internal fun ViewerMetadataAndAnimationEffects(
                         isInitialMetaLoaded = true
                     )
                 }
-                val loadedHasText = loadedReflow.replace(REFLOW_IMAGE_MARKER_REGEX, "").isNotBlank()
+                val loadedHasText = if (flags.isHtmlSession) {
+                    loadedReflow.isNotBlank()
+                } else {
+                    loadedReflow.replace(REFLOW_IMAGE_MARKER_REGEX, "").isNotBlank()
+                }
                 if (flags.isTextReflowCandidate && controller.reflow.rawFullText.isEmpty() && !isHexDetected) {
                     controller.updateReflow { it.copy(rawFullText = loadedReflow) }
                 }
@@ -314,17 +327,19 @@ internal fun ViewerTileAndRegionRenderEffects(
     val latestFallbackError by rememberUpdatedState(errorRenderFallbackMessage)
 
     /* Overview & bounded-table/3D viewport double-buffered renderer */
-    LaunchedEffect(session, frame.isInitialMetaLoaded, shouldRunTileRenderer, frame.activeBufferWidth, frame.activeBufferHeight) {
+    LaunchedEffect(session, frame.isInitialMetaLoaded, shouldRunTileRenderer) {
         if (!frame.isInitialMetaLoaded || !shouldRunTileRenderer) return@LaunchedEffect
-        val bmpW = frame.activeBufferWidth.coerceIn(256, 2560)
-        val bmpH = frame.activeBufferHeight.coerceIn(256, 2560)
-        val doubleBuffers = try {
+        var bmpW = frame.activeBufferWidth.coerceIn(256, 2560)
+        var bmpH = frame.activeBufferHeight.coerceIn(256, 2560)
+        var doubleBuffers = try {
             arrayOf(createBitmap(bmpW, bmpH), createBitmap(bmpW, bmpH))
         } catch (_: Throwable) {
             return@LaunchedEffect
         }
+        val retiredBuffers = ArrayList<android.graphics.Bitmap>(2)
         var bufferIndex = 0
 
+        try {
         snapshotFlow {
             val tr = controller.transform
             val fr = controller.frame
@@ -342,15 +357,19 @@ internal fun ViewerTileAndRegionRenderEffects(
                     page = 0,
                     tileX = 0,
                     tileY = 0,
-                    zoomPermille = (tr.scale * 1000f).toInt().coerceIn(100, 8_000),
+                    zoomPermille = (tr.scale * 1000f).toInt().coerceIn(100, 40_000),
                     is3D = true,
                     isLightTheme = isLight,
                     localeOrdinal = langOrd,
                     yawDeg = orb.yaw,
                     pitchDeg = orb.pitch,
+                    panX = orb.panX,
+                    panY = orb.panY,
+                    isOrtho2d = orb.is2dMode,
+                    modelColorOverride = orb.modelColorOverride,
                     stateTrigger = fr.stateChangeTrigger,
-                    bufferWidth = bmpW,
-                    bufferHeight = bmpH,
+                    bufferWidth = fr.activeBufferWidth.coerceIn(256, 2560),
+                    bufferHeight = fr.activeBufferHeight.coerceIn(256, 2560),
                     animTimeMs = if (orb.animTime < 0f) -1 else (orb.animTime * 1000f).toInt(),
                     animClip = orb.animClip
                 )
@@ -364,8 +383,8 @@ internal fun ViewerTileAndRegionRenderEffects(
                     localeOrdinal = langOrd,
                     illustrationOnlyIndex = activeReflowIllustrationIndex,
                     stateTrigger = fr.stateChangeTrigger,
-                    bufferWidth = bmpW,
-                    bufferHeight = bmpH
+                    bufferWidth = fr.activeBufferWidth.coerceIn(256, 2560),
+                    bufferHeight = fr.activeBufferHeight.coerceIn(256, 2560)
                 )
                 !flags.isTableBoundedLayout -> TileRenderRequest(
                     page = tr.currentPage.coerceIn(0, 0xFFFFF),
@@ -377,8 +396,8 @@ internal fun ViewerTileAndRegionRenderEffects(
                     localeOrdinal = langOrd,
                     slideAnimationStep = slideStep,
                     stateTrigger = fr.stateChangeTrigger,
-                    bufferWidth = bmpW,
-                    bufferHeight = bmpH
+                    bufferWidth = fr.activeBufferWidth.coerceIn(256, 2560),
+                    bufferHeight = fr.activeBufferHeight.coerceIn(256, 2560)
                 )
                 else -> TileRenderRequest(
                     page = tr.currentPage.coerceIn(0, 0xFFFFF),
@@ -389,11 +408,43 @@ internal fun ViewerTileAndRegionRenderEffects(
                     isLightTheme = isLight,
                     localeOrdinal = langOrd,
                     stateTrigger = fr.stateChangeTrigger,
-                    bufferWidth = bmpW,
-                    bufferHeight = bmpH
+                    bufferWidth = fr.activeBufferWidth.coerceIn(256, 2560),
+                    bufferHeight = fr.activeBufferHeight.coerceIn(256, 2560)
                 )
             }
-        }.conflate().collect { req ->
+        }.conflate().collect { firstReq ->
+            var req = firstReq
+            val wantW = controller.frame.activeBufferWidth.coerceIn(256, 2560)
+            val wantH = controller.frame.activeBufferHeight.coerceIn(256, 2560)
+            if (wantW != bmpW || wantH != bmpH) {
+                /* Viewport is animating (docked bars, keyboard, rotation): keep showing the
+                   current bitmap (stretched by the canvas) and reallocate once it settles. */
+                var settledW = wantW
+                var settledH = wantH
+                while (true) {
+                    delay(RESIZE_SETTLE_MS)
+                    val nw = controller.frame.activeBufferWidth.coerceIn(256, 2560)
+                    val nh = controller.frame.activeBufferHeight.coerceIn(256, 2560)
+                    if (nw == settledW && nh == settledH) break
+                    settledW = nw
+                    settledH = nh
+                }
+                if (settledW != bmpW || settledH != bmpH) {
+                    val fresh = try {
+                        arrayOf(createBitmap(settledW, settledH), createBitmap(settledW, settledH))
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    if (fresh != null) {
+                        retiredBuffers.addAll(doubleBuffers)
+                        doubleBuffers = fresh
+                        bufferIndex = 0
+                        bmpW = settledW
+                        bmpH = settledH
+                    }
+                }
+                req = req.copy(bufferWidth = bmpW, bufferHeight = bmpH)
+            }
             val backBmp = doubleBuffers[bufferIndex]
             bufferIndex = 1 - bufferIndex
 
@@ -413,7 +464,11 @@ internal fun ViewerTileAndRegionRenderEffects(
                             zoomPermille = req.zoomPermille,
                             isLightTheme = req.isLightTheme,
                             localeOrdinal = req.localeOrdinal,
-                            bitmap = backBmp
+                            bitmap = backBmp,
+                            panX = req.panX,
+                            panY = req.panY,
+                            isOrtho2d = req.isOrtho2d,
+                            modelColorOverride = req.modelColorOverride
                         )
                     } else {
                         val opts = SessionRenderOptions(
@@ -430,7 +485,7 @@ internal fun ViewerTileAndRegionRenderEffects(
                     val clipList = if (req.is3D) session.getAnimationClips() else emptyList()
                     val w = session.getDocumentWidth()
                     val h = session.getDocumentHeight()
-                    val cw = if (flags.isSpreadsheet) try { session.getColumnWidths().takeIf { it.isNotEmpty() } } catch (_: Exception) { null } else null
+                    val cw = if (flags.isSpreadsheet) try { session.getColumnWidths() } catch (_: Exception) { null } else null
                     val rh = if (flags.isSpreadsheet) try { session.getRowHeights() } catch (_: Exception) { null } else null
                     val pCount = session.pageCount.coerceAtLeast(1)
 
@@ -455,10 +510,15 @@ internal fun ViewerTileAndRegionRenderEffects(
                                 sessionError = latestErr,
                                 cachedDocWidth = if (w > 0f) w else fr.cachedDocWidth,
                                 cachedDocHeight = if (h > 0f) h else fr.cachedDocHeight,
-                                cachedColWidthsPx = if (flags.isSpreadsheet && cw != null) cw else fr.cachedColWidthsPx,
+                                cachedColWidthsPx = if (flags.isSpreadsheet && cw != null) cw.takeIf { it.isNotEmpty() } else fr.cachedColWidthsPx,
                                 cachedRowHeightsPx = if (flags.isSpreadsheet && rh != null) rh.takeIf { it.isNotEmpty() } else fr.cachedRowHeightsPx,
                                 renderVersion = fr.renderVersion + 1
                             )
+                        }
+                        if (retiredBuffers.isNotEmpty() && retiredBuffers.none { it === controller.frame.activeBitmap }) {
+                            withFrameNanos { }
+                            retiredBuffers.forEach { if (!it.isRecycled) it.recycle() }
+                            retiredBuffers.clear()
                         }
                         controller.updateTransform { tr ->
                             val nextOffset = if (flags.isTableBoundedLayout) {
@@ -472,11 +532,22 @@ internal fun ViewerTileAndRegionRenderEffects(
                             )
                         }
                     }
+                } catch (ce: CancellationException) {
+                    throw ce
                 } catch (e: Throwable) {
                     withContext(Dispatchers.Main) {
                         controller.updateFrame { it.copy(sessionError = e.localizedMessage ?: latestFallbackError) }
                     }
                 }
+            }
+        }
+        } finally {
+            val owned = doubleBuffers.toList() + retiredBuffers
+            controller.updateFrame { fr ->
+                if (owned.any { it === fr.activeBitmap }) fr.copy(activeBitmap = null) else fr
+            }
+            for (buf in owned) {
+                if (!buf.isRecycled) buf.recycle()
             }
         }
     }
@@ -545,14 +616,20 @@ internal fun ViewerTileAndRegionRenderEffects(
                         ViewerTileGridCache.TILE_SIZE_PX,
                         ViewerTileGridCache.TILE_SIZE_PX
                     )
-                    bmp.eraseColor(android.graphics.Color.TRANSPARENT)
-                    renderSessionRegionTileTyped(session, opts, tileKey, bufW, bufH, bmp)
-                    bmp
+                    try {
+                        bmp.eraseColor(android.graphics.Color.TRANSPARENT)
+                        renderSessionRegionTileTyped(session, opts, tileKey, bufW, bufH, bmp)
+                        coroutineContext.ensureActive()
+                        bmp
+                    } catch (t: Throwable) {
+                        if (!bmp.isRecycled) bmp.recycle()
+                        throw t
+                    }
                 }
-                if (controller.transform.currentPage == pageIdx) {
+                if (controller.transform.currentPage == pageIdx && coroutineContext.isActive) {
                     tileCache.put(tileKey, renderedTile)
                 } else {
-                    renderedTile.recycle()
+                    if (!renderedTile.isRecycled) renderedTile.recycle()
                     break
                 }
             }
@@ -642,7 +719,7 @@ internal fun ViewerOcrAndHighlightEffects(
 
         /* Fast-path native geometry for instant selection; when Search is active on a page whose cache lacks */
         /* includesRasterOcr, keep selection populated and continue into PaddleOcrManager for hybrid raster stitching. */
-        val hasPdfBoxes = rawCurrentPageNativeTextWithoutNotes.contains("[PDF_BOX:")
+        val hasPdfBoxes = hasNativeBoundsMarkers(rawCurrentPageNativeTextWithoutNotes)
         if (cached == null && snapPage == transform.currentPage && cleanCurrentPageNativeText.isNotEmpty() && !isFontSpecimenOrGrid) {
             val sourceText = if (hasPdfBoxes) {
                 rawCurrentPageNativeTextWithoutNotes
@@ -692,8 +769,7 @@ internal fun ViewerOcrAndHighlightEffects(
                     val snapPageBounds = computeDocumentPageBoundsOnBuffer(
                         isolatedOcrBmp.width.toFloat(), isolatedOcrBmp.height.toFloat(), snapDocW, snapDocH, snapZoomPermille, snapTileX, snapTileY, false
                     )
-                    val lineList = ocrPayload.lines.map { RecognizedLineUi(it.text, it.rect, normalizeRectToPage(RectF(it.rect), snapPageBounds)) }
-                    val charList = ocrPayload.chars.map { RecognizedCharUi(it.text, it.lineIndex, RectF(it.rect), normalizeRectToPage(RectF(it.rect), snapPageBounds)) }
+                    val (lineList, charList) = mapOcrPayloadToUi(ocrPayload, snapPageBounds)
                     val fullOcr = lineList.joinToString(" ") { it.text }
                     withContext(Dispatchers.Main) {
                         if (controller.frame.renderedPage == snapPage) {
@@ -734,3 +810,5 @@ internal fun ViewerOcrAndHighlightEffects(
         }
     }
 }
+
+private const val RESIZE_SETTLE_MS = 120L

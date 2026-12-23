@@ -37,7 +37,11 @@ import me.hlebkukleuski.fullfilestudio.core.engine.DocumentSession
 import me.hlebkukleuski.fullfilestudio.core.engine.UnwrappableDocumentSession
 import me.hlebkukleuski.fullfilestudio.core.engine.grid.SpreadsheetCoordinateUtils
 import me.hlebkukleuski.fullfilestudio.core.media.MediaPlaybackSession
+import me.hlebkukleuski.fullfilestudio.ocr.OcrBidiUtils
+import me.hlebkukleuski.fullfilestudio.ocr.OcrQuad
 import me.hlebkukleuski.fullfilestudio.ocr.PaddleOcrManager
+import me.hlebkukleuski.fullfilestudio.ocr.hasNativeBoundsMarkers
+import me.hlebkukleuski.fullfilestudio.ocr.parseNativeBoundsLine
 
 internal val REFLOW_HTML_HEADING_REGEX = Regex("(?i)^<(h[1-6])>([\\s\\S]*?)</\\1>$")
 internal val REFLOW_INLINE_TAG_REGEX = Regex("(?i)<(/?)(b|strong|i|em|u|s|del|strike|sub|sup)>")
@@ -63,7 +67,7 @@ internal fun buildFallbackCharsFromPageText(
     }
 
     val rawLines = rawPageText.lines()
-    val hasExplicitPdfBoxes = rawLines.any { it.startsWith("[PDF_BOX:") }
+    val hasExplicitPdfBoxes = hasNativeBoundsMarkers(rawPageText)
     if (hasExplicitPdfBoxes && docWidth > 0f && docHeight > 0f) {
         val linesOut = ArrayList<RecognizedLineUi>(rawLines.size)
         val charsOut = ArrayList<RecognizedCharUi>(rawPageText.length)
@@ -74,15 +78,76 @@ internal fun buildFallbackCharsFromPageText(
         val scaledH = docHeight * totalScale
         val dx = (bmpWidth - scaledW) / 2f - tileX.toFloat()
         val dy = (bmpHeight - scaledH) / 2f - tileY.toFloat()
+        val pageBoundsF = RectF(dx, dy, dx + scaledW.coerceAtLeast(1f), dy + scaledH.coerceAtLeast(1f))
 
         for (rawLine in rawLines) {
-            val match = PDF_NATIVE_BOUNDS_LINE_REGEX.matchEntire(rawLine.trim()) ?: continue
-            val normL = match.groupValues[1].toFloatOrNull() ?: continue
-            val normT = match.groupValues[2].toFloatOrNull() ?: continue
-            val normR = match.groupValues[3].toFloatOrNull() ?: continue
-            val normB = match.groupValues[4].toFloatOrNull() ?: continue
-            val text = match.groupValues[5].trim()
+            val parsed = parseNativeBoundsLine(rawLine) ?: continue
+            val text = parsed.text
             if (text.isEmpty()) continue
+
+            val graphemes = PaddleOcrManager.splitIntoGraphemes(text)
+            if (graphemes.isEmpty()) continue
+
+            val lineIdx = linesOut.size
+            if (!parsed.isAxisAligned) {
+                val nq = parsed.normQuad
+                val lineQuad = OcrQuad(
+                    tlX = dx + nq.tlX * scaledW, tlY = dy + nq.tlY * scaledH,
+                    trX = dx + nq.trX * scaledW, trY = dy + nq.trY * scaledH,
+                    brX = dx + nq.brX * scaledW, brY = dy + nq.brY * scaledH,
+                    blX = dx + nq.blX * scaledW, blY = dy + nq.blY * scaledH
+                )
+                val lineAabb = lineQuad.boundingRectF()
+                if (lineAabb.right <= 4f || lineAabb.bottom <= 4f ||
+                    lineAabb.left >= bmpWidth - 4f || lineAabb.top >= bmpHeight - 4f
+                ) {
+                    continue
+                }
+                val lineNormQuad = normalizeQuadToPage(lineQuad, pageBoundsF)
+                val bidi = OcrBidiUtils.computeBidiGraphemeLayout(text, graphemes)
+                linesOut.add(
+                    RecognizedLineUi(
+                        text = text,
+                        rect = lineQuad.boundingRect(),
+                        normRect = lineNormQuad.boundingRectF(),
+                        quad = lineQuad,
+                        normQuad = lineNormQuad,
+                        isRtl = bidi.lineIsRtl
+                    )
+                )
+                val weights = FloatArray(graphemes.size) { getFallbackGraphemeRelativeWeight(graphemes[it]) }
+                val totalWeight = weights.sum().coerceAtLeast(0.001f)
+                val visualQuads = arrayOfNulls<OcrQuad>(graphemes.size)
+                var acc = 0f
+                for (vIdx in bidi.visualToLogical.indices) {
+                    val logicalIdx = bidi.visualToLogical[vIdx]
+                    val u0 = acc / totalWeight
+                    acc += weights[logicalIdx]
+                    val u1 = if (vIdx == bidi.visualToLogical.lastIndex) 1f else (acc / totalWeight).coerceAtLeast(u0 + 0.001f)
+                    visualQuads[logicalIdx] = lineQuad.subQuad(u0, 0f, u1, 1f)
+                }
+                for (i in graphemes.indices) {
+                    val charQuad = visualQuads[i] ?: lineQuad
+                    val charNormQuad = normalizeQuadToPage(charQuad, pageBoundsF)
+                    charsOut.add(
+                        RecognizedCharUi(
+                            text = graphemes[i],
+                            lineIndex = lineIdx,
+                            rect = charQuad.boundingRectF(),
+                            normRect = charNormQuad.boundingRectF(),
+                            quad = charQuad,
+                            normQuad = charNormQuad,
+                            isRtl = bidi.logicalIsRtl[i]
+                        )
+                    )
+                }
+                continue
+            }
+
+            val normL = parsed.normQuad.tlX
+            val normT = parsed.normQuad.tlY
+            val normR = parsed.normQuad.brX
+            val normB = parsed.normQuad.brY
 
             val leftPx = dx + normL * scaledW
             val topPx = dy + normT * scaledH
@@ -90,12 +155,8 @@ internal fun buildFallbackCharsFromPageText(
             val botPx = (dy + normB * scaledH).coerceAtLeast(topPx + 2f)
             if (rightPx <= 4f || botPx <= 4f || leftPx >= bmpWidth - 4f || topPx >= bmpHeight - 4f) continue
 
-            val graphemes = PaddleOcrManager.splitIntoGraphemes(text)
-            if (graphemes.isEmpty()) continue
-
-            val lineIdx = linesOut.size
             val lineRectF = RectF(leftPx, topPx, rightPx, botPx)
-            val pageBoundsF = RectF(dx, dy, dx + scaledW.coerceAtLeast(1f), dy + scaledH.coerceAtLeast(1f))
+            val bidi = OcrBidiUtils.computeBidiGraphemeLayout(text, graphemes)
             linesOut.add(
                 RecognizedLineUi(
                     text = text,
@@ -105,31 +166,38 @@ internal fun buildFallbackCharsFromPageText(
                         rightPx.roundToInt(),
                         botPx.roundToInt()
                     ),
-                    normRect = normalizeRectToPage(lineRectF, pageBoundsF)
+                    normRect = normalizeRectToPage(lineRectF, pageBoundsF),
+                    isRtl = bidi.lineIsRtl
                 )
             )
             val boxW = (rightPx - leftPx).coerceAtLeast(2f)
             val weights = FloatArray(graphemes.size) { getFallbackGraphemeRelativeWeight(graphemes[it]) }
             val totalWeight = weights.sum().coerceAtLeast(0.001f)
+            val visualRects = arrayOfNulls<RectF>(graphemes.size)
             var curX = leftPx
-            for (i in graphemes.indices) {
-                val gW = boxW * (weights[i] / totalWeight)
+            for (vIdx in bidi.visualToLogical.indices) {
+                val logicalIdx = bidi.visualToLogical[vIdx]
+                val gW = boxW * (weights[logicalIdx] / totalWeight)
                 val cl = curX.coerceIn(leftPx, maxOf(leftPx, rightPx - 1f))
-                val cr = if (i == graphemes.lastIndex) {
+                val cr = if (vIdx == bidi.visualToLogical.lastIndex) {
                     rightPx.coerceAtLeast(cl + 1f)
                 } else {
                     (curX + gW).coerceIn(cl + 1f, maxOf(cl + 1f, rightPx))
                 }
-                val charRectF = RectF(cl, topPx, cr, botPx)
+                visualRects[logicalIdx] = RectF(cl, topPx, cr, botPx)
+                curX += gW
+            }
+            for (i in graphemes.indices) {
+                val charRectF = visualRects[i] ?: lineRectF
                 charsOut.add(
                     RecognizedCharUi(
                         text = graphemes[i],
                         lineIndex = lineIdx,
                         rect = charRectF,
-                        normRect = normalizeRectToPage(charRectF, pageBoundsF)
+                        normRect = normalizeRectToPage(charRectF, pageBoundsF),
+                        isRtl = bidi.logicalIsRtl[i]
                     )
                 )
-                curX += gW
             }
         }
         if (charsOut.isNotEmpty()) {
@@ -234,9 +302,7 @@ internal fun buildFallbackCharsFromPageText(
 
     val linesClean = rawLines
         .map { line ->
-            val m = PDF_NATIVE_BOUNDS_LINE_REGEX.matchEntire(line.trim())
-            val extracted = m?.groupValues?.get(5) ?: line
-            extracted.trim()
+            (parseNativeBoundsLine(line)?.text ?: line).trim()
         }
         .filter { it.isNotEmpty() }
     if (linesClean.isEmpty()) return emptyList<RecognizedLineUi>() to emptyList()
@@ -319,16 +385,19 @@ internal fun buildFallbackCharsFromPageText(
     return linesOut to charsOut
 }
 
-private val SPARSE_ROW_PREFIX_REGEX = Regex("^\\[SP_ROW:(\\d+)](.*)$")
+private val SPARSE_ROW_PREFIX_REGEX = Regex("^\\[SP_ROW:(\\d+)(?::(\\d+))?](.*)$")
+private val LARGE_HTML_BASE64_DATA_URI_REGEX = Regex(
+    """data:([a-zA-Z0-9.+/-]+(?:;[a-zA-Z0-9=+/_-]+)*);base64,([A-Za-z0-9+/=\r\n]{1024,})""",
+    RegexOption.IGNORE_CASE
+)
 
 internal fun stripBoundedNativeMarkers(rawPageText: String): String {
-    if (!rawPageText.contains("[PDF_BOX:") && !rawPageText.contains("[SP_ROW:")) return rawPageText
+    if (!hasNativeBoundsMarkers(rawPageText) && !rawPageText.contains("[SP_ROW:")) return rawPageText
     return rawPageText.lineSequence()
         .map { line ->
             val spMatch = SPARSE_ROW_PREFIX_REGEX.matchEntire(line)
-            val withoutSp = spMatch?.groupValues?.get(2) ?: line
-            val m = PDF_NATIVE_BOUNDS_LINE_REGEX.matchEntire(withoutSp.trim())
-            m?.groupValues?.get(5) ?: withoutSp
+            val withoutSp = spMatch?.groupValues?.get(3) ?: line
+            parseNativeBoundsLine(withoutSp)?.text ?: withoutSp
         }
         .joinToString("\n")
 }
@@ -351,7 +420,17 @@ internal fun parseStructuredReflowDocument(
 
     val isHtmlDetected = isHtmlSource || rawFullText.contains("<!DOCTYPE", ignoreCase = true) || rawFullText.contains("<html", ignoreCase = true)
 
-    val rawLines = rawFullText.split('\n')
+    val effectiveSourceText = if (isHtmlDetected && rawFullText.length > 512_000) {
+        LARGE_HTML_BASE64_DATA_URI_REGEX.replace(rawFullText) { match ->
+            val mime = match.groupValues[1]
+            val approxKb = ((match.groupValues[2].length.toLong() * 3L) / 4096L).coerceAtLeast(1L)
+            "data:$mime;base64,…[${approxKb} KB embedded]"
+        }
+    } else {
+        rawFullText
+    }
+
+    val rawLines = effectiveSourceText.split('\n')
     val lines = ArrayList<String>(rawLines.size)
     var blankStreak = 0
     for (l in rawLines) {
@@ -369,7 +448,7 @@ internal fun parseStructuredReflowDocument(
     val tableRowsMeta = ArrayList<TableRowLayoutMeta>()
     val imageAnchors = ArrayList<ImageAnchorMeta>()
     var consecutiveTableRowCount = 0
-    val plainBuilder = StringBuilder(rawFullText.length)
+    val plainBuilder = StringBuilder(effectiveSourceText.length)
 
     val annotated = buildAnnotatedString {
         var isFirstEmittedLine = true
@@ -727,28 +806,48 @@ internal suspend fun collectDocumentSearchMatches(
     if (isSpreadsheet) {
         val originalSheet = try { session.getActiveSheetIndex() } catch (_: Throwable) { 0 }
         val sheetCount = sheetNames.size.coerceAtLeast(1)
+        val initialPages = try { session.pageCount.coerceAtLeast(1) } catch (_: Throwable) { 1 }
+        val switchSheetPerIteration = sheetCount > 1 && initialPages > 1
         try {
             for (sIdx in 0 until sheetCount) {
                 coroutineContext.ensureActive()
                 if (results.size >= MAX_SEARCH_MATCHES) break
-                if (sheetCount > 1) {
+                if (switchSheetPerIteration) {
                     try { session.setActiveSheetIndex(sIdx) } catch (_: Throwable) {}
                 }
                 val sheetTitle = sheetNames.getOrNull(sIdx) ?: ""
-                val sheetPages = try { session.pageCount.coerceAtLeast(1) } catch (_: Throwable) { 1 }
+                val sheetPages = if (switchSheetPerIteration) {
+                    try { session.pageCount.coerceAtLeast(1) } catch (_: Throwable) { 1 }
+                } else {
+                    initialPages
+                }
                 for (p in 0 until sheetPages) {
                     coroutineContext.ensureActive()
                     if (results.size >= MAX_SEARCH_MATCHES) break
-                    val pText = try { session.getPageText(p) } catch (_: Throwable) { "" }
+                    val pageQuery = if (!switchSheetPerIteration && sheetCount > 1) sIdx else p
+                    val pText = try { session.getPageText(pageQuery) } catch (_: Throwable) { "" }
                     if (pText.isEmpty()) continue
                     val lines = pText.lines()
                     var rowOnPage = 0
+                    var sawHeaderBanner = false
                     for (rawLine in lines) {
-                        if (rawLine.startsWith("=== ") && rawLine.endsWith(" ===")) continue
-                        if (rawLine.isEmpty() && rowOnPage > 0) continue
+                        if (rawLine.startsWith("=== ") && rawLine.endsWith(" ===")) {
+                            sawHeaderBanner = true
+                            continue
+                        }
+                        if (rawLine.isEmpty()) {
+                            if (sawHeaderBanner && rowOnPage == 0) {
+                                sawHeaderBanner = false
+                            } else {
+                                rowOnPage++
+                            }
+                            continue
+                        }
+                        sawHeaderBanner = false
                         val spMatch = SPARSE_ROW_PREFIX_REGEX.matchEntire(rawLine)
                         val actualRow = spMatch?.groupValues?.get(1)?.toIntOrNull() ?: rowOnPage
-                        val line = spMatch?.groupValues?.get(2) ?: rawLine
+                        val displayModelRow = spMatch?.groupValues?.get(2)?.takeIf { it.isNotEmpty() }?.toIntOrNull() ?: actualRow
+                        val line = spMatch?.groupValues?.get(3) ?: rawLine
                         val cells = line.split('\t')
                         for (cIdx in cells.indices) {
                             val cellStr = cells[cIdx]
@@ -757,7 +856,7 @@ internal suspend fun collectDocumentSearchMatches(
                                 val matchEnd = (matchPos + cleanQuery.length).coerceAtMost(cellStr.length)
                                 val (prefix, matched, suffix) = buildSnippetAroundMatch(cellStr, matchPos, matchEnd, 20)
                                 val colLetters = SpreadsheetCoordinateUtils.columnIndexToExcelLetters(cIdx)
-                                val globalRowNum = p * 200 + actualRow + 1
+                                val globalRowNum = p * 200 + displayModelRow + 1
                                 val cellRef = "$colLetters$globalRowNum"
                                 val badge = if (sheetCount > 1 && sheetTitle.isNotEmpty()) {
                                     "$sheetTitle • $cellRef"
@@ -788,7 +887,7 @@ internal suspend fun collectDocumentSearchMatches(
                 }
             }
         } finally {
-            if (sheetCount > 1) {
+            if (switchSheetPerIteration) {
                 try { session.setActiveSheetIndex(originalSheet) } catch (_: Throwable) {}
             }
         }

@@ -219,4 +219,20 @@ class SvgEngineTest {
         assertTrue(red > 100)
         assertTrue(blue > 100)
     }
+
+    @Test
+    fun deeplyNestedMaskChainRendersIterativelyWithoutOverflow() {
+        val defs = StringBuilder()
+        for (i in 0 until 24) {
+            val parentMaskAttr = if (i < 23) " mask=\"url(#m${i + 1})\"" else ""
+            defs.append("<mask id=\"m$i\"$parentMaskAttr><rect x=\"0\" y=\"0\" width=\"32\" height=\"32\" fill=\"#fff\"/></mask>")
+        }
+        val svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"32\" height=\"32\">" +
+            "<defs>$defs</defs>" +
+            "<rect x=\"0\" y=\"0\" width=\"32\" height=\"32\" fill=\"#00ff00\" mask=\"url(#m0)\"/>" +
+            "</svg>"
+        val bmp = render(svg, 32, 32)
+        val px = bmp.getPixel(16, 16)
+        assertTrue("Expected green masked output without crash, got alpha=${Color.alpha(px)}", Color.alpha(px) > 200 && Color.green(px) > 200)
+    }
 }

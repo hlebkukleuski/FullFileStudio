@@ -37,7 +37,11 @@ import me.hlebkukleuski.fullfilestudio.core.document.ExcelFormula
 import me.hlebkukleuski.fullfilestudio.core.document.ExcelNumberFormat
 import me.hlebkukleuski.fullfilestudio.core.document.FormulaError
 import me.hlebkukleuski.fullfilestudio.core.document.FormulaWorkbook
+import me.hlebkukleuski.fullfilestudio.core.document.SheetAutoFilter
 import me.hlebkukleuski.fullfilestudio.core.document.SheetBorder
+import me.hlebkukleuski.fullfilestudio.core.document.SheetCustomFilterCriterion
+import me.hlebkukleuski.fullfilestudio.core.document.SheetCustomFilterRule
+import me.hlebkukleuski.fullfilestudio.core.document.SheetDateGroupCriterion
 import me.hlebkukleuski.fullfilestudio.core.document.SheetCellFlags
 import me.hlebkukleuski.fullfilestudio.core.document.SheetCellStyle
 import me.hlebkukleuski.fullfilestudio.core.document.SheetConditionalFormats
@@ -595,15 +599,248 @@ class OoxmlSpreadsheetSession(
         return ExcelNumberFormat.format(d, xf?.numFmtId ?: 0, xf?.formatCode, use1904DateSystem)
     }
 
+    private fun parseBiff12AutoFilterStream(bytes: ByteArray, allowListFallback: Boolean = false): SheetAutoFilter? {
+        val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        var pos = 0
+        var inAutoFilter = false
+        var headerRow = -1
+        var lastRow = -1
+        var firstCol = -1
+        var lastCol = -1
+        var currentFilterCol = -1
+        var inFilters = false
+        var filtersIncludeBlank = false
+        val currentColVals = LinkedHashSet<String>()
+        val currentColDateGroups = ArrayList<SheetDateGroupCriterion>()
+        var inCustomFilters = false
+        var customAnd = false
+        val currentCustomCriteria = ArrayList<SheetCustomFilterCriterion>()
+
+        val initialVals = HashMap<Int, Set<String>>()
+        val initialCustom = HashMap<Int, SheetCustomFilterRule>()
+        val initialDateGroups = HashMap<Int, List<SheetDateGroupCriterion>>()
+        val externalActive = HashSet<Int>()
+        var listFallback: SheetAutoFilter? = null
+
+        fun decodeBiff12Error(code: Int): String = when (code) {
+            0x00 -> "#NULL!"; 0x07 -> "#DIV/0!"; 0x0F -> "#VALUE!"; 0x17 -> "#REF!"
+            0x1D -> "#NAME?"; 0x24 -> "#NUM!"; 0x2A -> "#N/A"; else -> "#ERR!"
+        }
+
+        while (pos < bytes.size) {
+            val hdr = readBiff12RecordHeader(bytes, pos) ?: break
+            val (recId, recLen, dataStart) = hdr
+            when (recId) {
+                0x0157 -> if (allowListFallback && listFallback == null && recLen >= 32) {
+                    // BrtBeginList: rfx (16 bytes), lt (4), idList (4), crwHeader (4), crwTotals (4)
+                    val r0 = bb.getInt(dataStart).coerceIn(0, MAX_SHEET_ROWS - 1)
+                    val r1 = bb.getInt(dataStart + 4).coerceIn(r0, MAX_SHEET_ROWS - 1)
+                    val c0 = bb.getInt(dataStart + 8).coerceIn(0, MAX_SHEET_COLS - 1)
+                    val c1 = bb.getInt(dataStart + 12).coerceIn(c0, MAX_SHEET_COLS - 1)
+                    val crwHeader = bb.getInt(dataStart + 24)
+                    val crwTotals = bb.getInt(dataStart + 28).coerceAtLeast(0)
+                    if (crwHeader > 0) {
+                        val endRow = (r1 - crwTotals).coerceAtLeast(r0)
+                        listFallback = SheetAutoFilter(r0, endRow, c0, c1)
+                    }
+                }
+                0x00A1 -> if (recLen >= 16) {
+                    // BrtBeginAFilter: UncheckedRfX (rwFirst, rwLast, colFirst, colLast)
+                    inAutoFilter = true
+                    headerRow = bb.getInt(dataStart).coerceIn(0, MAX_SHEET_ROWS - 1)
+                    lastRow = bb.getInt(dataStart + 4).coerceIn(headerRow, MAX_SHEET_ROWS - 1)
+                    firstCol = bb.getInt(dataStart + 8).coerceIn(0, MAX_SHEET_COLS - 1)
+                    lastCol = bb.getInt(dataStart + 12).coerceIn(firstCol, MAX_SHEET_COLS - 1)
+                }
+                0x00A2 -> if (inAutoFilter) {
+                    return SheetAutoFilter(
+                        headerRow = headerRow,
+                        lastRow = lastRow,
+                        firstCol = firstCol,
+                        lastCol = lastCol,
+                        initialColumnValues = initialVals,
+                        initialCustomFilters = initialCustom,
+                        initialDateGroupFilters = initialDateGroups,
+                        initialActiveCols = externalActive
+                    )
+                }
+                0x00A3 -> if (inAutoFilter && recLen >= 4) {
+                    // BrtBeginFilterColumn: dwCol (0-based relative to firstCol)
+                    val relCol = bb.getInt(dataStart)
+                    currentFilterCol = if (relCol >= 0) firstCol + relCol else -1
+                    if (currentFilterCol !in firstCol..lastCol) currentFilterCol = -1
+                    inFilters = false
+                    inCustomFilters = false
+                    currentColVals.clear()
+                    currentColDateGroups.clear()
+                    currentCustomCriteria.clear()
+                }
+                0x00A4 -> if (inAutoFilter) {
+                    currentFilterCol = -1
+                    inFilters = false
+                    inCustomFilters = false
+                }
+                0x00A5 -> if (inAutoFilter && currentFilterCol >= 0 && recLen >= 4) {
+                    // BrtBeginFilters: fBlank (Int), calendarType (Int)
+                    inFilters = true
+                    filtersIncludeBlank = bb.getInt(dataStart) != 0
+                    currentColVals.clear()
+                    currentColDateGroups.clear()
+                    if (filtersIncludeBlank) currentColVals.add("")
+                }
+                0x00A6 -> if (inAutoFilter && inFilters && currentFilterCol >= 0) {
+                    if (currentColVals.isNotEmpty()) {
+                        initialVals[currentFilterCol] = LinkedHashSet(currentColVals)
+                    }
+                    if (currentColDateGroups.isNotEmpty()) {
+                        initialDateGroups[currentFilterCol] = currentColDateGroups.toList()
+                    }
+                    inFilters = false
+                }
+                0x00A7 -> if (inAutoFilter && inFilters && recLen >= 4) {
+                    // BrtFilter: XLWideString (cch: Int, UTF-16LE chars)
+                    val cch = bb.getInt(dataStart)
+                    if (cch in 0..32768 && dataStart + 4 + cch * 2 <= dataStart + recLen) {
+                        currentColVals.add(String(bytes, dataStart + 4, cch * 2, StandardCharsets.UTF_16LE))
+                    }
+                }
+                0x00AF -> if (inAutoFilter && inFilters && recLen >= 14) {
+                    // BrtAFilterDateGroupItem: wYear(2), wMonth(2), wDay(2), wHour(2), wMin(2), wSec(2), dnt(2 or 4)
+                    val y = bb.getShort(dataStart).toInt() and 0xFFFF
+                    val mo = bb.getShort(dataStart + 2).toInt() and 0xFFFF
+                    val d = bb.getShort(dataStart + 4).toInt() and 0xFFFF
+                    val hh = bb.getShort(dataStart + 6).toInt() and 0xFFFF
+                    val mm = bb.getShort(dataStart + 8).toInt() and 0xFFFF
+                    val ss = bb.getShort(dataStart + 10).toInt() and 0xFFFF
+                    var dnt = if (recLen >= 16) bb.getInt(dataStart + 12) else (bb.getShort(dataStart + 12).toInt() and 0xFFFF)
+                    if (dnt !in 0..5 && recLen >= 18) {
+                        dnt = bb.getInt(dataStart + 14)
+                    }
+                    val grouping = when (dnt) {
+                        0 -> "year"; 1 -> "month"; 2 -> "day"; 3 -> "hour"; 4 -> "minute"; 5 -> "second"; else -> "day"
+                    }
+                    if (y in 1900..2200) {
+                        currentColDateGroups.add(
+                            SheetDateGroupCriterion(
+                                year = y,
+                                month = mo.takeIf { it in 1..12 },
+                                day = d.takeIf { it in 1..31 },
+                                hour = hh.takeIf { dnt >= 3 && it in 0..23 },
+                                minute = mm.takeIf { dnt >= 4 && it in 0..59 },
+                                second = ss.takeIf { dnt >= 5 && it in 0..59 },
+                                grouping = grouping
+                            )
+                        )
+                    }
+                }
+                0x00AC -> if (inAutoFilter && currentFilterCol >= 0 && recLen >= 4) {
+                    // BrtBeginCustomFilters: fAnd (Int)
+                    inCustomFilters = true
+                    customAnd = bb.getInt(dataStart) != 0
+                    currentCustomCriteria.clear()
+                }
+                0x00AD -> if (inAutoFilter && inCustomFilters && currentFilterCol >= 0) {
+                    if (currentCustomCriteria.isNotEmpty()) {
+                        initialCustom[currentFilterCol] = SheetCustomFilterRule(customAnd, currentCustomCriteria.toList())
+                    }
+                    inCustomFilters = false
+                }
+                0x00AE -> if (inAutoFilter && inCustomFilters && recLen >= 10) {
+                    // BrtCustomFilter: vts(1), grbitSgn(1), union(8), optional XLWideString
+                    val vts = bytes[dataStart].toInt() and 0xFF
+                    val grbitSgn = bytes[dataStart + 1].toInt() and 0xFF
+                    val op = when (grbitSgn) {
+                        1 -> "lessThan"
+                        2 -> "equal"
+                        3 -> "lessThanOrEqual"
+                        4 -> "greaterThan"
+                        5 -> "notEqual"
+                        6 -> "greaterThanOrEqual"
+                        else -> "equal"
+                    }
+                    when (vts) {
+                        0x04 -> {
+                            val d = bb.getDouble(dataStart + 2)
+                            if (d.isFinite()) {
+                                currentCustomCriteria.add(SheetCustomFilterCriterion(op, ExcelNumberFormat.general(d)))
+                            }
+                        }
+                        0x06 -> if (recLen >= 14) {
+                            val cch = bb.getInt(dataStart + 10)
+                            if (cch in 0..32768 && dataStart + 14 + cch * 2 <= dataStart + recLen) {
+                                val s = String(bytes, dataStart + 14, cch * 2, StandardCharsets.UTF_16LE)
+                                currentCustomCriteria.add(SheetCustomFilterCriterion(op, s))
+                            }
+                        }
+                        0x08 -> {
+                            val valByte = bytes[dataStart + 2].toInt() and 0xFF
+                            val isErr = (bytes[dataStart + 3].toInt() and 0xFF) != 0
+                            val txt = if (isErr) decodeBiff12Error(valByte) else if (valByte != 0) "TRUE" else "FALSE"
+                            currentCustomCriteria.add(SheetCustomFilterCriterion(op, txt))
+                        }
+                        0x0C -> currentCustomCriteria.add(SheetCustomFilterCriterion("empty", ""))
+                        0x0E -> currentCustomCriteria.add(SheetCustomFilterCriterion("notEmpty", ""))
+                    }
+                }
+                0x00A8, 0x00A9, 0x00AA, 0x00AB -> if (inAutoFilter && currentFilterCol >= 0) {
+                    // Top10 / Color / Icon / Dynamic filter
+                    externalActive.add(currentFilterCol)
+                }
+            }
+            pos = dataStart + recLen
+        }
+        if (inAutoFilter && headerRow >= 0 && firstCol >= 0) {
+            return SheetAutoFilter(
+                headerRow = headerRow,
+                lastRow = lastRow,
+                firstCol = firstCol,
+                lastCol = lastCol,
+                initialColumnValues = initialVals,
+                initialCustomFilters = initialCustom,
+                initialDateGroupFilters = initialDateGroups,
+                initialActiveCols = externalActive
+            )
+        }
+        return listFallback
+    }
+
+    private fun parseBiff12AutoFilterForSheet(
+        sheetBytes: ByteArray,
+        sheetPath: String,
+        zipEntries: Map<String, ByteArray>
+    ): SheetAutoFilter? {
+        try {
+            parseBiff12AutoFilterStream(sheetBytes, allowListFallback = false)?.let { return it }
+            val sheetRels = DmlPackage(zipEntries).rels(sheetPath)
+            for (rel in sheetRels.values) {
+                if (rel.type.endsWith("/table", ignoreCase = true) || rel.target.contains("table", ignoreCase = true)) {
+                    val tblBytes = zipEntries[rel.target] ?: continue
+                    if (rel.target.endsWith(".bin", ignoreCase = true)) {
+                        parseBiff12AutoFilterStream(tblBytes, allowListFallback = true)?.let { return it }
+                    } else {
+                        val tblRoot = DmlNode.parse(tblBytes) ?: continue
+                        tblRoot.child("autoFilter")?.let { parseAutoFilterNode(it)?.let { af -> return af } }
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+        return null
+    }
+
     private fun parseBiff12Worksheet(
         sheetName: String,
         sheetBytes: ByteArray,
-        sharedStrings: List<String>
+        sharedStrings: List<String>,
+        sheetPath: String,
+        zipEntries: Map<String, ByteArray>
     ): SheetModel {
         val sparseRows = SparseSheetGrid()
         val colWidths = HashMap<Int, Float>()
         val colStyles = HashMap<Int, SheetCellStyle>()
         val rowHeights = HashMap<Int, Float>()
+        val baseRowHeights = HashMap<Int, Float>()
+        val hiddenRows = HashSet<Int>()
+        val numericOverrides = HashMap<Long, Double>()
         val rowStyles = HashMap<Int, SheetCellStyle>()
         val styles = HashMap<Long, SheetCellStyle>()
         val flags = HashMap<Int, ByteArray>()
@@ -634,7 +871,13 @@ class OoxmlSpreadsheetSession(
 
         fun putNumber(r: Int, col: Int, d: Double, styleRef: Int) {
             val res = formatXlsbNumericValue(d, styleRef)
-            putCellAt(r, col, res.text, styleRef, SheetCellFlags.NUMBER or (if (res.general) SheetCellFlags.GENERAL else 0), res)
+            val kind = SheetCellFlags.NUMBER or
+                (if (res.general) SheetCellFlags.GENERAL else 0) or
+                (if (res.isDate) SheetCellFlags.DATE else 0)
+            putCellAt(r, col, res.text, styleRef, kind, res)
+            if (r in 0 until MAX_SHEET_ROWS && col in 0 until MAX_SHEET_COLS) {
+                putSparseNumericOverride(numericOverrides, packCoord(r, col), res.text, d, force = res.isDate)
+            }
         }
 
         val cfBlocks = ArrayList<CfBlock>()
@@ -742,8 +985,13 @@ class OoxmlSpreadsheetSession(
                             val ixfe = bb.getInt(dataStart + 4)
                             val miy = bb.getShort(dataStart + 8).toInt() and 0xFFFF
                             val fl = bb.getShort(dataStart + 10).toInt() and 0xFFFF
-                            if ((fl and 0x1000) != 0) rowHeights[currentRowIdx] = 0f
-                            else if (miy > 0) rowHeights[currentRowIdx] = miy / 20f * PX_PER_PT
+                            if (miy > 0) baseRowHeights[currentRowIdx] = miy / 20f * PX_PER_PT
+                            if ((fl and 0x1000) != 0) {
+                                rowHeights[currentRowIdx] = 0f
+                                hiddenRows.add(currentRowIdx)
+                            } else if (miy > 0) {
+                                rowHeights[currentRowIdx] = miy / 20f * PX_PER_PT
+                            }
                             if ((fl and 0x4000) != 0) xfStyles.getOrNull(ixfe)?.style?.let { rowStyles[currentRowIdx] = it }
                         }
                         if (rowHeights.containsKey(currentRowIdx) || rowStyles.containsKey(currentRowIdx)) {
@@ -826,6 +1074,18 @@ class OoxmlSpreadsheetSession(
         }
 
         val colCount = maxColSeen + 1
+        var cachedBiff12Nums: Map<Long, Double>? = null
+        fun biff12Nums(): Map<Long, Double> {
+            cachedBiff12Nums?.let { return it }
+            return biff12Numbers(sheetBytes).also { cachedBiff12Nums = it }
+        }
+        val parsedAutoFilter = parseBiff12AutoFilterForSheet(sheetBytes, sheetPath, zipEntries)?.let { af ->
+            if (af.initialColumnValues.isNotEmpty() || af.initialDateGroupFilters.isNotEmpty()) {
+                resolveAutoFilterFormattedValues(af, sparseRows, emptyMap(), biff12Nums())
+            } else {
+                af
+            }
+        }
         val model = SheetModel(
             name = sheetName,
             rows = sparseRows,
@@ -833,6 +1093,8 @@ class OoxmlSpreadsheetSession(
             colWidthsPx = if (colCount > 0) FloatArray(colCount) { c -> colWidths[c] ?: defaultCol } else null,
             mergedRegions = merges,
             rowHeightsPx = if (sparseRows.isNotEmpty() && rowHeights.isNotEmpty()) FloatArray(sparseRows.size) { r -> rowHeights[r] ?: defaultRow } else null,
+            unhiddenRowHeightsPx = if (sparseRows.isNotEmpty() && baseRowHeights.isNotEmpty()) FloatArray(sparseRows.size) { r -> baseRowHeights[r] ?: defaultRow } else null,
+            initialHiddenRows = hiddenRows,
             flags = flags,
             formatColors = formatColors,
             fills = fills,
@@ -842,10 +1104,13 @@ class OoxmlSpreadsheetSession(
             defaultFontName = defaultFontName,
             defaultFontSize = defaultFontSize,
             defaultRowHeightPx = defaultRow,
-            defaultColWidthPx = defaultCol
+            defaultColWidthPx = defaultCol,
+            autoFilter = parsedAutoFilter,
+            numericValues = numericOverrides,
+            use1904DateSystem = use1904DateSystem
         )
         if (cfBlocks.isNotEmpty()) {
-            val nums = biff12Numbers(sheetBytes)
+            val nums = biff12Nums()
             val cells = object : CfCells {
                 override fun value(row: Int, col: Int, sheet: String?): Any? {
                     if (sheet != null && !sheet.equals(sheetName, true)) return null
@@ -859,8 +1124,14 @@ class OoxmlSpreadsheetSession(
                 }
             }
             try {
-                SheetConditionalFormats.apply(cfBlocks, model.rowCount, model.colCount, cells, { r, c -> model.baseStyle(r, c) }, use1904DateSystem, model.conditional) { v, code, _, _ ->
-                    ExcelNumberFormat.formatCode(v, code, use1904DateSystem).text
+                SheetConditionalFormats.apply(cfBlocks, model.rowCount, model.colCount, cells, { r, c -> model.baseStyle(r, c) }, use1904DateSystem, model.conditional) { v, code, r, c ->
+                    val res = ExcelNumberFormat.formatCode(v, code, use1904DateSystem)
+                    val key = packCoord(r, c)
+                    putSparseNumericOverride(numericOverrides, key, res.text, v, force = res.isDate)
+                    val baseFl = model.flags(r, c)
+                    val updatedFl = if (res.isDate) (baseFl or SheetCellFlags.DATE) else (baseFl and SheetCellFlags.DATE.inv())
+                    if (updatedFl != baseFl) rowFlags(flags, r, c, updatedFl)
+                    res.text
                 }
             } catch (_: Exception) {}
         }
@@ -879,9 +1150,13 @@ class OoxmlSpreadsheetSession(
                 0x0002 -> if (recLen >= 12 && row >= 0) {
                     val rk = bb.getInt(d + 8)
                     val raw = if ((rk and 2) != 0) (rk shr 2).toDouble() else Double.fromBits((rk.toLong() and -4L) shl 32)
-                    out[packCoord(row, bb.getInt(d))] = if ((rk and 1) != 0) raw / 100.0 else raw
+                    val v = if ((rk and 1) != 0) raw / 100.0 else raw
+                    if (v.isFinite()) out[packCoord(row, bb.getInt(d))] = v
                 }
-                0x0005, 0x0009 -> if (recLen >= 16 && row >= 0) out[packCoord(row, bb.getInt(d))] = bb.getDouble(d + 8)
+                0x0005, 0x0009 -> if (recLen >= 16 && row >= 0) {
+                    val v = bb.getDouble(d + 8)
+                    if (v.isFinite()) out[packCoord(row, bb.getInt(d))] = v
+                }
             }
             pos = d + recLen
         }
@@ -984,7 +1259,7 @@ class OoxmlSpreadsheetSession(
             sheetBinKeys.forEachIndexed { idx, key ->
                 val bytes = zipEntries[key] ?: return@forEachIndexed
                 val sName = (if (byRel.isNotEmpty()) byRel[idx].first else wbNames.getOrNull(idx)?.first)?.takeIf { it.isNotBlank() } ?: "Sheet ${idx + 1}"
-                val model = parseBiff12Worksheet(sName, bytes, sst)
+                val model = parseBiff12Worksheet(sName, bytes, sst, key, zipEntries)
                 if (model.rows.isNotEmpty() || sheetBinKeys.size == 1) {
                     sheets.add(model)
                 }
@@ -1174,6 +1449,7 @@ class OoxmlSpreadsheetSession(
         }
 
         val formulaResults = HashMap<String, Map<Long, Any?>>()
+        val pendingPostPass = ArrayList<Triple<RawWorksheetParseResult, SheetModel, ByteArray>>(pendingSheets.size)
         for (ps in pendingSheets) {
             if (ps.formulas.isNotEmpty()) {
                 val computed = workbook.evaluateAll(ps.name)
@@ -1187,14 +1463,18 @@ class OoxmlSpreadsheetSession(
                             val xf = xfStyles.getOrNull(ps.formulaXf[key] ?: -1)
                             val res = ExcelNumberFormat.format(v, xf?.numFmtId ?: 0, xf?.formatCode, use1904DateSystem)
                             ps.grid.putCell(r, c, res.text)
-                            rowFlags(ps.flags, r, c, SheetCellFlags.NUMBER or (if (res.general) SheetCellFlags.GENERAL else 0))
+                            val kind = SheetCellFlags.NUMBER or
+                                (if (res.general) SheetCellFlags.GENERAL else 0) or
+                                (if (res.isDate) SheetCellFlags.DATE else 0)
+                            rowFlags(ps.flags, r, c, kind)
+                            putSparseNumericOverride(ps.numericOverrides, key, res.text, v, force = res.isDate)
                             res.color?.let { ps.formatColors[key] = it }
                             if (res.fillAt >= 0) ps.fills[key] = (res.fillAt shl 16) or res.fillChar.code
                         }
-                        is Boolean -> { ps.grid.putCell(r, c, if (v) "TRUE" else "FALSE"); rowFlags(ps.flags, r, c, SheetCellFlags.BOOL) }
-                        is FormulaError -> { ps.grid.putCell(r, c, v.code); rowFlags(ps.flags, r, c, SheetCellFlags.ERROR) }
-                        null -> ps.grid.putCell(r, c, "")
-                        else -> ps.grid.putCell(r, c, v.toString())
+                        is Boolean -> { ps.grid.putCell(r, c, if (v) "TRUE" else "FALSE"); ps.numericOverrides.remove(key); rowFlags(ps.flags, r, c, SheetCellFlags.BOOL) }
+                        is FormulaError -> { ps.grid.putCell(r, c, v.code); ps.numericOverrides.remove(key); rowFlags(ps.flags, r, c, SheetCellFlags.ERROR) }
+                        null -> { ps.grid.putCell(r, c, ""); ps.numericOverrides.remove(key); rowFlags(ps.flags, r, c, 0) }
+                        else -> { ps.grid.putCell(r, c, v.toString()); ps.numericOverrides.remove(key); rowFlags(ps.flags, r, c, 0) }
                     }
                 }
             }
@@ -1203,6 +1483,12 @@ class OoxmlSpreadsheetSession(
             val colCount = maxOf(ps.grid.maxColCount, ps.colWidthsPx?.size ?: 0)
             val widths = if (ps.chartSheet || colCount <= 0) null else FloatArray(colCount) { c -> ps.colWidthsPx?.getOrNull(c) ?: ps.colWidthMap[c] ?: ps.defaultColWidthPx }
             val heights = if (ps.chartSheet || ps.grid.isEmpty() || ps.rowHeights.isEmpty()) null else FloatArray(ps.grid.size) { r -> ps.rowHeights[r] ?: ps.defaultRowHeightPx }
+            val unhiddenHeights = if (ps.chartSheet || ps.grid.isEmpty() || ps.baseRowHeights.isEmpty()) null else FloatArray(ps.grid.size) { r -> ps.baseRowHeights[r] ?: ps.defaultRowHeightPx }
+            val sheetPath = sheetPathByName[ps.name.lowercase(Locale.ROOT)]
+            val sheetBytes = sheetPath?.let { zipEntries[it] }
+            val parsedAutoFilter = if (!ps.chartSheet && sheetBytes != null) {
+                parseAutoFilterForSheet(sheetBytes, sheetPath, zipEntries)
+            } else null
             val model =
                 SheetModel(
                     name = ps.name,
@@ -1222,15 +1508,49 @@ class OoxmlSpreadsheetSession(
                     defaultFontName = defaultFontName,
                     defaultFontSize = defaultFontSize,
                     defaultRowHeightPx = ps.defaultRowHeightPx,
-                    defaultColWidthPx = ps.defaultColWidthPx
+                    defaultColWidthPx = ps.defaultColWidthPx,
+                    unhiddenRowHeightsPx = unhiddenHeights,
+                    initialHiddenRows = ps.hiddenRows,
+                    autoFilter = parsedAutoFilter,
+                    numericValues = if (ps.chartSheet) emptyMap() else ps.numericOverrides,
+                    use1904DateSystem = use1904DateSystem
                 )
             sheets.add(model)
-            val sheetBytes = sheetPathByName[ps.name.lowercase(Locale.ROOT)]?.let { zipEntries[it] }
             if (!ps.chartSheet && sheetBytes != null) {
-                try {
-                    val blocks = conditionalBlocks(sheetBytes)
-                    if (blocks.isNotEmpty()) applyConditional(model, blocks, ps.name, { n -> formulaResults[n.lowercase(Locale.ROOT)].orEmpty() }, ::rawFor) { n -> sheets.firstOrNull { it.name.equals(n, true) } }
-                } catch (_: Exception) {}
+                pendingPostPass.add(Triple(ps, model, sheetBytes))
+            }
+        }
+
+        // Pass 2: evaluate conditional formatting once all sheets and formulaResults are available
+        // (supports forward cross-sheet CF references), then resolve AutoFilter formatted values
+        // using any conditional number-format text overrides.
+        for ((ps, model, sheetBytes) in pendingPostPass) {
+            try {
+                val blocks = conditionalBlocks(sheetBytes)
+                if (blocks.isNotEmpty()) {
+                    applyConditional(
+                        model = model,
+                        blocks = blocks,
+                        sheetName = ps.name,
+                        flags = ps.flags,
+                        numericOverrides = ps.numericOverrides,
+                        computed = { n -> formulaResults[n.lowercase(Locale.ROOT)].orEmpty() },
+                        raw = ::rawFor,
+                        other = { n -> sheets.firstOrNull { it.name.equals(n, true) } }
+                    )
+                }
+            } catch (_: Exception) {}
+            model.autoFilter?.let { af ->
+                if (af.initialColumnValues.isNotEmpty() || af.initialDateGroupFilters.isNotEmpty()) {
+                    val evalMap = formulaResults[ps.name.lowercase(Locale.ROOT)].orEmpty()
+                    model.autoFilter = resolveAutoFilterFormattedValues(
+                        af = af,
+                        grid = ps.grid,
+                        rawValues = rawFor(ps.name),
+                        evaluatedFormulas = evalMap,
+                        conditionalTexts = model.conditional.texts
+                    )
+                }
             }
         }
 
@@ -1270,6 +1590,8 @@ class OoxmlSpreadsheetSession(
         val chartSheet: Boolean = false,
         val formulaXf: Map<Long, Int> = emptyMap(),
         val rowHeights: Map<Int, Float> = emptyMap(),
+        val baseRowHeights: Map<Int, Float> = emptyMap(),
+        val hiddenRows: Set<Int> = emptySet(),
         val flags: HashMap<Int, ByteArray> = HashMap(),
         val formatColors: HashMap<Long, Int> = HashMap(),
         val fills: HashMap<Long, Int> = HashMap(),
@@ -1278,7 +1600,8 @@ class OoxmlSpreadsheetSession(
         val colWidthMap: Map<Int, Float> = emptyMap(),
         val showGridLines: Boolean = true,
         val defaultRowHeightPx: Float = SpreadsheetCoordinateUtils.BASE_CELL_HEIGHT,
-        val defaultColWidthPx: Float = defaultExcelColumnWidthPx()
+        val defaultColWidthPx: Float = defaultExcelColumnWidthPx(),
+        val numericOverrides: HashMap<Long, Double> = HashMap()
     )
 
     private fun rawNumericValues(sheetBytes: ByteArray): Map<Long, String> {
@@ -1336,6 +1659,8 @@ class OoxmlSpreadsheetSession(
         model: SheetModel,
         blocks: List<CfBlock>,
         sheetName: String,
+        flags: HashMap<Int, ByteArray>,
+        numericOverrides: HashMap<Long, Double>,
         computed: (String) -> Map<Long, Any?>,
         raw: (String) -> Map<Long, String>,
         other: (String) -> SheetModel?
@@ -1362,7 +1687,15 @@ class OoxmlSpreadsheetSession(
         }
         SheetConditionalFormats.apply(
             blocks, model.rowCount, model.colCount, cells, { r, c -> model.baseStyle(r, c) }, use1904DateSystem, model.conditional
-        ) { v, code, _, _ -> ExcelNumberFormat.formatCode(v, code, use1904DateSystem).text }
+        ) { v, code, r, c ->
+            val res = ExcelNumberFormat.formatCode(v, code, use1904DateSystem)
+            val key = packCoord(r, c)
+            putSparseNumericOverride(numericOverrides, key, res.text, v, force = res.isDate)
+            val baseFl = model.flags(r, c)
+            val updatedFl = if (res.isDate) (baseFl or SheetCellFlags.DATE) else (baseFl and SheetCellFlags.DATE.inv())
+            if (updatedFl != baseFl) rowFlags(flags, r, c, updatedFl)
+            res.text
+        }
     }
 
     private fun xmlSubtrees(bytes: ByteArray, names: Set<String>): List<DmlNode> {
@@ -1488,6 +1821,286 @@ class OoxmlSpreadsheetSession(
 
     private fun xmlBool(v: String?): Boolean = v == "1" || v.equals("true", ignoreCase = true)
 
+    private fun parseA1Range(ref: String?): IntArray? {
+        if (ref.isNullOrBlank()) return null
+        val cleaned = ref.trim().replace("$", "")
+        val parts = cleaned.split(':')
+        val p0 = parts[0].trim()
+        val p1 = (parts.getOrNull(1) ?: p0).trim()
+        val c0 = SpreadsheetCoordinateUtils.columnIndexFromCellRef(p0)
+        val c1 = SpreadsheetCoordinateUtils.columnIndexFromCellRef(p1)
+        val r0 = (p0.filter { it.isDigit() }.toIntOrNull() ?: 0) - 1
+        val r1 = (p1.filter { it.isDigit() }.toIntOrNull() ?: 0) - 1
+        if (c0 < 0 || c1 < 0 || r0 < 0 || r1 < 0) return null
+        return intArrayOf(minOf(r0, r1), maxOf(r0, r1), minOf(c0, c1), maxOf(c0, c1))
+    }
+
+    private fun parseAutoFilterNode(node: DmlNode): SheetAutoFilter? {
+        val bounds = parseA1Range(node.attr("ref")) ?: return null
+        val headerRow = bounds[0].coerceIn(0, MAX_SHEET_ROWS - 1)
+        val lastRow = bounds[1].coerceIn(headerRow, MAX_SHEET_ROWS - 1)
+        val firstCol = bounds[2].coerceIn(0, MAX_SHEET_COLS - 1)
+        val lastCol = bounds[3].coerceIn(firstCol, MAX_SHEET_COLS - 1)
+
+        val colValues = HashMap<Int, Set<String>>()
+        val customFilters = HashMap<Int, SheetCustomFilterRule>()
+        val dateGroupFilters = HashMap<Int, List<SheetDateGroupCriterion>>()
+        val activeCols = LinkedHashSet<Int>()
+        for (fc in node.all("filterColumn")) {
+            val colId = fc.int("colId") ?: continue
+            val absCol = firstCol + colId
+            if (absCol !in firstCol..lastCol) continue
+            val filtersNode = fc.child("filters")
+            val customNode = fc.child("customFilters")
+            if (filtersNode != null) {
+                val filterItems = filtersNode.all("filter")
+                val dateItems = filtersNode.all("dateGroupItem")
+                val includeBlank = xmlBool(filtersNode.attr("blank"))
+                if (filterItems.isNotEmpty() || includeBlank || dateItems.isNotEmpty()) {
+                    val allowed = LinkedHashSet<String>()
+                    for (item in filterItems) {
+                        val v = item.attr("val")
+                        if (v != null) allowed.add(v)
+                    }
+                    if (includeBlank) allowed.add("")
+                    if (allowed.isNotEmpty() || dateItems.isEmpty()) {
+                        colValues[absCol] = allowed
+                    }
+                    if (dateItems.isNotEmpty()) {
+                        val parsedDates = dateItems.mapNotNull { di ->
+                            val y = di.int("year") ?: return@mapNotNull null
+                            SheetDateGroupCriterion(
+                                year = y,
+                                month = di.int("month"),
+                                day = di.int("day"),
+                                hour = di.int("hour"),
+                                minute = di.int("minute"),
+                                second = di.int("second"),
+                                grouping = di.attr("dateTimeGrouping")?.trim()?.lowercase(Locale.ROOT).orEmpty().ifEmpty { "day" }
+                            )
+                        }
+                        if (parsedDates.isNotEmpty()) {
+                            dateGroupFilters[absCol] = parsedDates
+                        }
+                    }
+                    activeCols.add(absCol)
+                }
+            } else if (customNode != null) {
+                val criteria = customNode.all("customFilter").map { cf ->
+                    val v = cf.attr("val").orEmpty()
+                    val op = cf.attr("operator")?.trim().orEmpty().ifEmpty { "equal" }
+                    SheetCustomFilterCriterion(operator = op, value = v)
+                }
+                if (criteria.isNotEmpty()) {
+                    customFilters[absCol] = SheetCustomFilterRule(
+                        matchAll = xmlBool(customNode.attr("and")),
+                        criteria = criteria
+                    )
+                    activeCols.add(absCol)
+                }
+            } else if (fc.children.isNotEmpty()) {
+                activeCols.add(absCol)
+            }
+        }
+
+        var sortCol = -1
+        var sortAsc = true
+        node.child("sortState")?.child("sortCondition")?.let { sc ->
+            parseA1Range(sc.attr("ref"))?.let { sr ->
+                if (sr[2] in firstCol..lastCol) {
+                    sortCol = sr[2]
+                    sortAsc = !xmlBool(sc.attr("descending"))
+                }
+            }
+        }
+
+        return SheetAutoFilter(
+            headerRow = headerRow,
+            lastRow = lastRow,
+            firstCol = firstCol,
+            lastCol = lastCol,
+            initialColumnValues = colValues,
+            initialCustomFilters = customFilters,
+            initialDateGroupFilters = dateGroupFilters,
+            initialActiveCols = activeCols,
+            initialSortCol = sortCol,
+            initialSortAsc = sortAsc
+        )
+    }
+
+    private fun parseLooseDateTimeParts(text: String): IntArray? {
+        val trimmed = text.trim()
+        if (trimmed.length < 8) return null
+        val datePart = trimmed.substringBefore(' ').substringBefore('T')
+        val timePart = if (trimmed.length > datePart.length) trimmed.substring(datePart.length + 1).trim() else ""
+        val sep = when {
+            datePart.count { it == '-' } == 2 -> '-'
+            datePart.count { it == '.' } == 2 -> '.'
+            datePart.count { it == '/' } == 2 -> '/'
+            else -> return null
+        }
+        val parts = datePart.split(sep)
+        if (parts.size != 3) return null
+        val a = parts[0].toIntOrNull() ?: return null
+        val b = parts[1].toIntOrNull() ?: return null
+        val c = parts[2].toIntOrNull() ?: return null
+        val y: Int
+        val m: Int
+        val d: Int
+        if (parts[0].length == 4 && a in 1900..2200) {
+            y = a; m = b; d = c
+        } else if (parts[2].length == 4 && c in 1900..2200) {
+            y = c
+            if (sep == '.') { d = a; m = b }
+            else if (a > 12) { d = a; m = b }
+            else { m = a; d = b }
+        } else {
+            return null
+        }
+        if (m !in 1..12 || d !in 1..31) return null
+        var hh = 0
+        var mm = 0
+        var ss = 0
+        if (timePart.isNotEmpty()) {
+            val tp = timePart.split(':')
+            hh = tp.getOrNull(0)?.filter { it.isDigit() }?.toIntOrNull()?.coerceIn(0, 23) ?: 0
+            mm = tp.getOrNull(1)?.filter { it.isDigit() }?.toIntOrNull()?.coerceIn(0, 59) ?: 0
+            ss = tp.getOrNull(2)?.substringBefore('.')?.filter { it.isDigit() }?.toIntOrNull()?.coerceIn(0, 59) ?: 0
+        }
+        return intArrayOf(y, m, d, hh, mm, ss)
+    }
+
+    private fun matchesDateGroupCriterion(parts: IntArray, crit: SheetDateGroupCriterion): Boolean {
+        if (parts[0] != crit.year) return false
+        val g = crit.grouping
+        if (g == "year") return true
+        if (crit.month != null && parts[1] != crit.month) return false
+        if (g == "month") return true
+        if (crit.day != null && parts[2] != crit.day) return false
+        if (g == "day") return true
+        if (crit.hour != null && parts[3] != crit.hour) return false
+        if (g == "hour") return true
+        if (crit.minute != null && parts[4] != crit.minute) return false
+        if (g == "minute") return true
+        if (crit.second != null && parts[5] != crit.second) return false
+        return true
+    }
+
+    private fun resolveAutoFilterFormattedValues(
+        af: SheetAutoFilter,
+        grid: SparseSheetGrid,
+        rawValues: Map<Long, String>,
+        evaluatedFormulas: Map<Long, Any?> = emptyMap(),
+        conditionalTexts: Map<Long, String> = emptyMap()
+    ): SheetAutoFilter {
+        if ((af.initialColumnValues.isEmpty() && af.initialDateGroupFilters.isEmpty()) || grid.isEmpty() || af.headerRow >= grid.size) return af
+        val resolved = HashMap<Int, Set<String>>(af.initialColumnValues.size + af.initialDateGroupFilters.size)
+        val dataStart = (af.headerRow + 1).coerceAtMost(grid.size)
+        val dataEnd = (if (af.lastRow > af.headerRow) af.lastRow else grid.size - 1).coerceIn(af.headerRow, grid.size - 1)
+        val targetCols = LinkedHashSet<Int>().apply {
+            addAll(af.initialColumnValues.keys)
+            addAll(af.initialDateGroupFilters.keys)
+        }
+        for (col in targetCols) {
+            val xmlVals = af.initialColumnValues[col].orEmpty()
+            val dateCriteria = af.initialDateGroupFilters[col].orEmpty()
+            val out = LinkedHashSet<String>(xmlVals)
+            val xmlNums = xmlVals.mapNotNull { it.trim().toDoubleOrNull() }
+            for (r in dataStart..dataEnd) {
+                val coordKey = packCoord(r, col)
+                val display = if (conditionalTexts.isNotEmpty()) conditionalTexts[coordKey] ?: grid.cellOrEmpty(r, col) else grid.cellOrEmpty(r, col)
+                if (display in out) continue
+                val formulaDouble = evaluatedFormulas[coordKey] as? Double
+                val raw = rawValues[coordKey] ?: formulaDouble?.toString()
+                var matched = false
+                if (raw != null) {
+                    if (raw in xmlVals) {
+                        matched = true
+                    } else if (xmlNums.isNotEmpty()) {
+                        val rn = formulaDouble ?: raw.trim().toDoubleOrNull()
+                        if (rn != null && xmlNums.any { abs(it - rn) < 1e-9 }) {
+                            matched = true
+                        }
+                    }
+                    if (!matched && dateCriteria.isNotEmpty()) {
+                        val serial = formulaDouble ?: raw.trim().toDoubleOrNull()
+                        val parts = if (serial != null) ExcelNumberFormat.serialToDateTimeParts(serial, use1904DateSystem) else null
+                        if (parts != null && dateCriteria.any { matchesDateGroupCriterion(parts, it) }) {
+                            matched = true
+                        }
+                    }
+                }
+                if (!matched && dateCriteria.isNotEmpty() && display.isNotBlank()) {
+                    val parts = parseLooseDateTimeParts(display)
+                    if (parts != null && dateCriteria.any { matchesDateGroupCriterion(parts, it) }) {
+                        matched = true
+                    }
+                }
+                if (matched) out.add(display)
+            }
+            resolved[col] = out
+        }
+        return af.copy(initialColumnValues = resolved)
+    }
+
+    private fun parseAutoFilterForSheet(
+        sheetBytes: ByteArray,
+        sheetPath: String,
+        zipEntries: Map<String, ByteArray>
+    ): SheetAutoFilter? {
+        try {
+            val directNodes = xmlSubtrees(sheetBytes, setOf("autoFilter"))
+            for (af in directNodes) {
+                parseAutoFilterNode(af)?.let { return it }
+            }
+            val dir = sheetPath.substringBeforeLast('/', "")
+            val fileName = sheetPath.substringAfterLast('/')
+            val relsPath = if (dir.isEmpty()) "_rels/$fileName.rels" else "$dir/_rels/$fileName.rels"
+            val relsBytes = zipEntries[relsPath] ?: return null
+            val relsRoot = DmlNode.parse(relsBytes) ?: return null
+            val tablePaths = ArrayList<String>()
+            for (rel in relsRoot.all("Relationship")) {
+                val type = rel.attr("Type").orEmpty()
+                val target = rel.attr("Target").orEmpty()
+                if (target.isBlank()) continue
+                if (type.endsWith("/table", ignoreCase = true) || target.contains("table", ignoreCase = true)) {
+                    val clean = target.replace('\\', '/')
+                    val resolved = if (clean.startsWith("/")) {
+                        OfficeZipContainerLoader.normalizeZipPath(clean.trimStart('/'))
+                    } else if (dir.isEmpty()) {
+                        OfficeZipContainerLoader.normalizeZipPath(clean)
+                    } else {
+                        OfficeZipContainerLoader.normalizeZipPath("$dir/$clean")
+                    }
+                    if (zipEntries.containsKey(resolved)) tablePaths.add(resolved)
+                }
+            }
+            for (tp in tablePaths) {
+                val tblBytes = zipEntries[tp] ?: continue
+                val tblRoot = DmlNode.parse(tblBytes) ?: continue
+                tblRoot.child("autoFilter")?.let { afNode ->
+                    parseAutoFilterNode(afNode)?.let { return it }
+                }
+                val headerRowCount = tblRoot.int("headerRowCount") ?: 1
+                if (headerRowCount > 0) {
+                    parseA1Range(tblRoot.attr("ref"))?.let { b ->
+                        val totals = (tblRoot.int("totalsRowCount") ?: 0).coerceAtLeast(0)
+                        val hdrRow = b[0].coerceIn(0, MAX_SHEET_ROWS - 1)
+                        val firstCol = b[2].coerceIn(0, MAX_SHEET_COLS - 1)
+                        val endRow = (b[1] - totals).coerceAtLeast(hdrRow)
+                        return SheetAutoFilter(
+                            headerRow = hdrRow,
+                            lastRow = endRow.coerceIn(hdrRow, MAX_SHEET_ROWS - 1),
+                            firstCol = firstCol,
+                            lastCol = b[3].coerceIn(firstCol, MAX_SHEET_COLS - 1)
+                        )
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+        return null
+    }
+
     private fun parseWorksheetRaw(
         name: String,
         sheetBytes: ByteArray,
@@ -1501,9 +2114,12 @@ class OoxmlSpreadsheetSession(
         val colStyles = HashMap<Int, SheetCellStyle>()
         val rowStyles = HashMap<Int, SheetCellStyle>()
         val rowHeights = HashMap<Int, Float>()
+        val baseRowHeights = HashMap<Int, Float>()
+        val hiddenRows = HashSet<Int>()
         val flags = HashMap<Int, ByteArray>()
         val formatColors = HashMap<Long, Int>()
         val fills = HashMap<Long, Int>()
+        val numericOverrides = HashMap<Long, Double>()
         val mergedRegions = ArrayList<MergedCellRegion>()
         var showGridLines = true
         var defaultRowHeight = Math.round(defaultFontSize * 1.364f * 4f) / 4f * PX_PER_PT
@@ -1573,16 +2189,17 @@ class OoxmlSpreadsheetSession(
                                     currentRowActive = true
                                     currentRowIdx = targetRowIdx
                                     var hasRowMeta = false
+                                    val explicitHt = parser.getAttributeValue(null, "ht")?.toFloatOrNull()
+                                    if (explicitHt != null && explicitHt >= 0f) {
+                                        baseRowHeights[targetRowIdx] = explicitHt * PX_PER_PT
+                                    }
                                     if (xmlBool(parser.getAttributeValue(null, "hidden"))) {
                                         rowHeights[targetRowIdx] = 0f
+                                        hiddenRows.add(targetRowIdx)
                                         hasRowMeta = true
-                                    } else {
-                                        parser.getAttributeValue(null, "ht")?.toFloatOrNull()?.let {
-                                            if (it >= 0f) {
-                                                rowHeights[targetRowIdx] = it * PX_PER_PT
-                                                hasRowMeta = true
-                                            }
-                                        }
+                                    } else if (explicitHt != null && explicitHt >= 0f) {
+                                        rowHeights[targetRowIdx] = explicitHt * PX_PER_PT
+                                        hasRowMeta = true
                                     }
                                     if (xmlBool(parser.getAttributeValue(null, "customFormat"))) {
                                         parser.getAttributeValue(null, "s")?.toIntOrNull()?.let { xfStyles.getOrNull(it)?.style }?.let {
@@ -1657,6 +2274,7 @@ class OoxmlSpreadsheetSession(
                                     val xfSpec = xfStyles.getOrNull(currentCellStyleIdx)
                                     val packedCoord = packCoord(currentRowIdx, currentColIdx)
                                     var kind = 0
+                                    var numericRaw: Double? = null
                                     var fmt: ExcelNumberFormat.Result? = null
                                     val resolved = when (currentCellType) {
                                         "s" -> {
@@ -1666,12 +2284,16 @@ class OoxmlSpreadsheetSession(
                                         "b" -> { kind = SheetCellFlags.BOOL; if (rawVal == "1" || rawVal.equals("true", ignoreCase = true)) "TRUE" else "FALSE" }
                                         "e" -> { kind = SheetCellFlags.ERROR; rawVal }
                                         "inlineStr" -> rawText
-                                        "str", "d" -> rawText
+                                        "str" -> rawText
+                                        "d" -> { kind = SheetCellFlags.DATE; rawText }
                                         else -> {
                                             val numVal = rawVal.toDoubleOrNull()
                                             if (numVal != null) {
                                                 val res = ExcelNumberFormat.format(numVal, xfSpec?.numFmtId ?: 0, xfSpec?.formatCode, use1904DateSystem)
-                                                kind = SheetCellFlags.NUMBER or (if (res.general) SheetCellFlags.GENERAL else 0)
+                                                kind = SheetCellFlags.NUMBER or
+                                                    (if (res.general) SheetCellFlags.GENERAL else 0) or
+                                                    (if (res.isDate) SheetCellFlags.DATE else 0)
+                                                numericRaw = numVal
                                                 fmt = res
                                                 res.text
                                             } else {
@@ -1699,6 +2321,15 @@ class OoxmlSpreadsheetSession(
                                         if (resolved.isNotEmpty()) populatedCells++
                                         if (currentColIdx > maxColSeen) maxColSeen = currentColIdx
                                         if (kind != 0 && resolved.isNotEmpty()) rowFlags(flags, currentRowIdx, currentColIdx, kind)
+                                        numericRaw?.let { rawD ->
+                                            putSparseNumericOverride(
+                                                numericOverrides,
+                                                packedCoord,
+                                                resolved,
+                                                rawD,
+                                                force = (kind and SheetCellFlags.DATE) != 0
+                                            )
+                                        }
                                         fmt?.let { f ->
                                             f.color?.let { if (formatColors.size < 250_000) formatColors[packedCoord] = it }
                                             if (f.fillAt >= 0 && fills.size < 250_000) fills[packedCoord] = (f.fillAt shl 16) or f.fillChar.code
@@ -1738,6 +2369,8 @@ class OoxmlSpreadsheetSession(
             mergedRegions = mergedRegions,
             formulaXf = formulaXf,
             rowHeights = rowHeights,
+            baseRowHeights = baseRowHeights,
+            hiddenRows = hiddenRows,
             flags = flags,
             formatColors = formatColors,
             fills = fills,
@@ -1746,7 +2379,8 @@ class OoxmlSpreadsheetSession(
             colWidthMap = colWidthsMap,
             showGridLines = showGridLines,
             defaultRowHeightPx = defaultRowHeight,
-            defaultColWidthPx = defaultColWidth
+            defaultColWidthPx = defaultColWidth,
+            numericOverrides = numericOverrides
         )
     }
 

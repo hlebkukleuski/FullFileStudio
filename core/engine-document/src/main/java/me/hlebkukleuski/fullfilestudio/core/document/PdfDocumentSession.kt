@@ -53,7 +53,15 @@ class PdfDocumentSession(
     private val matrix = Matrix()
     private val pageTextCache = ConcurrentHashMap<Int, String>()
 
-    private val readableSource = ZeroCacheReadableSource(pfd)
+    // Android 15+ PdfRenderer(pfd) (MediaProvider APEX libpdfclient) detaches/consumes the
+    // ParcelFileDescriptor it receives. Duplicate the FD beforehand so ZeroCacheReadableSource
+    // and PdfStructureTextExtractor retain an independent valid descriptor for Os.pread().
+    private val structurePfd: ParcelFileDescriptor? = try {
+        ParcelFileDescriptor.dup(pfd.fileDescriptor)
+    } catch (_: Throwable) {
+        null
+    }
+    private val readableSource = ZeroCacheReadableSource(structurePfd ?: pfd)
     override val isCopyRestricted: Boolean = PdfPermissionParser.isCopyRestricted(readableSource)
     private var structureTextExtractor: PdfStructureTextExtractor? = null
 
@@ -242,13 +250,191 @@ class PdfDocumentSession(
                     if (contentsList.isEmpty()) return@use null
 
                     val sb = StringBuilder()
-                    fun appendNormalizedBoxLine(rect: RectF, text: String) {
+                    var lazyStructureAll: List<NativeBoundsTagCodec.ParsedTag>? = null
+                    fun getStructureParsedLines(): List<NativeBoundsTagCodec.ParsedTag> {
+                        lazyStructureAll?.let { return it }
+                        val parsed = try {
+                            synchronized(textExtractLock) {
+                                val extractor = structureTextExtractor ?: PdfStructureTextExtractor(readableSource).also {
+                                    structureTextExtractor = it
+                                }
+                                extractor.extractPageTextWithBoxes(cleanIdx)
+                                    .lineSequence()
+                                    .mapNotNull { NativeBoundsTagCodec.parseLine(it) }
+                                    .toList()
+                            }
+                        } catch (_: Throwable) {
+                            emptyList()
+                        }
+                        lazyStructureAll = parsed
+                        return parsed
+                    }
+                    fun getStructureRotatedQuads(): List<NativeBoundsTagCodec.ParsedTag> =
+                        getStructureParsedLines().filter { !it.isAxisAligned }
+
+                    // Android 15+ PdfRenderer.getTextContents() (PDFium) frequently returns empty
+                    // getBounds() lists or stepped per-glyph axis-aligned RectF bounds for rotated
+                    // runs, which breaks horizontal row clustering or strips all coordinates.
+                    // Whenever bounds are missing or rotated/mismatched, prefer exact CTM×Tm quads
+                    // from PdfStructureTextExtractor when it covers the page text faithfully.
+                    var pageHasMissingBounds = false
+                    var pageHasRotatedOrMismatchedBounds = false
+                    var totalNativeNonWsChars = 0
+                    for (item in contentsList) {
+                        if (item == null) continue
+                        val itemClass = item.javaClass
+                        val rawText = (itemClass.getMethod("getText").invoke(item) as? String)?.trim() ?: continue
+                        if (rawText.isEmpty()) continue
+                        totalNativeNonWsChars += rawText.count { !it.isWhitespace() }
+                        @Suppress("UNCHECKED_CAST")
+                        val rawBoundsList = try {
+                            itemClass.getMethod("getBounds").invoke(item) as? List<RectF>
+                        } catch (_: Throwable) {
+                            null
+                        }
+                        val lines = rawText.lines().map { it.trim() }.filter { it.isNotEmpty() }
+                        if (rawBoundsList.isNullOrEmpty()) {
+                            pageHasMissingBounds = true
+                        } else {
+                            val hasTallOrStepped = rawBoundsList.any { it.height() > it.width() * 1.45f }
+                            val clustered = clusterPdfContentBoundsIntoLineRects(rawBoundsList)
+                            if (hasTallOrStepped || (lines.size >= 2 && clustered.size != lines.size && rawBoundsList.size != lines.size)) {
+                                pageHasRotatedOrMismatchedBounds = true
+                            }
+                        }
+                    }
+
+                    if ((pageHasMissingBounds || pageHasRotatedOrMismatchedBounds) && totalNativeNonWsChars > 0) {
+                        val structureLines = getStructureParsedLines()
+                        val hasAnyRotatedQuad = structureLines.any { !it.isAxisAligned }
+                        val structureNonWsChars = structureLines.sumOf { t -> t.text.count { !it.isWhitespace() } }
+                        val structureCoversPage = structureLines.isNotEmpty() &&
+                            structureNonWsChars * 100 >= totalNativeNonWsChars * 75
+                        if (structureCoversPage && (pageHasMissingBounds || hasAnyRotatedQuad)) {
+                            val structSb = StringBuilder()
+                            for (tag in structureLines) {
+                                structSb.append(
+                                    NativeBoundsTagCodec.formatNormalizedQuadLine(
+                                        tlX = tag.tlX, tlY = tag.tlY,
+                                        trX = tag.trX, trY = tag.trY,
+                                        brX = tag.brX, brY = tag.brY,
+                                        blX = tag.blX, blY = tag.blY,
+                                        text = tag.text
+                                    )
+                                ).append('\n')
+                            }
+                            val result = structSb.toString().trim()
+                            if (result.isNotEmpty()) return@use result
+                        }
+                    }
+
+                    fun appendNormalizedBoxLine(rect: RectF, text: String, sourceBounds: List<RectF>? = null) {
                         val cleanText = text.trim()
                         if (cleanText.isEmpty()) return
                         val lNorm = (rect.left / pageW).coerceIn(0f, 0.99f)
                         val tNorm = (rect.top / pageH).coerceIn(0f, 0.99f)
                         val rNorm = (rect.right / pageW).coerceIn(lNorm + 0.005f, 1f)
                         val bNorm = (rect.bottom / pageH).coerceIn(tNorm + 0.005f, 1f)
+
+                        // Detect rotated runs (tall narrow rect or diagonal multi-rect progression) and
+                        // cross-reference exact CTM×Tm quads from PdfStructureTextExtractor when available.
+                        val isTallNarrow = rect.height() > rect.width() * 1.65f && cleanText.length >= 3
+                        val isMultiBoundsRotated = if (sourceBounds != null && sourceBounds.size >= 2) {
+                            val dx = sourceBounds.last().centerX() - sourceBounds.first().centerX()
+                            val dy = sourceBounds.last().centerY() - sourceBounds.first().centerY()
+                            kotlin.math.hypot(dx.toDouble(), dy.toDouble()) > 8.0 &&
+                                kotlin.math.abs(dy) > kotlin.math.abs(dx) * 0.28f
+                        } else {
+                            false
+                        }
+
+                        if (isTallNarrow || isMultiBoundsRotated) {
+                            val rCx = (lNorm + rNorm) * 0.5f
+                            val rCy = (tNorm + bNorm) * 0.5f
+                            val matchedQuad = getStructureRotatedQuads().minByOrNull { q ->
+                                val qCx = (q.tlX + q.trX + q.brX + q.blX) * 0.25f
+                                val qCy = (q.tlY + q.trY + q.brY + q.blY) * 0.25f
+                                val textScore = if (q.text.equals(cleanText, ignoreCase = true) ||
+                                    q.text.contains(cleanText, ignoreCase = true) ||
+                                    cleanText.contains(q.text, ignoreCase = true)
+                                ) 0f else 2f
+                                textScore + kotlin.math.hypot((qCx - rCx).toDouble(), (qCy - rCy).toDouble()).toFloat()
+                            }?.takeIf { q ->
+                                val qCx = (q.tlX + q.trX + q.brX + q.blX) * 0.25f
+                                val qCy = (q.tlY + q.trY + q.brY + q.blY) * 0.25f
+                                val near = kotlin.math.hypot((qCx - rCx).toDouble(), (qCy - rCy).toDouble()) <= 0.16
+                                val textMatches = q.text.equals(cleanText, ignoreCase = true) ||
+                                    q.text.contains(cleanText, ignoreCase = true) ||
+                                    cleanText.contains(q.text, ignoreCase = true)
+                                near && textMatches
+                            }
+
+                            if (matchedQuad != null) {
+                                sb.append(
+                                    NativeBoundsTagCodec.formatNormalizedQuadLine(
+                                        tlX = matchedQuad.tlX, tlY = matchedQuad.tlY,
+                                        trX = matchedQuad.trX, trY = matchedQuad.trY,
+                                        brX = matchedQuad.brX, brY = matchedQuad.brY,
+                                        blX = matchedQuad.blX, blY = matchedQuad.blY,
+                                        text = cleanText
+                                    )
+                                ).append('\n')
+                                return
+                            }
+
+                            if (isMultiBoundsRotated && sourceBounds != null && sourceBounds.size >= 2) {
+                                val f = sourceBounds.first()
+                                val l = sourceBounds.last()
+                                val dx = l.centerX() - f.centerX()
+                                val dy = l.centerY() - f.centerY()
+                                val len = kotlin.math.hypot(dx.toDouble(), dy.toDouble()).toFloat().coerceAtLeast(1f)
+                                val ux = dx / len
+                                val uy = dy / len
+                                val vx = -uy
+                                val vy = ux
+                                // Project each glyph/word rect onto the perpendicular line-height axis
+                                // instead of min(w, h) so ±90° per-glyph runs (where width is font height
+                                // and height is narrow glyph advance) retain full line thickness.
+                                val axisNorm = (kotlin.math.abs(ux) + kotlin.math.abs(uy)).coerceAtLeast(1f)
+                                val axisNormSq = axisNorm * axisNorm
+                                val halfH = (sourceBounds.map { b ->
+                                    (kotlin.math.abs(uy) * b.width() + kotlin.math.abs(ux) * b.height()) / axisNormSq
+                                }.average().toFloat() * 0.5f).coerceAtLeast(4f)
+                                val halfAlongF = ((kotlin.math.abs(ux) * f.width() + kotlin.math.abs(uy) * f.height()) / axisNormSq * 0.5f)
+                                    .coerceAtLeast(2f)
+                                val halfAlongL = ((kotlin.math.abs(ux) * l.width() + kotlin.math.abs(uy) * l.height()) / axisNormSq * 0.5f)
+                                    .coerceAtLeast(2f)
+                                val startX = f.centerX() - ux * halfAlongF
+                                val startY = f.centerY() - uy * halfAlongF
+                                val endX = l.centerX() + ux * halfAlongL
+                                val endY = l.centerY() + uy * halfAlongL
+                                sb.append(
+                                    NativeBoundsTagCodec.formatNormalizedQuadLine(
+                                        tlX = (startX - vx * halfH) / pageW, tlY = (startY - vy * halfH) / pageH,
+                                        trX = (endX - vx * halfH) / pageW, trY = (endY - vy * halfH) / pageH,
+                                        brX = (endX + vx * halfH) / pageW, brY = (endY + vy * halfH) / pageH,
+                                        blX = (startX + vx * halfH) / pageW, blY = (startY + vy * halfH) / pageH,
+                                        text = cleanText
+                                    )
+                                ).append('\n')
+                                return
+                            }
+
+                            if (isTallNarrow) {
+                                // Standard vertical Y-axis orientation (-90° bottom-to-top) fallback when structure stream is unavailable
+                                sb.append(
+                                    NativeBoundsTagCodec.formatNormalizedQuadLine(
+                                        tlX = lNorm, tlY = bNorm,
+                                        trX = lNorm, trY = tNorm,
+                                        brX = rNorm, brY = tNorm,
+                                        blX = rNorm, blY = bNorm,
+                                        text = cleanText
+                                    )
+                                ).append('\n')
+                                return
+                            }
+                        }
+
                         sb.append(
                             String.format(
                                 Locale.US,
@@ -294,7 +480,71 @@ class PdfDocumentSession(
                             mergedVisualRows.add(RectF(lr))
                         }
 
+                        val isCollinearRotatedSingleLine = if (lines.size == 1 && !rawBoundsList.isNullOrEmpty() && rawBoundsList.size >= 2) {
+                            val firstB = rawBoundsList.first()
+                            val lastB = rawBoundsList.last()
+                            val ddx = lastB.centerX() - firstB.centerX()
+                            val ddy = lastB.centerY() - firstB.centerY()
+                            val span = kotlin.math.hypot(ddx.toDouble(), ddy.toDouble()).toFloat()
+                            if (span > 12f && kotlin.math.abs(ddy) > kotlin.math.abs(ddx) * 0.28f) {
+                                val ux = ddx / span
+                                val uy = ddy / span
+                                val axisNorm = (kotlin.math.abs(ux) + kotlin.math.abs(uy)).coerceAtLeast(1f)
+                                val axisNormSq = axisNorm * axisNorm
+                                var avgW = 0f
+                                var avgH = 0f
+                                var avgPerp = 0f
+                                for (b in rawBoundsList) {
+                                    avgW += b.width()
+                                    avgH += b.height()
+                                    avgPerp += (kotlin.math.abs(uy) * b.width() + kotlin.math.abs(ux) * b.height()) / axisNormSq
+                                }
+                                avgW /= rawBoundsList.size
+                                avgH /= rawBoundsList.size
+                                avgPerp = (avgPerp / rawBoundsList.size).coerceAtLeast(6f)
+                                val isNearVerticalDownward = ddy > 0f &&
+                                    kotlin.math.abs(ddx) <= kotlin.math.abs(ddy) * 0.18f
+                                val charsPerRect = lines[0].length.toFloat() / rawBoundsList.size.toFloat()
+                                val isPerGlyphRun = charsPerRect <= 1.65f
+                                val looksLikeWrappedHorizontalColumn = isNearVerticalDownward &&
+                                    avgW > avgH * 1.05f &&
+                                    !isPerGlyphRun
+                                // Per-glyph ±90° vertical runs (e.g. "ILLICIT") have font height as width
+                                // and narrow glyph advance as height, so avgW / avgH can exceed 2.2.
+                                val maxAspect = if (isPerGlyphRun) 5.0f else 2.2f
+                                var monotonicAndCollinear = !looksLikeWrappedHorizontalColumn && avgW <= avgH * maxAspect
+                                var prevProj = -Float.MAX_VALUE
+                                for (b in rawBoundsList) {
+                                    val px = b.centerX() - firstB.centerX()
+                                    val py = b.centerY() - firstB.centerY()
+                                    val proj = px * ux + py * uy
+                                    val perp = kotlin.math.abs(-px * uy + py * ux)
+                                    if (proj < prevProj - avgPerp * 0.4f || perp > avgPerp * 0.75f) {
+                                        monotonicAndCollinear = false
+                                        break
+                                    }
+                                    prevProj = proj
+                                }
+                                monotonicAndCollinear
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+
                         when {
+                            isCollinearRotatedSingleLine && rawBoundsList != null -> {
+                                var minL = Float.MAX_VALUE; var minT = Float.MAX_VALUE
+                                var maxR = -Float.MAX_VALUE; var maxB = -Float.MAX_VALUE
+                                for (b in rawBoundsList) {
+                                    if (b.left < minL) minL = b.left
+                                    if (b.top < minT) minT = b.top
+                                    if (b.right > maxR) maxR = b.right
+                                    if (b.bottom > maxB) maxB = b.bottom
+                                }
+                                appendNormalizedBoxLine(RectF(minL, minT, maxR, maxB), lines[0], sourceBounds = rawBoundsList)
+                            }
                             !rawBoundsList.isNullOrEmpty() && rawBoundsList.size == lines.size -> {
                                 for (i in lines.indices) appendNormalizedBoxLine(rawBoundsList[i], lines[i])
                             }
@@ -507,11 +757,11 @@ class PdfDocumentSession(
         val start = startPage.coerceIn(0, (total - 1).coerceAtLeast(0))
         for (i in start until total) {
             if (isClosed) return -1L
-            if (getPageText(i).contains(query, ignoreCase = true)) return i.toLong()
+            if (NativeBoundsTagCodec.stripMarkers(getPageText(i)).contains(query, ignoreCase = true)) return i.toLong()
         }
         for (i in 0 until start) {
             if (isClosed) return -1L
-            if (getPageText(i).contains(query, ignoreCase = true)) return i.toLong()
+            if (NativeBoundsTagCodec.stripMarkers(getPageText(i)).contains(query, ignoreCase = true)) return i.toLong()
         }
         return -1L
     }
@@ -527,7 +777,8 @@ class PdfDocumentSession(
             structureTextExtractor = null
             pageTextCache.clear()
         }
-        readableSource.close()
+        try { readableSource.close() } catch (_: Exception) {}
+        try { structurePfd?.close() } catch (_: Exception) {}
         try { pfd.close() } catch (_: Exception) {}
     }
 }

@@ -447,6 +447,8 @@ internal class SvgDoc private constructor() {
 
     private class Builder(val doc: SvgDoc, val rules: List<SvgCssRule>, val idMap: Map<String, XElem>, val maxDepth: Int) {
         var count = 0
+        var useExpansions = 0
+        val activeUseTargets = HashSet<XElem>()
 
         fun tagName(x: XElem): String? {
             if (x.ns != null && x.ns != SvgXml.SVG_NS) return null
@@ -463,7 +465,7 @@ internal class SvgDoc private constructor() {
             if (tag == "a") tag = "g"
             val node = parseElement(x, parent, tag, ignoreIds)
             when (tag) {
-                "text" -> parseText(x, node)
+                "text" -> parseText(x, node, depth + 1)
                 "use" -> parseUse(x, origin, node, depth + 1)
                 else -> for (c in x.children) parseNode(c, origin, node, ignoreIds, depth + 1)
             }
@@ -561,7 +563,7 @@ internal class SvgDoc private constructor() {
             }
             for (r in rules) if (r.selector.matches(x)) for (d in r.declarations) writeDecl(d)
             x.attr("style")?.let { st -> for (d in SvgCss.declarations(st)) writeDecl(d) }
-            if (++count > 1_000_000) throw SvgXmlException("too many nodes")
+            if (++count > 100_000) throw SvgXmlException("too many nodes")
             val node = SvgNode(doc, tag, null)
             node.attrs.addAll(list)
             append(parent, node)
@@ -576,15 +578,21 @@ internal class SvgDoc private constructor() {
 
         fun parseUse(x: XElem, origin: XElem, node: SvgNode, depth: Int) {
             val link = resolveHref(x) ?: return
-            if (link === x || link === origin) return
+            if (link === x || link === origin || link in activeUseTargets) return
             if (tagName(link) == null) return
+            if (++useExpansions > 10_000) throw SvgXmlException("too many <use> expansions")
             for (d in link.descendants().drop(1)) {
                 if (d is XElem && d.local == "use" && (d.ns == null || d.ns == SvgXml.SVG_NS)) {
                     val l2 = resolveHref(d)
-                    if (l2 != null && (l2 === x || l2 === link)) return
+                    if (l2 != null && (l2 === x || l2 === link || l2 in activeUseTargets)) return
                 }
             }
-            parseNode(link, x, node, true, depth + 1)
+            activeUseTargets.add(link)
+            try {
+                parseNode(link, x, node, true, depth + 1)
+            } finally {
+                activeUseTargets.remove(link)
+            }
         }
 
         fun spaceOf(n: SvgNode, def: Boolean): Boolean = when (n.rawAttr("space")) { "preserve" -> true; null -> def; else -> false }
@@ -601,13 +609,14 @@ internal class SvgDoc private constructor() {
             return sb.toString()
         }
 
-        fun parseText(x: XElem, node: SvgNode) {
+        fun parseText(x: XElem, node: SvgNode, depth: Int) {
             val space = if (node.hasAttr("space")) spaceOf(node, false) else node.ancestors().firstOrNull { it.hasAttr("space") }?.let { spaceOf(it, false) } ?: false
-            parseTextImpl(x, node, space)
+            parseTextImpl(x, node, space, depth)
             trimTextNodes(node, space)
         }
 
-        fun parseTextImpl(x: XElem, parent: SvgNode, space: Boolean) {
+        fun parseTextImpl(x: XElem, parent: SvgNode, space: Boolean, depth: Int) {
+            if (depth > maxDepth) throw SvgXmlException("depth")
             for (c in x.children) {
                 if (c is XText) { append(parent, SvgNode(doc, null, trimText(c.text, space))); continue }
                 c as XElem
@@ -629,7 +638,7 @@ internal class SvgDoc private constructor() {
                             if (t.isNotEmpty()) append(n, SvgNode(doc, null, trimText(t, sp)))
                         }
                     }
-                } else parseTextImpl(c, n, sp)
+                } else parseTextImpl(c, n, sp, depth + 1)
             }
         }
 

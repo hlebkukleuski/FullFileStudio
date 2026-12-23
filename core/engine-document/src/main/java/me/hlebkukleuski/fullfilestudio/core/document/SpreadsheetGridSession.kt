@@ -201,6 +201,7 @@ object SheetCellFlags {
     const val BOOL = 2
     const val ERROR = 4
     const val GENERAL = 8
+    const val DATE = 16
 }
 
 class SheetGridGeometry(
@@ -226,10 +227,74 @@ class SheetGridGeometry(
     fun screenY(contentY: Float): Float = headerHeight + contentY - effY
 }
 
+data class SheetCustomFilterCriterion(
+    val operator: String,
+    val value: String
+)
+
+data class SheetCustomFilterRule(
+    val matchAll: Boolean,
+    val criteria: List<SheetCustomFilterCriterion>
+)
+
+data class SheetDateGroupCriterion(
+    val year: Int,
+    val month: Int? = null,
+    val day: Int? = null,
+    val hour: Int? = null,
+    val minute: Int? = null,
+    val second: Int? = null,
+    val grouping: String = "day"
+)
+
+sealed class SheetCompositeFilterNode {
+    data class Group(
+        val matchAll: Boolean,
+        val children: List<SheetCompositeFilterNode>
+    ) : SheetCompositeFilterNode()
+
+    data class ValueSet(
+        val col: Int,
+        val values: Set<String>
+    ) : SheetCompositeFilterNode()
+
+    data class Custom(
+        val col: Int,
+        val criterion: SheetCustomFilterCriterion
+    ) : SheetCompositeFilterNode()
+
+    fun referencesColumn(col: Int): Boolean = when (this) {
+        is ValueSet -> this.col == col
+        is Custom -> this.col == col
+        is Group -> children.any { it.referencesColumn(col) }
+    }
+
+    fun colsWithin(firstCol: Int, lastCol: Int): Boolean = when (this) {
+        is ValueSet -> col in firstCol..lastCol
+        is Custom -> col in firstCol..lastCol
+        is Group -> children.isNotEmpty() && children.all { it.colsWithin(firstCol, lastCol) }
+    }
+}
+
+data class SheetAutoFilter(
+    val headerRow: Int,
+    val lastRow: Int,
+    val firstCol: Int,
+    val lastCol: Int,
+    val initialColumnValues: Map<Int, Set<String>> = emptyMap(),
+    val initialCustomFilters: Map<Int, SheetCustomFilterRule> = emptyMap(),
+    val initialDateGroupFilters: Map<Int, List<SheetDateGroupCriterion>> = emptyMap(),
+    val initialCompositeFilters: List<SheetCompositeFilterNode> = emptyList(),
+    val initialActiveCols: Set<Int> = emptySet(),
+    val initialSortCol: Int = -1,
+    val initialSortAsc: Boolean = true
+)
+
 abstract class SpreadsheetGridSession : DocumentSession {
     @Volatile protected var isClosed = false
     @Volatile protected var lastErrorMsg: String? = null
     @Volatile protected var activeSheetIdx = 0
+    @Volatile private var stateVersionCounter = 1L
 
     data class MergedCellRegion(
         val firstRow: Int,
@@ -273,7 +338,7 @@ abstract class SpreadsheetGridSession : DocumentSession {
             val sb = StringBuilder()
             for (c in 0..maxCol) {
                 if (c > 0) sb.append('\t')
-                sb.append(cells[c] ?: "")
+                appendSanitizedSingleLineCell(sb, cells[c] ?: "")
             }
             return sb.toString()
         }
@@ -338,7 +403,12 @@ abstract class SpreadsheetGridSession : DocumentSession {
         val defaultRowHeightPx: Float = SpreadsheetCoordinateUtils.BASE_CELL_HEIGHT,
         val defaultColWidthPx: Float = SpreadsheetCoordinateUtils.BASE_CELL_WIDTH,
         val extra: Any? = null,
-        val conditional: SheetConditional = SheetConditional()
+        val conditional: SheetConditional = SheetConditional(),
+        val unhiddenRowHeightsPx: FloatArray? = null,
+        val initialHiddenRows: Set<Int> = emptySet(),
+        var autoFilter: SheetAutoFilter? = null,
+        var numericValues: Map<Long, Double> = emptyMap(),
+        val use1904DateSystem: Boolean = false
     ) {
         val colCount: Int = maxOf(
             if (rows is SparseSheetGrid) rows.maxColCount else (rows.maxOfOrNull { it.size } ?: 0),
@@ -348,6 +418,11 @@ abstract class SpreadsheetGridSession : DocumentSession {
 
         fun text(r: Int, c: Int): String =
             if (rows is SparseSheetGrid) rows.cellOrEmpty(r, c) else (rows.getOrNull(r)?.getOrNull(c) ?: "")
+
+        fun numericOverride(r: Int, c: Int): Double? =
+            if (numericValues.isEmpty()) null else numericValues[packCoord(r, c)]
+
+        fun isDateCell(r: Int, c: Int): Boolean = (flags(r, c) and SheetCellFlags.DATE) != 0
 
         fun style(r: Int, c: Int): SheetCellStyle? {
             val key = packCoord(r, c)
@@ -373,16 +448,156 @@ abstract class SpreadsheetGridSession : DocumentSession {
 
     private class SheetCache(val rowPrefix: FloatArray, val mergesByFirstRow: List<MergedCellRegion>)
 
+    private data class ColumnValueFilter(
+        val values: Set<String>,
+        val isExcludeMode: Boolean = false
+    ) {
+        fun matches(displayVal: String): Boolean =
+            if (isExcludeMode) displayVal !in values else displayVal in values
+    }
+
+    private class FilterRuntime(
+        val fromFile: Boolean,
+        val headerRow: Int,
+        val lastRow: Int,
+        val firstCol: Int,
+        val lastCol: Int,
+        val columnFilters: LinkedHashMap<Int, ColumnValueFilter> = LinkedHashMap(),
+        val customFilters: LinkedHashMap<Int, SheetCustomFilterRule> = LinkedHashMap(),
+        val compositeFilters: ArrayList<SheetCompositeFilterNode> = ArrayList(),
+        val externalActiveCols: LinkedHashSet<Int> = LinkedHashSet(),
+        var sortCol: Int = -1,
+        var sortAsc: Boolean = true,
+        var userModified: Boolean = false,
+        var displayOrder: IntArray? = null,
+        var effectiveRowHeights: FloatArray? = null
+    ) {
+        fun hasCompositeFilterOnColumn(col: Int): Boolean =
+            compositeFilters.any { it.referencesColumn(col) }
+
+        fun isColumnFiltered(col: Int): Boolean =
+            columnFilters.containsKey(col) ||
+                customFilters.containsKey(col) ||
+                externalActiveCols.contains(col) ||
+                hasCompositeFilterOnColumn(col)
+
+        val hasAnyActiveFilterOrSort: Boolean
+            get() = columnFilters.isNotEmpty() ||
+                customFilters.isNotEmpty() ||
+                compositeFilters.isNotEmpty() ||
+                externalActiveCols.isNotEmpty() ||
+                sortCol >= 0
+    }
+
     private val caches = IdentityHashMap<SheetModel, SheetCache>()
+    private val filterRuntimes = IdentityHashMap<SheetModel, FilterRuntime?>()
     private val typefaces = HashMap<String, Typeface>()
 
     companion object {
         private const val LIGHT_THEME_PAGE_FLAG = 1 shl 30
         private const val PAGE_INDEX_MASK = 0x000FFFFF
+        private const val MAX_PAGE_TEXT_ROWS = 50_000
+        private const val MAX_PAGE_TEXT_CHARS = 4_000_000
+        private const val MAX_NUMERIC_OVERRIDES = 250_000
         const val PX_PER_PT = SpreadsheetCoordinateUtils.BASE_CELL_HEIGHT / 15f
         const val PX_PER_EXCEL_PX = PX_PER_PT * 0.75f
 
         fun packCoord(row: Int, col: Int): Long = (row.toLong() shl 32) or (col.toLong() and 0xFFFFFFFFL)
+
+        private fun isValidGroupedInteger(str: String, sep: Char): Boolean {
+            val parts = str.split(sep)
+            if (parts.size < 2) return false
+            val first = parts[0]
+            if (first.length !in 1..3 || first[0] == '0' || !first.all { it in '0'..'9' }) return false
+            for (i in 1 until parts.size) {
+                val part = parts[i]
+                if (part.length != 3 || !part.all { it in '0'..'9' }) return false
+            }
+            return true
+        }
+
+        fun parseSortNumberStatic(raw: String): Double? {
+            val t = raw.trim()
+            if (t.isEmpty()) return null
+            var s = t.replace("\u00A0", "").replace("\u202F", "").replace(" ", "").replace('\u2212', '-')
+            s.toDoubleOrNull()?.let { if (it.isFinite()) return if (it == 0.0) 0.0 else it }
+            var neg = false
+            if (s.startsWith("(") && s.endsWith(")") && s.length > 2) {
+                neg = true
+                s = s.substring(1, s.length - 1)
+            }
+            if (s.startsWith("-")) { neg = !neg; s = s.substring(1) }
+            else if (s.startsWith("+")) { s = s.substring(1) }
+            val isPercent = s.endsWith("%")
+            s = s.removePrefix("$").removePrefix("€").removePrefix("£").removePrefix("¥").removePrefix("₽")
+                .removeSuffix("%").removeSuffix("₽").removeSuffix("€").removeSuffix("$").removeSuffix("£").removeSuffix("¥")
+            if (s.startsWith("(") && s.endsWith(")") && s.length > 2) {
+                neg = !neg
+                s = s.substring(1, s.length - 1)
+            }
+            if (s.startsWith("-")) { neg = !neg; s = s.substring(1) }
+            else if (s.startsWith("+")) { s = s.substring(1) }
+            if (s.isEmpty()) return null
+
+            fun finish(d: Double?): Double? = d?.takeIf { it.isFinite() }?.let {
+                val scaled = if (isPercent) it / 100.0 else it
+                val signed = if (neg) -scaled else scaled
+                if (signed == 0.0) 0.0 else signed
+            }
+
+            val commaCount = s.count { it == ',' }
+            val dotCount = s.count { it == '.' }
+            if (commaCount == 0 && dotCount <= 1) {
+                return finish(s.toDoubleOrNull())
+            }
+            if (commaCount >= 1 && dotCount >= 1) {
+                val lastComma = s.lastIndexOf(',')
+                val lastDot = s.lastIndexOf('.')
+                return if (lastDot > lastComma) {
+                    val intPart = s.substring(0, lastDot)
+                    if (dotCount == 1 && isValidGroupedInteger(intPart, ',')) {
+                        finish(s.replace(",", "").toDoubleOrNull())
+                    } else null
+                } else {
+                    val intPart = s.substring(0, lastComma)
+                    if (commaCount == 1 && isValidGroupedInteger(intPart, '.')) {
+                        finish((intPart.replace(".", "") + "." + s.substring(lastComma + 1)).toDoubleOrNull())
+                    } else null
+                }
+            }
+            if (commaCount == 1 && dotCount == 0) {
+                return if (isValidGroupedInteger(s, ',')) {
+                    finish(s.replace(",", "").toDoubleOrNull())
+                } else {
+                    finish(s.replace(',', '.').toDoubleOrNull())
+                }
+            }
+            if (commaCount >= 2 && dotCount == 0) {
+                return if (isValidGroupedInteger(s, ',')) finish(s.replace(",", "").toDoubleOrNull()) else null
+            }
+            if (dotCount >= 2 && commaCount == 0) {
+                return if (isValidGroupedInteger(s, '.')) finish(s.replace(".", "").toDoubleOrNull()) else null
+            }
+            return null
+        }
+
+        fun putSparseNumericOverride(
+            out: MutableMap<Long, Double>,
+            coordKey: Long,
+            displayText: String,
+            rawDouble: Double,
+            force: Boolean = false
+        ) {
+            if (!rawDouble.isFinite()) return
+            val parsed = if (force) null else parseSortNumberStatic(displayText)
+            if (force || parsed == null || abs(parsed - rawDouble) > 1e-9) {
+                if (out.size < MAX_NUMERIC_OVERRIDES || out.containsKey(coordKey)) {
+                    out[coordKey] = rawDouble
+                }
+            } else {
+                out.remove(coordKey)
+            }
+        }
 
         fun excelColumnWidthPx(chars: Float, maxDigitWidth: Float = 7f): Float {
             if (!chars.isFinite() || chars <= 0f) return 0f
@@ -393,7 +608,12 @@ abstract class SpreadsheetGridSession : DocumentSession {
             ((baseChars * maxDigitWidth).toInt() + 8) * PX_PER_EXCEL_PX
 
         fun rowFlags(store: HashMap<Int, ByteArray>, r: Int, c: Int, value: Int) {
-            if (value == 0 || c < 0 || c > 16383) return
+            if (c < 0 || c > 16383) return
+            if (value == 0) {
+                val existing = store[r]
+                if (existing != null && c in existing.indices) existing[c] = 0
+                return
+            }
             var row = store[r]
             if (row == null || row.size <= c) {
                 val n = ByteArray(maxOf(c + 1, (row?.size ?: 0) * 2).coerceAtMost(16384))
@@ -437,6 +657,7 @@ abstract class SpreadsheetGridSession : DocumentSession {
 
     override val pageCount: Int get() = 1
     override fun getLastError(): String? = lastErrorMsg
+    override fun getStateVersion(): Long = stateVersionCounter
 
     @Synchronized
     override fun getSheetNames(): List<String> = sheets.map { it.name }
@@ -449,10 +670,816 @@ abstract class SpreadsheetGridSession : DocumentSession {
         if (index in sheets.indices) activeSheetIdx = index
     }
 
+    private fun resolveFilterLastRow(sheet: SheetModel, headerRow: Int, declaredLastRow: Int, firstCol: Int, lastCol: Int): Int {
+        val maxIdx = (sheet.rowCount - 1).coerceAtLeast(headerRow)
+        if (declaredLastRow > headerRow) return declaredLastRow.coerceIn(headerRow, maxIdx)
+        val rows = sheet.rows
+        val hasCfTexts = sheet.conditional.texts.isNotEmpty()
+        var found = headerRow
+        if (rows is SparseSheetGrid) {
+            for (r in rows.populatedRows.tailMap(headerRow + 1, true).keys) {
+                val sr = rows.populatedRows[r] ?: continue
+                var any = false
+                for (c in firstCol..min(lastCol, sr.size - 1)) {
+                    if (sr.cellOrEmpty(c).isNotEmpty() || (hasCfTexts && sheet.displayText(r, c).isNotEmpty())) { any = true; break }
+                }
+                if (any) found = r
+            }
+        } else {
+            for (r in (headerRow + 1)..maxIdx) {
+                val rowList = rows.getOrNull(r) ?: continue
+                var any = false
+                for (c in firstCol..min(lastCol, rowList.size - 1)) {
+                    if (rowList[c].isNotEmpty() || (hasCfTexts && sheet.displayText(r, c).isNotEmpty())) { any = true; break }
+                }
+                if (any) found = r
+            }
+        }
+        return found.coerceIn(headerRow, maxIdx)
+    }
+
+    private fun filterRuntimeFor(sheet: SheetModel): FilterRuntime? {
+        if (filterRuntimes.containsKey(sheet)) return filterRuntimes[sheet]
+        val af = sheet.autoFilter
+        val rt = if (af != null && !sheet.chartSheet && sheet.rowCount > 0 && sheet.colCount > 0) {
+            val hRow = af.headerRow.coerceIn(0, sheet.rowCount - 1)
+            val c0 = af.firstCol.coerceIn(0, sheet.colCount - 1)
+            val c1 = af.lastCol.coerceIn(c0, sheet.colCount - 1)
+            val lRow = resolveFilterLastRow(sheet, hRow, af.lastRow, c0, c1)
+            val map = LinkedHashMap<Int, ColumnValueFilter>()
+            for ((k, v) in af.initialColumnValues) {
+                if (k in c0..c1) map[k] = ColumnValueFilter(v, isExcludeMode = false)
+            }
+            val customMap = LinkedHashMap<Int, SheetCustomFilterRule>()
+            for ((k, rule) in af.initialCustomFilters) {
+                if (k in c0..c1 && !map.containsKey(k) && rule.criteria.isNotEmpty()) {
+                    customMap[k] = rule
+                }
+            }
+            val compositeList = ArrayList<SheetCompositeFilterNode>()
+            for (node in af.initialCompositeFilters) {
+                if (node.colsWithin(c0, c1)) compositeList.add(node)
+            }
+            val ext = LinkedHashSet<Int>()
+            for (c in af.initialActiveCols) {
+                if (c in c0..c1 && !map.containsKey(c) && !customMap.containsKey(c) && compositeList.none { it.referencesColumn(c) }) {
+                    ext.add(c)
+                }
+            }
+            FilterRuntime(
+                fromFile = true,
+                headerRow = hRow,
+                lastRow = lRow,
+                firstCol = c0,
+                lastCol = c1,
+                columnFilters = map,
+                customFilters = customMap,
+                compositeFilters = compositeList,
+                externalActiveCols = ext,
+                sortCol = if (af.initialSortCol in c0..c1) af.initialSortCol else -1,
+                sortAsc = af.initialSortAsc
+            )
+        } else null
+        filterRuntimes[sheet] = rt
+        if (rt != null && (rt.columnFilters.isNotEmpty() || rt.customFilters.isNotEmpty() || rt.compositeFilters.isNotEmpty())) {
+            val dataRange = (rt.headerRow + 1)..rt.lastRow
+            val hasPreHiddenInRange = sheet.initialHiddenRows.any { it in dataRange }
+            if (!hasPreHiddenInRange) {
+                recomputeFilterRuntime(sheet, rt, bumpVersion = false)
+            }
+        }
+        return rt
+    }
+
+    private fun modelRow(sheet: SheetModel, visualRow: Int): Int {
+        val order = filterRuntimeFor(sheet)?.displayOrder ?: return visualRow
+        return if (visualRow in order.indices) order[visualRow] else visualRow
+    }
+
+    private fun baseVisibleRowHeight(sheet: SheetModel, modelRowIdx: Int): Float {
+        sheet.unhiddenRowHeightsPx?.getOrNull(modelRowIdx)?.takeIf { it.isFinite() && it > 0f }?.let { return it }
+        sheet.rowHeightsPx?.getOrNull(modelRowIdx)?.takeIf { it.isFinite() && it > 0f }?.let { return it }
+        return sheet.defaultRowHeightPx
+    }
+
+    private fun rawRowHeightAtModelRow(sheet: SheetModel, modelRowIdx: Int): Float {
+        return sheet.rowHeightsPx?.getOrNull(modelRowIdx)?.takeIf { it.isFinite() && it >= 0f } ?: sheet.defaultRowHeightPx
+    }
+
+    internal fun parseSortNumber(raw: String): Double? = parseSortNumberStatic(raw)
+
+    private fun parseSortDateEpochDay(raw: String): Long? {
+        val t = raw.trim()
+        if (t.length < 8 || t.length > 32) return null
+        val sepIdx = t.indexOfFirst { it == ' ' || it == 'T' }
+        val datePart = if (sepIdx > 0) t.substring(0, sepIdx) else t
+        val timeRaw = if (sepIdx > 0) t.substring(sepIdx + 1).trim() else ""
+        if (datePart.length < 8 || datePart.length > 10) return null
+        val sep = when {
+            datePart.count { it == '-' } == 2 -> '-'
+            datePart.count { it == '.' } == 2 -> '.'
+            datePart.count { it == '/' } == 2 -> '/'
+            else -> return null
+        }
+        val parts = datePart.split(sep)
+        if (parts.size != 3) return null
+        val a = parts[0].toIntOrNull() ?: return null
+        val b = parts[1].toIntOrNull() ?: return null
+        val c = parts[2].toIntOrNull() ?: return null
+        val year: Int
+        val month: Int
+        val day: Int
+        if (parts[0].length == 4 && a in 1900..2200) {
+            year = a; month = b; day = c
+        } else if (parts[2].length == 4 && c in 1900..2200) {
+            year = c
+            if (sep == '.') { day = a; month = b }
+            else if (a > 12) { day = a; month = b }
+            else { month = a; day = b }
+        } else {
+            return null
+        }
+        if (month !in 1..12 || day !in 1..31) return null
+
+        var hh = 0
+        var mm = 0
+        var ss = 0
+        if (timeRaw.isNotEmpty()) {
+            var timeClean = timeRaw.removeSuffix("Z").removeSuffix("z").trim()
+            var isAm = false
+            var isPm = false
+            if (timeClean.endsWith("AM", ignoreCase = true)) {
+                isAm = true
+                timeClean = timeClean.dropLast(2).trim()
+            } else if (timeClean.endsWith("PM", ignoreCase = true)) {
+                isPm = true
+                timeClean = timeClean.dropLast(2).trim()
+            }
+            val tParts = timeClean.split(':')
+            if (tParts.size !in 2..3) return null
+            hh = tParts[0].toIntOrNull() ?: return null
+            mm = tParts[1].toIntOrNull() ?: return null
+            val secStr = tParts.getOrNull(2)?.substringBefore('.')
+            ss = if (secStr != null) (secStr.toIntOrNull() ?: return null) else 0
+            if (isAm || isPm) {
+                if (hh !in 1..12) return null
+                hh = if (isAm) (if (hh == 12) 0 else hh) else (if (hh == 12) 12 else hh + 12)
+            }
+            if (hh !in 0..23 || mm !in 0..59 || ss !in 0..59) return null
+        }
+
+        val dayKey = year.toLong() * 10000L + month.toLong() * 100L + day.toLong()
+        return dayKey * 1_000_000L + hh.toLong() * 10000L + mm.toLong() * 100L + ss.toLong()
+    }
+
+    private fun serialToDateTimeKey(rawNum: Double, date1904: Boolean): Long? {
+        val minSerial = if (date1904) 0.0 else 1.0
+        val maxSerial = if (date1904) 2957003.99999 else 2958465.99999
+        if (!rawNum.isFinite() || rawNum !in minSerial..maxSerial) return null
+        val p = ExcelNumberFormat.serialToDateTimeParts(rawNum, date1904) ?: return null
+        val dayKey = p[0].toLong() * 10000L + p[1].toLong() * 100L + p[2].toLong()
+        return dayKey * 1_000_000L + p[3].toLong() * 10000L + p[4].toLong() * 100L + p[5].toLong()
+    }
+
+    private fun cellDateTimeKey(cellVal: String, rawNum: Double?, isDateFlag: Boolean, date1904: Boolean): Long? {
+        parseSortDateEpochDay(cellVal)?.let { return it }
+        if (isDateFlag && rawNum != null) {
+            return serialToDateTimeKey(rawNum, date1904)
+        }
+        return null
+    }
+
+    private class CellSortKey(
+        val rank: Int, // 0 = number, 1 = date, 2 = text, 3 = blank
+        val numVal: Double = 0.0,
+        val dateVal: Long = 0L,
+        val rawText: String = ""
+    )
+
+    private fun buildCellSortKey(
+        raw: String,
+        rawNum: Double?,
+        isDateFlag: Boolean,
+        date1904: Boolean
+    ): CellSortKey {
+        if (raw.isBlank()) return CellSortKey(rank = 3)
+        if (isDateFlag && rawNum != null && rawNum.isFinite()) {
+            val dk = serialToDateTimeKey(rawNum, date1904)
+            if (dk != null) {
+                val normNum = if (rawNum == 0.0) 0.0 else rawNum
+                return CellSortKey(rank = 1, numVal = normNum, dateVal = dk, rawText = raw)
+            }
+        }
+        if (!isDateFlag && rawNum == null) {
+            val dk = parseSortDateEpochDay(raw)
+            if (dk != null) return CellSortKey(rank = 1, numVal = 0.0, dateVal = dk, rawText = raw)
+        }
+        val num = rawNum ?: parseSortNumber(raw)
+        if (num != null && num.isFinite()) {
+            val normNum = if (num == 0.0) 0.0 else num
+            return CellSortKey(rank = 0, numVal = normNum, rawText = raw)
+        }
+        if (isDateFlag) {
+            val dk = parseSortDateEpochDay(raw)
+            if (dk != null) return CellSortKey(rank = 1, numVal = 0.0, dateVal = dk, rawText = raw)
+        }
+        return CellSortKey(rank = 2, rawText = raw)
+    }
+
+    private fun compareSortKeys(a: CellSortKey, b: CellSortKey, asc: Boolean): Int {
+        if (a.rank == 3 && b.rank == 3) return 0
+        if (a.rank == 3) return 1
+        if (b.rank == 3) return -1
+        val cmp = when {
+            a.rank != b.rank -> a.rank.compareTo(b.rank)
+            a.rank == 0 -> a.numVal.compareTo(b.numVal)
+            a.rank == 1 -> {
+                val dc = a.dateVal.compareTo(b.dateVal)
+                if (dc != 0) dc else a.numVal.compareTo(b.numVal)
+            }
+            else -> {
+                val ic = a.rawText.compareTo(b.rawText, ignoreCase = true)
+                if (ic != 0) ic else a.rawText.compareTo(b.rawText)
+            }
+        }
+        return if (asc) cmp else -cmp
+    }
+
+    private fun matchesExcelWildcard(text: String, pattern: String): Boolean {
+        val sb = StringBuilder(pattern.length + 8)
+        sb.append('^')
+        var i = 0
+        while (i < pattern.length) {
+            val ch = pattern[i]
+            if (ch == '~' && i + 1 < pattern.length) {
+                sb.append(Regex.escape(pattern[i + 1].toString()))
+                i += 2
+                continue
+            }
+            when (ch) {
+                '*' -> sb.append(".*")
+                '?' -> sb.append('.')
+                else -> sb.append(Regex.escape(ch.toString()))
+            }
+            i++
+        }
+        sb.append('$')
+        return try {
+            Regex(sb.toString(), setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)).matches(text)
+        } catch (_: Exception) {
+            text.equals(pattern, ignoreCase = true)
+        }
+    }
+
+    private fun matchesCustomCriterion(
+        cellVal: String,
+        criterion: SheetCustomFilterCriterion,
+        rawNum: Double? = null,
+        isDateFlag: Boolean = false,
+        date1904: Boolean = false
+    ): Boolean {
+        val op = criterion.operator.lowercase(Locale.ROOT)
+        val target = criterion.value
+        when (op) {
+            "contains" -> return cellVal.contains(target, ignoreCase = true)
+            "notcontains" -> return !cellVal.contains(target, ignoreCase = true)
+            "startswith", "beginswith" -> return cellVal.startsWith(target, ignoreCase = true)
+            "notstartswith", "notbeginswith", "doesnotbeginwith" -> return !cellVal.startsWith(target, ignoreCase = true)
+            "endswith" -> return cellVal.endsWith(target, ignoreCase = true)
+            "notendswith", "doesnotendwith" -> return !cellVal.endsWith(target, ignoreCase = true)
+            "empty", "isblank" -> return cellVal.isBlank()
+            "notempty", "isnotblank" -> return cellVal.isNotBlank()
+        }
+        val hasWildcard = target.contains('*') || target.contains('?') || target.contains('~')
+        if (op == "equal" || op.isEmpty()) {
+            if (hasWildcard) return matchesExcelWildcard(cellVal, target)
+            if (cellVal.equals(target, ignoreCase = true)) return true
+            val na = rawNum ?: parseSortNumber(cellVal)
+            val nb = parseSortNumber(target)
+            if (na != null && nb != null) return abs(na - nb) < 1e-9
+            val da = cellDateTimeKey(cellVal, rawNum, isDateFlag, date1904)
+            val db = parseSortDateEpochDay(target)
+            if (da != null && db != null) return da == db
+            return false
+        }
+        if (op == "notequal") {
+            return !matchesCustomCriterion(cellVal, SheetCustomFilterCriterion("equal", target), rawNum, isDateFlag, date1904)
+        }
+        if (cellVal.isBlank()) return false
+        val na = rawNum ?: parseSortNumber(cellVal)
+        val nb = parseSortNumber(target)
+        val cmp = if (nb != null) {
+            if (na == null) return false
+            na.compareTo(nb)
+        } else {
+            val db = parseSortDateEpochDay(target)
+            if (db != null) {
+                val da = cellDateTimeKey(cellVal, rawNum, isDateFlag, date1904) ?: return false
+                da.compareTo(db)
+            } else {
+                cellVal.compareTo(target, ignoreCase = true)
+            }
+        }
+        return when (op) {
+            "greaterthan" -> cmp > 0
+            "greaterthanorequal" -> cmp >= 0
+            "lessthan" -> cmp < 0
+            "lessthanorequal" -> cmp <= 0
+            else -> true
+        }
+    }
+
+    private fun matchesCustomRule(
+        cellVal: String,
+        rule: SheetCustomFilterRule,
+        rawNum: Double? = null,
+        isDateFlag: Boolean = false,
+        date1904: Boolean = false
+    ): Boolean {
+        if (rule.criteria.isEmpty()) return true
+        return if (rule.matchAll) {
+            rule.criteria.all { matchesCustomCriterion(cellVal, it, rawNum, isDateFlag, date1904) }
+        } else {
+            rule.criteria.any { matchesCustomCriterion(cellVal, it, rawNum, isDateFlag, date1904) }
+        }
+    }
+
+    private fun matchesCompositeNode(sheet: SheetModel, modelRow: Int, node: SheetCompositeFilterNode): Boolean = when (node) {
+        is SheetCompositeFilterNode.ValueSet -> sheet.displayText(modelRow, node.col) in node.values
+        is SheetCompositeFilterNode.Custom -> matchesCustomCriterion(
+            sheet.displayText(modelRow, node.col),
+            node.criterion,
+            sheet.numericOverride(modelRow, node.col),
+            sheet.isDateCell(modelRow, node.col),
+            sheet.use1904DateSystem
+        )
+        is SheetCompositeFilterNode.Group -> {
+            if (node.children.isEmpty()) true
+            else if (node.matchAll) node.children.all { matchesCompositeNode(sheet, modelRow, it) }
+            else node.children.any { matchesCompositeNode(sheet, modelRow, it) }
+        }
+    }
+
+    private fun recomputeFilterRuntime(sheet: SheetModel, rt: FilterRuntime, bumpVersion: Boolean = true) {
+        val n = sheet.rowCount
+        if (n <= 0) {
+            rt.displayOrder = null
+            rt.effectiveRowHeights = null
+            caches.remove(sheet)
+            if (bumpVersion) stateVersionCounter++
+            return
+        }
+        val dataStart = (rt.headerRow + 1).coerceAtMost(n)
+        val dataEnd = rt.lastRow.coerceIn(rt.headerRow, n - 1)
+        val dataCount = (dataEnd - dataStart + 1).coerceAtLeast(0)
+
+        if (rt.sortCol >= 0 && dataCount > 1) {
+            val indices = Array(dataCount) { i -> dataStart + i }
+            val sc = rt.sortCol
+            val asc = rt.sortAsc
+            val date1904 = sheet.use1904DateSystem
+            val sortKeys = Array(dataCount) { i ->
+                val mr = dataStart + i
+                buildCellSortKey(sheet.displayText(mr, sc), sheet.numericOverride(mr, sc), sheet.isDateCell(mr, sc), date1904)
+            }
+            indices.sortWith { r1, r2 ->
+                val c = compareSortKeys(sortKeys[r1 - dataStart], sortKeys[r2 - dataStart], asc)
+                if (c != 0) c else r1.compareTo(r2)
+            }
+            val order = IntArray(n) { it }
+            for (i in 0 until dataCount) {
+                order[dataStart + i] = indices[i]
+            }
+            rt.displayOrder = order
+        } else {
+            rt.displayOrder = null
+        }
+
+        val heights = FloatArray(n)
+        val order = rt.displayOrder
+        for (vr in 0 until n) {
+            val mr = order?.get(vr) ?: vr
+            if (mr in dataStart..dataEnd) {
+                var visible = true
+                if (rt.columnFilters.isNotEmpty()) {
+                    for ((fCol, filter) in rt.columnFilters) {
+                        val v = sheet.displayText(mr, fCol)
+                        if (!filter.matches(v)) {
+                            visible = false
+                            break
+                        }
+                    }
+                }
+                if (visible && rt.customFilters.isNotEmpty()) {
+                    for ((fCol, rule) in rt.customFilters) {
+                        val v = sheet.displayText(mr, fCol)
+                        if (!matchesCustomRule(v, rule, sheet.numericOverride(mr, fCol), sheet.isDateCell(mr, fCol), sheet.use1904DateSystem)) {
+                            visible = false
+                            break
+                        }
+                    }
+                }
+                if (visible && rt.compositeFilters.isNotEmpty()) {
+                    for (node in rt.compositeFilters) {
+                        if (!matchesCompositeNode(sheet, mr, node)) {
+                            visible = false
+                            break
+                        }
+                    }
+                }
+                if (visible && !rt.userModified && mr in sheet.initialHiddenRows) {
+                    visible = false
+                }
+                heights[vr] = if (visible) baseVisibleRowHeight(sheet, mr) else 0f
+            } else {
+                heights[vr] = rawRowHeightAtModelRow(sheet, mr)
+            }
+        }
+        rt.effectiveRowHeights = heights
+        caches.remove(sheet)
+        if (bumpVersion) stateVersionCounter++
+    }
+
+    private fun rowPassesOtherFilters(sheet: SheetModel, rt: FilterRuntime, modelRowIdx: Int, excludeCol: Int): Boolean {
+        for ((fCol, filter) in rt.columnFilters) {
+            if (fCol == excludeCol) continue
+            if (!filter.matches(sheet.displayText(modelRowIdx, fCol))) return false
+        }
+        for ((fCol, rule) in rt.customFilters) {
+            if (fCol == excludeCol) continue
+            if (!matchesCustomRule(sheet.displayText(modelRowIdx, fCol), rule, sheet.numericOverride(modelRowIdx, fCol), sheet.isDateCell(modelRowIdx, fCol), sheet.use1904DateSystem)) return false
+        }
+        for (node in rt.compositeFilters) {
+            if (!node.referencesColumn(excludeCol) && !matchesCompositeNode(sheet, modelRowIdx, node)) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private fun countVisibleDataRows(sheet: SheetModel, rt: FilterRuntime): Pair<Int, Int> {
+        val n = sheet.rowCount
+        val dataStart = (rt.headerRow + 1).coerceAtMost(n)
+        val dataEnd = rt.lastRow.coerceIn(rt.headerRow, (n - 1).coerceAtLeast(0))
+        if (dataStart > dataEnd || n <= 0) return 0 to 0
+        val total = dataEnd - dataStart + 1
+        val heights = rt.effectiveRowHeights ?: sheet.rowHeightsPx
+        var visible = 0
+        for (vr in dataStart..dataEnd) {
+            val h = heights?.getOrNull(vr) ?: sheet.defaultRowHeightPx
+            if (h > 0f) visible++
+        }
+        return visible to total
+    }
+
+    @Synchronized
+    override fun getSheetFilterStateJson(): String {
+        val sheet = sheets.getOrNull(activeSheetIdx) ?: return ""
+        if (sheet.chartSheet || sheet.rowCount <= 0 || sheet.colCount <= 0) return ""
+        val rt = filterRuntimeFor(sheet)
+        val json = org.json.JSONObject()
+        if (rt == null) {
+            json.put("hasFilter", false)
+            json.put("fromFile", false)
+            json.put("rowCount", sheet.rowCount)
+            json.put("colCount", sheet.colCount)
+            return json.toString()
+        }
+        val (visRows, totalRows) = countVisibleDataRows(sheet, rt)
+        json.put("hasFilter", true)
+        json.put("fromFile", rt.fromFile)
+        json.put("headerRow", rt.headerRow)
+        json.put("lastRow", rt.lastRow)
+        json.put("firstCol", rt.firstCol)
+        json.put("lastCol", rt.lastCol)
+        json.put("sortCol", rt.sortCol)
+        json.put("sortAsc", rt.sortAsc)
+        json.put("visibleRows", visRows)
+        json.put("totalDataRows", totalRows)
+        val hasPreHidden = !rt.userModified && sheet.initialHiddenRows.any { it in (rt.headerRow + 1)..rt.lastRow }
+        json.put("hasActiveFilter", rt.hasAnyActiveFilterOrSort || hasPreHidden)
+        val activeCols = org.json.JSONArray()
+        for (c in rt.firstCol..rt.lastCol) {
+            if (rt.isColumnFiltered(c)) activeCols.put(c)
+        }
+        json.put("activeCols", activeCols)
+        val maxHeadersInArray = 512
+        val maxStateJsonChars = 200_000
+        var approxChars = 512 + activeCols.length() * 8
+        val headers = org.json.JSONArray()
+        val headerEnd = min(rt.lastCol, rt.firstCol + maxHeadersInArray - 1)
+        for (c in rt.firstCol..headerEnd) {
+            val label = sheet.displayText(rt.headerRow, c).trim().ifEmpty {
+                SpreadsheetCoordinateUtils.columnIndexToExcelLetters(c)
+            }.take(120)
+            val est = org.json.JSONObject.quote(label).length + 2
+            if (approxChars + est > maxStateJsonChars) break
+            headers.put(label)
+            approxChars += est
+        }
+        json.put("headers", headers)
+        val headersEndExclusive = rt.firstCol + headers.length()
+        val extraHeaders = org.json.JSONObject()
+        for (c in rt.firstCol..rt.lastCol) {
+            if (c >= headersEndExclusive && (rt.isColumnFiltered(c) || rt.sortCol == c)) {
+                val label = sheet.displayText(rt.headerRow, c).trim().ifEmpty {
+                    SpreadsheetCoordinateUtils.columnIndexToExcelLetters(c)
+                }.take(120)
+                val est = org.json.JSONObject.quote(label).length + 12
+                if (approxChars + est > maxStateJsonChars) break
+                extraHeaders.put(c.toString(), label)
+                approxChars += est
+            }
+        }
+        if (extraHeaders.length() > 0) {
+            json.put("extraHeaders", extraHeaders)
+        }
+        return json.toString()
+    }
+
+    @Synchronized
+    override fun getSheetFilterColumnValuesJson(col: Int): String {
+        val sheet = sheets.getOrNull(activeSheetIdx) ?: return ""
+        val rt = filterRuntimeFor(sheet) ?: return ""
+        if (col !in rt.firstCol..rt.lastCol) return ""
+        val n = sheet.rowCount
+        val dataStart = (rt.headerRow + 1).coerceAtMost(n)
+        val dataEnd = rt.lastRow.coerceIn(rt.headerRow, (n - 1).coerceAtLeast(0))
+        val explicitFilter = rt.columnFilters[col]
+        val customRule = rt.customFilters[col]
+        val counts = LinkedHashMap<String, Int>()
+        val sortKeyByValue = HashMap<String, CellSortKey>()
+        val customMatchedValues = if (customRule != null) HashSet<String>() else null
+        val visibleValuesWhenUnmodified = HashSet<String>()
+        val hasPreHidden = !rt.userModified && sheet.initialHiddenRows.any { it in dataStart..dataEnd }
+        val hasCompositeOnCol = rt.hasCompositeFilterOnColumn(col)
+        val trackVisibleValues = hasPreHidden || hasCompositeOnCol
+        var truncated = false
+        val maxUnique = 5000
+        for (mr in dataStart..dataEnd) {
+            if (!rowPassesOtherFilters(sheet, rt, mr, col)) continue
+            val v = sheet.displayText(mr, col)
+            val rawNum = sheet.numericOverride(mr, col)
+            val isDate = sheet.isDateCell(mr, col)
+            val prev = counts[v]
+            if (prev != null) {
+                counts[v] = prev + 1
+            } else if (counts.size < maxUnique) {
+                counts[v] = 1
+                sortKeyByValue[v] = buildCellSortKey(v, rawNum, isDate, sheet.use1904DateSystem)
+            } else {
+                truncated = true
+            }
+            if (customMatchedValues != null && customRule != null && v !in customMatchedValues &&
+                matchesCustomRule(v, customRule, rawNum, isDate, sheet.use1904DateSystem)
+            ) {
+                customMatchedValues.add(v)
+            }
+            if (trackVisibleValues) {
+                val rowVis = if (hasPreHidden) {
+                    mr !in sheet.initialHiddenRows
+                } else {
+                    rt.compositeFilters.all { matchesCompositeNode(sheet, mr, it) }
+                }
+                if (rowVis) visibleValuesWhenUnmodified.add(v)
+            }
+        }
+        val sortedKeys = counts.keys.sortedWith { a, b ->
+            val ka = sortKeyByValue[a] ?: buildCellSortKey(a, null, false, sheet.use1904DateSystem)
+            val kb = sortKeyByValue[b] ?: buildCellSortKey(b, null, false, sheet.use1904DateSystem)
+            compareSortKeys(ka, kb, asc = true)
+        }
+        val items = org.json.JSONArray()
+        val maxJsonChars = 260_000
+        var approxJsonChars = 1024
+        for (v in sortedKeys) {
+            val estEntryChars = org.json.JSONObject.quote(v).length + 32
+            if (approxJsonChars + estEntryChars > maxJsonChars) {
+                truncated = true
+                if (items.length() > 0) break
+                continue
+            }
+            val selected = when {
+                explicitFilter != null -> explicitFilter.matches(v)
+                customMatchedValues != null -> v in customMatchedValues
+                trackVisibleValues && rt.isColumnFiltered(col) -> v in visibleValuesWhenUnmodified
+                else -> true
+            }
+            val obj = org.json.JSONObject()
+            obj.put("v", v)
+            obj.put("c", counts[v] ?: 0)
+            obj.put("s", selected)
+            items.put(obj)
+            approxJsonChars += estEntryChars
+        }
+        val header = sheet.displayText(rt.headerRow, col).trim().ifEmpty {
+            SpreadsheetCoordinateUtils.columnIndexToExcelLetters(col)
+        }.take(256)
+        val out = org.json.JSONObject()
+        out.put("col", col)
+        out.put("header", header)
+        out.put("colLetter", SpreadsheetCoordinateUtils.columnIndexToExcelLetters(col))
+        out.put("isFiltered", rt.isColumnFiltered(col))
+        out.put("isExcludeMode", explicitFilter?.isExcludeMode == true)
+        out.put("hasCustomRule", customRule != null)
+        out.put("hasCompositeOrExternalRule", hasCompositeOnCol || rt.externalActiveCols.contains(col))
+        if (customRule != null) {
+            val ruleObj = org.json.JSONObject()
+            ruleObj.put("matchAll", customRule.matchAll)
+            val critArr = org.json.JSONArray()
+            for (c in customRule.criteria) {
+                critArr.put(org.json.JSONObject().put("op", c.operator).put("val", c.value))
+            }
+            ruleObj.put("criteria", critArr)
+            out.put("customRule", ruleObj)
+        }
+        out.put("sortDir", if (rt.sortCol == col) (if (rt.sortAsc) 1 else -1) else 0)
+        out.put("truncated", truncated)
+        out.put("items", items)
+        return out.toString()
+    }
+
+    private fun detectManualAutoFilterRange(sheet: SheetModel): FilterRuntime? {
+        if (sheet.chartSheet || sheet.rowCount <= 0 || sheet.colCount <= 0) return null
+        val maxScanRow = min(sheet.rowCount - 1, 25)
+        var headerRow = -1
+        var firstNonEmptyRow = -1
+        for (r in 0..maxScanRow) {
+            var populated = 0
+            for (c in 0 until min(sheet.colCount, 256)) {
+                if (sheet.displayText(r, c).isNotBlank()) populated++
+            }
+            if (populated > 0 && firstNonEmptyRow < 0) firstNonEmptyRow = r
+            if (populated >= 2) {
+                headerRow = r
+                break
+            }
+        }
+        if (headerRow < 0) headerRow = if (firstNonEmptyRow >= 0) firstNonEmptyRow else 0
+        var firstCol = Int.MAX_VALUE
+        var lastCol = -1
+        for (c in 0 until min(sheet.colCount, 512)) {
+            if (sheet.displayText(headerRow, c).isNotBlank()) {
+                if (c < firstCol) firstCol = c
+                if (c > lastCol) lastCol = c
+            }
+        }
+        if (lastCol < 0) {
+            firstCol = 0
+            lastCol = (sheet.colCount - 1).coerceAtLeast(0)
+        }
+        val lastRow = resolveFilterLastRow(sheet, headerRow, headerRow, firstCol, lastCol)
+        return FilterRuntime(
+            fromFile = false,
+            headerRow = headerRow,
+            lastRow = lastRow,
+            firstCol = firstCol,
+            lastCol = lastCol
+        )
+    }
+
+    @Synchronized
+    override fun applySheetFilterCommand(commandJson: String): Boolean {
+        val sheet = sheets.getOrNull(activeSheetIdx) ?: return false
+        if (sheet.chartSheet || sheet.rowCount <= 0 || sheet.colCount <= 0) return false
+        val cmd = try { org.json.JSONObject(commandJson) } catch (_: Exception) { return false }
+        when (cmd.optString("op")) {
+            "toggleAutoFilter" -> {
+                val existing = filterRuntimeFor(sheet)
+                if (existing != null) {
+                    if (existing.hasAnyActiveFilterOrSort || (!existing.userModified && sheet.initialHiddenRows.isNotEmpty())) {
+                        existing.columnFilters.clear()
+                        existing.customFilters.clear()
+                        existing.compositeFilters.clear()
+                        existing.externalActiveCols.clear()
+                        existing.sortCol = -1
+                        existing.userModified = true
+                        recomputeFilterRuntime(sheet, existing)
+                    }
+                    if (!existing.fromFile) {
+                        filterRuntimes[sheet] = null
+                        caches.remove(sheet)
+                        stateVersionCounter++
+                    }
+                    return true
+                }
+                val created = detectManualAutoFilterRange(sheet) ?: return false
+                filterRuntimes[sheet] = created
+                caches.remove(sheet)
+                stateVersionCounter++
+                return true
+            }
+            "setColumnFilter" -> {
+                val rt = filterRuntimeFor(sheet) ?: return false
+                val col = cmd.optInt("col", -1)
+                if (col !in rt.firstCol..rt.lastCol) return false
+                val allSelected = cmd.optBoolean("allSelected", false)
+                val mode = cmd.optString("mode", "include")
+                rt.customFilters.remove(col)
+                rt.compositeFilters.removeAll { it.referencesColumn(col) }
+                rt.externalActiveCols.remove(col)
+                if (allSelected) {
+                    rt.columnFilters.remove(col)
+                } else if (mode == "exclude") {
+                    val arr = cmd.optJSONArray("excluded") ?: org.json.JSONArray()
+                    if (arr.length() == 0) {
+                        rt.columnFilters.remove(col)
+                    } else {
+                        val set = HashSet<String>(arr.length() * 2 + 1)
+                        for (i in 0 until arr.length()) {
+                            set.add(arr.optString(i, ""))
+                        }
+                        rt.columnFilters[col] = ColumnValueFilter(set, isExcludeMode = true)
+                    }
+                } else {
+                    val arr = cmd.optJSONArray("selected") ?: org.json.JSONArray()
+                    val set = HashSet<String>(arr.length() * 2 + 1)
+                    for (i in 0 until arr.length()) {
+                        set.add(arr.optString(i, ""))
+                    }
+                    rt.columnFilters[col] = ColumnValueFilter(set, isExcludeMode = false)
+                }
+                rt.userModified = true
+                recomputeFilterRuntime(sheet, rt)
+                return true
+            }
+            "setColumnCustomFilter" -> {
+                val rt = filterRuntimeFor(sheet) ?: return false
+                val col = cmd.optInt("col", -1)
+                if (col !in rt.firstCol..rt.lastCol) return false
+                val matchAll = cmd.optBoolean("matchAll", true)
+                val critArr = cmd.optJSONArray("criteria") ?: org.json.JSONArray()
+                val parsed = ArrayList<SheetCustomFilterCriterion>(min(critArr.length(), 4))
+                val limit = min(critArr.length(), 4)
+                for (i in 0 until limit) {
+                    val obj = critArr.optJSONObject(i) ?: continue
+                    val op = obj.optString("op", "equal").trim().ifEmpty { "equal" }
+                    val value = obj.optString("val", "")
+                    parsed.add(SheetCustomFilterCriterion(op, value))
+                }
+                rt.columnFilters.remove(col)
+                rt.compositeFilters.removeAll { it.referencesColumn(col) }
+                rt.externalActiveCols.remove(col)
+                if (parsed.isEmpty()) {
+                    rt.customFilters.remove(col)
+                } else {
+                    rt.customFilters[col] = SheetCustomFilterRule(matchAll, parsed)
+                }
+                rt.userModified = true
+                recomputeFilterRuntime(sheet, rt)
+                return true
+            }
+            "sort" -> {
+                val rt = filterRuntimeFor(sheet) ?: return false
+                val col = cmd.optInt("col", -1)
+                if (col < 0) {
+                    rt.sortCol = -1
+                } else {
+                    if (col !in rt.firstCol..rt.lastCol) return false
+                    if (cmd.isNull("asc")) {
+                        rt.sortCol = -1
+                    } else {
+                        rt.sortCol = col
+                        rt.sortAsc = cmd.optBoolean("asc", true)
+                    }
+                }
+                recomputeFilterRuntime(sheet, rt)
+                return true
+            }
+            "clearColumn" -> {
+                val rt = filterRuntimeFor(sheet) ?: return false
+                val col = cmd.optInt("col", -1)
+                if (col !in rt.firstCol..rt.lastCol) return false
+                val hadFilterOnCol = rt.isColumnFiltered(col)
+                rt.columnFilters.remove(col)
+                rt.customFilters.remove(col)
+                rt.compositeFilters.removeAll { it.referencesColumn(col) }
+                rt.externalActiveCols.remove(col)
+                if (rt.sortCol == col) rt.sortCol = -1
+                if (hadFilterOnCol || cmd.optBoolean("forceUserModified", false)) rt.userModified = true
+                recomputeFilterRuntime(sheet, rt)
+                return true
+            }
+            "clearAll" -> {
+                val rt = filterRuntimeFor(sheet) ?: return false
+                rt.columnFilters.clear()
+                rt.customFilters.clear()
+                rt.compositeFilters.clear()
+                rt.externalActiveCols.clear()
+                rt.sortCol = -1
+                rt.userModified = true
+                recomputeFilterRuntime(sheet, rt)
+                return true
+            }
+            else -> return false
+        }
+    }
+
     private fun cacheFor(sheet: SheetModel): SheetCache = caches.getOrPut(sheet) {
         val n = sheet.rowCount
         val prefix = FloatArray(n + 1)
-        val heights = sheet.rowHeightsPx
+        val rt = filterRuntimeFor(sheet)
+        val heights = rt?.effectiveRowHeights ?: sheet.rowHeightsPx
         var acc = 0f
         for (r in 0 until n) {
             prefix[r] = acc
@@ -460,7 +1487,49 @@ abstract class SpreadsheetGridSession : DocumentSession {
             acc += h
         }
         prefix[n] = acc
-        SheetCache(prefix, sheet.mergedRegions.sortedBy { it.firstRow })
+        val merges = if (sheet.mergedRegions.isEmpty()) {
+            emptyList()
+        } else {
+            val order = rt?.displayOrder
+            val out = ArrayList<MergedCellRegion>(sheet.mergedRegions.size)
+            if (rt != null && order != null) {
+                val dataStart = (rt.headerRow + 1).coerceAtMost(n)
+                val dataEnd = rt.lastRow.coerceIn(rt.headerRow, (n - 1).coerceAtLeast(0))
+                val modelToVisual = IntArray(n) { it }
+                for (vr in dataStart..dataEnd) {
+                    val mr = order[vr]
+                    if (mr in 0 until n) modelToVisual[mr] = vr
+                }
+                for (m in sheet.mergedRegions) {
+                    if (m.firstRow < 0 || m.lastRow >= n) continue
+                    if (m.lastRow <= rt.headerRow || m.firstRow > rt.lastRow) {
+                        if (prefix[m.lastRow + 1] - prefix[m.firstRow] > 0.5f) out.add(m)
+                    } else if (m.firstRow == m.lastRow && m.firstRow in dataStart..dataEnd) {
+                        val vr = modelToVisual[m.firstRow]
+                        if (prefix[vr + 1] - prefix[vr] > 0.5f) {
+                            out.add(MergedCellRegion(vr, vr, m.firstCol, m.lastCol))
+                        }
+                    }
+                }
+            } else {
+                val hasFilterInRange = rt != null && rt.hasAnyActiveFilterOrSort
+                val dataStart = if (rt != null) rt.headerRow + 1 else -1
+                val dataEnd = rt?.lastRow ?: -1
+                for (m in sheet.mergedRegions) {
+                    if (m.firstRow < 0 || m.lastRow >= n) continue
+                    val spanH = prefix[m.lastRow + 1] - prefix[m.firstRow]
+                    if (spanH <= 0.5f) continue
+                    if (hasFilterInRange && m.firstRow < m.lastRow && m.firstRow <= dataEnd && m.lastRow >= dataStart) {
+                        val anchorH = prefix[m.firstRow + 1] - prefix[m.firstRow]
+                        if (anchorH <= 0.5f) continue
+                    }
+                    out.add(m)
+                }
+            }
+            out.sortBy { it.firstRow }
+            out
+        }
+        SheetCache(prefix, merges)
     }
 
     @Synchronized
@@ -476,7 +1545,9 @@ abstract class SpreadsheetGridSession : DocumentSession {
     @Synchronized
     override fun getRowHeights(): FloatArray {
         val sheet = sheets.getOrNull(activeSheetIdx) ?: return FloatArray(0)
-        if (sheet.chartSheet || sheet.rowHeightsPx == null) return FloatArray(0)
+        val rt = filterRuntimeFor(sheet)
+        val hasNonDefaultHeight = abs(sheet.defaultRowHeightPx - SpreadsheetCoordinateUtils.BASE_CELL_HEIGHT) > 0.5f
+        if (sheet.chartSheet || (sheet.rowHeightsPx == null && rt?.effectiveRowHeights == null && !hasNonDefaultHeight)) return FloatArray(0)
         val c = cacheFor(sheet)
         return FloatArray(sheet.rowCount) { c.rowPrefix[it + 1] - c.rowPrefix[it] }
     }
@@ -484,7 +1555,7 @@ abstract class SpreadsheetGridSession : DocumentSession {
     @Synchronized
     override fun getCellText(row: Int, col: Int): String {
         val sheet = sheets.getOrNull(activeSheetIdx) ?: return ""
-        return sheet.text(row, col)
+        return sheet.displayText(modelRow(sheet, row), col)
     }
 
     @Synchronized
@@ -499,13 +1570,18 @@ abstract class SpreadsheetGridSession : DocumentSession {
         val cMin = minOf(startCol, endCol).coerceAtLeast(0)
         val cMax = minOf(maxOf(startCol, endCol), maxCols - 1)
         if (cMin > cMax) return ""
+        val cache = cacheFor(sheet)
         val sb = StringBuilder()
-        for (r in rMin..rMax) {
+        var emittedRows = 0
+        for (vr in rMin..rMax) {
+            if (cache.rowPrefix[vr + 1] - cache.rowPrefix[vr] <= 0f) continue
+            if (emittedRows > 0) sb.append('\n')
+            val mr = modelRow(sheet, vr)
             for (c in cMin..cMax) {
-                sb.append(sheet.text(r, c))
+                sb.append(sheet.displayText(mr, c))
                 if (c < cMax) sb.append('\t')
             }
-            if (r < rMax) sb.append('\n')
+            emittedRows++
         }
         return sb.toString()
     }
@@ -528,23 +1604,107 @@ abstract class SpreadsheetGridSession : DocumentSession {
         return sb.toString()
     }
 
+    private fun formatRowDisplayText(sheet: SheetModel, modelRowIdx: Int, sparseRow: SparseSheetRow? = null): String? {
+        val rows = sheet.rows
+        val hasCfTexts = sheet.conditional.texts.isNotEmpty()
+        if (!hasCfTexts) {
+            return if (rows is SparseSheetGrid) {
+                (sparseRow ?: rows.populatedRows[modelRowIdx])?.joinPopulated()
+            } else {
+                val r = rows.getOrNull(modelRowIdx)
+                if (r.isNullOrEmpty()) return null
+                val sb = StringBuilder()
+                for (c in r.indices) {
+                    if (c > 0) sb.append('\t')
+                    appendSanitizedSingleLineCell(sb, r[c])
+                }
+                sb.toString()
+            }
+        }
+        val rowSize = if (rows is SparseSheetGrid) {
+            (sparseRow ?: rows.populatedRows[modelRowIdx])?.size ?: 0
+        } else {
+            rows.getOrNull(modelRowIdx)?.size ?: 0
+        }
+        if (rowSize <= 0) return null
+        val sb = StringBuilder()
+        for (c in 0 until rowSize) {
+            if (c > 0) sb.append('\t')
+            appendSanitizedSingleLineCell(sb, sheet.displayText(modelRowIdx, c))
+        }
+        return sb.toString()
+    }
+
     @Synchronized
     override fun getPageText(pageIndex: Int): String {
         val cleanIdx = pageIndex and PAGE_INDEX_MASK
         val targetIdx = if (cleanIdx in sheets.indices) cleanIdx else activeSheetIdx
         val sheet = sheets.getOrNull(targetIdx) ?: return ""
         val rows = sheet.rows
-        val gridText = if (rows is SparseSheetGrid) {
+        val rt = filterRuntimeFor(sheet)
+        val cache = cacheFor(sheet)
+        val hasCfTexts = sheet.conditional.texts.isNotEmpty()
+        val useVisualOrder = rt != null && (rt.displayOrder != null || rt.effectiveRowHeights != null || sheet.initialHiddenRows.isNotEmpty())
+        val gridText = if (!useVisualOrder) {
+            if (rows is SparseSheetGrid) {
+                val sb = StringBuilder()
+                var emitted = 0
+                for ((rowIdx, sparseRow) in rows.populatedRows.entries) {
+                    if (rowIdx < sheet.rowCount && cache.rowPrefix[rowIdx + 1] - cache.rowPrefix[rowIdx] <= 0f) continue
+                    val line = formatRowDisplayText(sheet, rowIdx, sparseRow) ?: continue
+                    if (emitted > 0) sb.append('\n')
+                    sb.append("[SP_ROW:").append(rowIdx).append(']').append(line)
+                    if (++emitted >= MAX_PAGE_TEXT_ROWS || sb.length >= MAX_PAGE_TEXT_CHARS) break
+                }
+                sb.toString()
+            } else {
+                val sb = StringBuilder()
+                var emitted = 0
+                var skippedRow = false
+                for (r in 0 until sheet.rowCount) {
+                    if (cache.rowPrefix[r + 1] - cache.rowPrefix[r] <= 0f) {
+                        skippedRow = true
+                        continue
+                    }
+                    val rowCells = rows[r]
+                    if (rowCells.isEmpty() || (!hasCfTexts && rowCells.all { it.isEmpty() })) {
+                        skippedRow = true
+                        continue
+                    }
+                    if (emitted > 0) sb.append('\n')
+                    if (skippedRow) {
+                        sb.append("[SP_ROW:").append(r).append(']')
+                    }
+                    if (!hasCfTexts) {
+                        for (c in rowCells.indices) {
+                            if (c > 0) sb.append('\t')
+                            appendSanitizedSingleLineCell(sb, rowCells[c])
+                        }
+                    } else {
+                        val rowSize = rowCells.size
+                        for (c in 0 until rowSize) {
+                            if (c > 0) sb.append('\t')
+                            appendSanitizedSingleLineCell(sb, sheet.displayText(r, c))
+                        }
+                    }
+                    if (++emitted >= MAX_PAGE_TEXT_ROWS || sb.length >= MAX_PAGE_TEXT_CHARS) break
+                }
+                sb.toString()
+            }
+        } else {
             val sb = StringBuilder()
             var emitted = 0
-            for ((rowIdx, sparseRow) in rows.populatedRows.entries) {
+            for (vr in 0 until sheet.rowCount) {
+                if (cache.rowPrefix[vr + 1] - cache.rowPrefix[vr] <= 0f) continue
+                val mr = modelRow(sheet, vr)
+                val lineText = formatRowDisplayText(sheet, mr) ?: continue
                 if (emitted > 0) sb.append('\n')
-                sb.append("[SP_ROW:").append(rowIdx).append(']').append(sparseRow.joinPopulated())
-                if (++emitted >= 2000) break
+                sb.append("[SP_ROW:").append(vr)
+                if (mr != vr) sb.append(':').append(mr)
+                sb.append(']').append(lineText)
+                if (++emitted >= MAX_PAGE_TEXT_ROWS || sb.length >= MAX_PAGE_TEXT_CHARS) break
             }
             sb.toString()
-        } else {
-            rows.take(2000).joinToString("\n") { it.joinToString("\t") }
         }
         val drawingText = collectDrawingText(sheet)
         return when {
@@ -560,10 +1720,30 @@ abstract class SpreadsheetGridSession : DocumentSession {
         for (sIdx in startPage.coerceAtLeast(0) until sheets.size) {
             val sheet = sheets[sIdx]
             val rows = sheet.rows
-            val found = if (rows is SparseSheetGrid) {
-                rows.populatedRows.values.any { it.containsQuery(query) }
-            } else {
-                rows.any { row -> row.any { it.contains(query, ignoreCase = true) } }
+            val cache = cacheFor(sheet)
+            val hasCfTexts = sheet.conditional.texts.isNotEmpty()
+            var found = false
+            for (vr in 0 until sheet.rowCount) {
+                if (cache.rowPrefix[vr + 1] - cache.rowPrefix[vr] <= 0f) continue
+                val mr = modelRow(sheet, vr)
+                val hit = if (!hasCfTexts) {
+                    if (rows is SparseSheetGrid) {
+                        rows.populatedRows[mr]?.containsQuery(query) == true
+                    } else {
+                        rows.getOrNull(mr)?.any { it.contains(query, ignoreCase = true) } == true
+                    }
+                } else {
+                    val rowSize = if (rows is SparseSheetGrid) {
+                        rows.populatedRows[mr]?.size ?: 0
+                    } else {
+                        rows.getOrNull(mr)?.size ?: 0
+                    }
+                    (0 until rowSize).any { c -> sheet.displayText(mr, c).contains(query, ignoreCase = true) }
+                }
+                if (hit) {
+                    found = true
+                    break
+                }
             }
             if (found || collectDrawingText(sheet).contains(query, ignoreCase = true)) {
                 return sIdx.toLong()
@@ -836,13 +2016,15 @@ abstract class SpreadsheetGridSession : DocumentSession {
             }
         }
 
-        for (r in startRow..lastDataRow) {
-            val rh = g.rowHeight(r)
+        val rt = filterRuntimeFor(sheet)
+        for (vr in startRow..lastDataRow) {
+            val rh = g.rowHeight(vr)
             if (rh <= 0f) continue
-            val y0 = g.screenY(g.rowTop(r))
+            val mr = modelRow(sheet, vr)
+            val y0 = g.screenY(g.rowTop(vr))
             for (c in startCol..lastDataCol) {
-                if (covered.containsKey(packCoord(r, c))) continue
-                val st = sheet.style(r, c) ?: continue
+                if (covered.containsKey(packCoord(vr, c))) continue
+                val st = sheet.style(mr, c) ?: continue
                 val f = st.fill ?: continue
                 val cw = g.colWidth(c)
                 if (cw <= 0f) continue
@@ -851,11 +2033,13 @@ abstract class SpreadsheetGridSession : DocumentSession {
             }
         }
         for (m in merges) {
-            val st = sheet.style(m.firstRow, m.firstCol)
             val x0 = g.screenX(g.colLeft(m.firstCol))
             val x1 = g.screenX(g.colLeft(m.lastCol + 1))
             val y0 = g.screenY(g.rowTop(m.firstRow))
             val y1 = g.screenY(g.rowTop(m.lastRow + 1))
+            if (x1 - x0 <= 0.5f || y1 - y0 <= 0.5f) continue
+            val mDataRow = modelRow(sheet, m.firstRow)
+            val st = sheet.style(mDataRow, m.firstCol)
             val f = st?.fill
             if (st != null && f != null) p.fillCell(st, x0 - 1f, y0 - 1f, x1 + 1f, y1 + 1f)
             else {
@@ -864,75 +2048,177 @@ abstract class SpreadsheetGridSession : DocumentSession {
             }
         }
         if (sheet.conditional.bars.isNotEmpty()) {
-            for (r in startRow..lastDataRow) {
-                val rh = g.rowHeight(r)
+            for (vr in startRow..lastDataRow) {
+                val rh = g.rowHeight(vr)
                 if (rh <= 0f) continue
+                val mr = modelRow(sheet, vr)
                 for (c in startCol..lastDataCol) {
-                    val bar = sheet.conditional.bars[packCoord(r, c)] ?: continue
+                    val bar = sheet.conditional.bars[packCoord(mr, c)] ?: continue
                     val cw = g.colWidth(c)
                     if (cw <= 0f) continue
-                    drawDataBar(p, bar, g.screenX(g.colLeft(c)), g.screenY(g.rowTop(r)), cw, rh)
+                    drawDataBar(p, bar, g.screenX(g.colLeft(c)), g.screenY(g.rowTop(vr)), cw, rh)
                 }
             }
         }
 
-        for (r in startRow..lastDataRow) {
-            if (g.rowHeight(r) <= 0f) continue
+        for (vr in startRow..lastDataRow) {
+            if (g.rowHeight(vr) <= 0f) continue
+            val mr = modelRow(sheet, vr)
             var scanFrom = startCol
             var back = startCol - 1
             val limit = max(0, startCol - 256)
             while (back >= limit) {
-                if (sheet.text(r, back).isNotEmpty()) { scanFrom = back; break }
+                if (sheet.displayText(mr, back).isNotEmpty()) { scanFrom = back; break }
                 back--
             }
             var scanTo = lastDataCol
             var fwd = lastDataCol + 1
             val fLimit = min(colCount - 1, lastDataCol + 256)
             while (fwd <= fLimit) {
-                if (sheet.text(r, fwd).isNotEmpty()) { scanTo = fwd; break }
+                if (sheet.displayText(mr, fwd).isNotEmpty()) { scanTo = fwd; break }
                 fwd++
             }
             for (c in scanFrom..scanTo) {
-                val key = packCoord(r, c)
+                val key = packCoord(vr, c)
                 if (covered.containsKey(key)) continue
-                if (merges.isEmpty() || c in startCol..endCol || cache.mergesByFirstRow.none { r in it.firstRow..it.lastRow && c in it.firstCol..it.lastCol }) {
-                    val txt = sheet.displayText(r, c)
+                if (merges.isEmpty() || c in startCol..endCol || cache.mergesByFirstRow.none { vr in it.firstRow..it.lastRow && c in it.firstCol..it.lastCol }) {
+                    val txt = sheet.displayText(mr, c)
                     if (txt.isEmpty()) continue
-                    drawCellText(p, r, c, r, c, txt, covered, cache)
+                    val filterBtnReserve = if (rt != null && vr == rt.headerRow && c in rt.firstCol..rt.lastCol) {
+                        minOf(g.rowHeight(vr) * 0.72f, g.colWidth(c) * 0.38f, 32f * g.zoom).coerceAtLeast(16f * g.zoom) + 6f * g.zoom
+                    } else 0f
+                    drawCellText(p, vr, c, vr, c, txt, covered, cache, dataRow = mr, rightInsetPx = filterBtnReserve)
                 }
             }
         }
         for (m in merges) {
-            val txt = sheet.displayText(m.firstRow, m.firstCol)
-            if (txt.isNotEmpty()) drawCellText(p, m.firstRow, m.firstCol, m.lastRow, m.lastCol, txt, covered, cache)
-        }
-
-        for (r in startRow..lastDataRow) {
-            if (g.rowHeight(r) <= 0f) continue
-            for (c in startCol..lastDataCol) {
-                if (g.colWidth(c) <= 0f) continue
-                val st = sheet.style(r, c) ?: continue
-                if (!st.hasBorders) continue
-                drawBorders(p, r, c, st, covered[packCoord(r, c)])
-            }
-        }
-        for (m in merges) {
-            val st = sheet.style(m.firstRow, m.firstCol) ?: continue
             val x0 = g.screenX(g.colLeft(m.firstCol))
             val x1 = g.screenX(g.colLeft(m.lastCol + 1))
             val y0 = g.screenY(g.rowTop(m.firstRow))
             val y1 = g.screenY(g.rowTop(m.lastRow + 1))
+            if (x1 - x0 <= 0.5f || y1 - y0 <= 0.5f) continue
+            val mDataRow = modelRow(sheet, m.firstRow)
+            val txt = sheet.displayText(mDataRow, m.firstCol)
+            if (txt.isNotEmpty()) drawCellText(p, m.firstRow, m.firstCol, m.lastRow, m.lastCol, txt, covered, cache, dataRow = mDataRow)
+        }
+
+        for (vr in startRow..lastDataRow) {
+            if (g.rowHeight(vr) <= 0f) continue
+            val mr = modelRow(sheet, vr)
+            for (c in startCol..lastDataCol) {
+                if (g.colWidth(c) <= 0f) continue
+                val st = sheet.style(mr, c) ?: continue
+                if (!st.hasBorders) continue
+                drawBorders(p, vr, c, st, covered[packCoord(vr, c)])
+            }
+        }
+        for (m in merges) {
+            val x0 = g.screenX(g.colLeft(m.firstCol))
+            val x1 = g.screenX(g.colLeft(m.lastCol + 1))
+            val y0 = g.screenY(g.rowTop(m.firstRow))
+            val y1 = g.screenY(g.rowTop(m.lastRow + 1))
+            if (x1 - x0 <= 0.5f || y1 - y0 <= 0.5f) continue
+            val mDataRow = modelRow(sheet, m.firstRow)
+            val st = sheet.style(mDataRow, m.firstCol) ?: continue
             st.diagonalDown?.let { drawBorderLine(p, x0, y0, x1, y1, it, st.fill) }
             st.diagonalUp?.let { drawBorderLine(p, x0, y1, x1, y0, it, st.fill) }
+        }
+
+        if (rt != null && rt.headerRow in startRow..lastDataRow && g.rowHeight(rt.headerRow) > 0f) {
+            drawAutoFilterButtons(p, rt, startCol, lastDataCol)
         }
 
         try { drawSheetOverlays(sheet, canvas, g) } catch (_: Exception) {}
         canvas.restore()
 
-        drawHeaders(p, startCol, endCol, startRow, endRow)
+        drawHeaders(p, startCol, endCol, startRow, endRow, rt)
     }
 
-    private fun drawHeaders(p: Painter, startCol: Int, endCol: Int, startRow: Int, endRow: Int) {
+    private fun drawAutoFilterButtons(p: Painter, rt: FilterRuntime, startCol: Int, lastDataCol: Int) {
+        val g = p.g
+        val canvas = p.canvas
+        val z = g.zoom
+        val hr = rt.headerRow
+        val rh = g.rowHeight(hr)
+        val y0 = g.screenY(g.rowTop(hr))
+        val cStart = max(rt.firstCol, startCol)
+        val cEnd = min(rt.lastCol, lastDataCol)
+        if (cStart > cEnd) return
+        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = max(1f, 1.1f * z) }
+        val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        val strokeIcon = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        val activeFill = if (p.light) Color.rgb(0x05, 0x96, 0x69) else Color.rgb(0x00, 0xC8, 0x53)
+        val neutralFill = if (p.light) Color.argb(0x1E, 0x1A, 0x1C, 0x24) else Color.argb(0x28, 0xFF, 0xFF, 0xFF)
+        val neutralBorder = if (p.light) Color.argb(0x45, 0x1A, 0x1C, 0x24) else Color.argb(0x45, 0xFF, 0xFF, 0xFF)
+        val neutralIcon = if (p.light) Color.rgb(0x2E, 0x34, 0x40) else Color.rgb(0xE5, 0xE9, 0xF0)
+
+        for (c in cStart..cEnd) {
+            val cw = g.colWidth(c)
+            if (cw < 20f * z) continue
+            val x1 = g.screenX(g.colLeft(c + 1))
+            val btnSize = minOf(rh * 0.72f, cw * 0.36f, 30f * z).coerceAtLeast(16f * z)
+            val padRight = 4f * z
+            val left = x1 - btnSize - padRight
+            val top = y0 + (rh - btnSize) * 0.5f
+            val rect = RectF(left, top, left + btnSize, top + btnSize)
+            val radius = 4f * z
+
+            val isFiltered = rt.isColumnFiltered(c)
+            val sortDir = if (rt.sortCol == c) (if (rt.sortAsc) 1 else -1) else 0
+            val active = isFiltered || sortDir != 0
+
+            bgPaint.color = if (active) activeFill else neutralFill
+            canvas.drawRoundRect(rect, radius, radius, bgPaint)
+            if (!active) {
+                borderPaint.color = neutralBorder
+                canvas.drawRoundRect(rect, radius, radius, borderPaint)
+            }
+
+            val cx = rect.centerX()
+            val cy = rect.centerY()
+            val r = btnSize * 0.28f
+            val fg = if (active) Color.WHITE else neutralIcon
+            iconPaint.color = fg
+            strokeIcon.color = fg
+            strokeIcon.strokeWidth = max(1.2f, btnSize * 0.11f)
+
+            if (isFiltered) {
+                val path = android.graphics.Path().apply {
+                    moveTo(cx - r * 1.05f, cy - r * 0.85f)
+                    lineTo(cx + r * 1.05f, cy - r * 0.85f)
+                    lineTo(cx + r * 0.28f, cy + r * 0.05f)
+                    lineTo(cx + r * 0.28f, cy + r * 0.95f)
+                    lineTo(cx - r * 0.28f, cy + r * 0.65f)
+                    lineTo(cx - r * 0.28f, cy + r * 0.05f)
+                    close()
+                }
+                canvas.drawPath(path, iconPaint)
+            } else if (sortDir != 0) {
+                val up = sortDir > 0
+                val tipY = if (up) cy - r * 0.9f else cy + r * 0.9f
+                val baseY = if (up) cy + r * 0.85f else cy - r * 0.85f
+                val wingY = if (up) cy - r * 0.1f else cy + r * 0.1f
+                canvas.drawLine(cx, baseY, cx, tipY, strokeIcon)
+                canvas.drawLine(cx - r * 0.65f, wingY, cx, tipY, strokeIcon)
+                canvas.drawLine(cx + r * 0.65f, wingY, cx, tipY, strokeIcon)
+            } else {
+                val path = android.graphics.Path().apply {
+                    moveTo(cx - r * 0.95f, cy - r * 0.35f)
+                    lineTo(cx + r * 0.95f, cy - r * 0.35f)
+                    lineTo(cx, cy + r * 0.65f)
+                    close()
+                }
+                canvas.drawPath(path, iconPaint)
+            }
+        }
+    }
+
+    private fun drawHeaders(p: Painter, startCol: Int, endCol: Int, startRow: Int, endRow: Int, rt: FilterRuntime?) {
         val g = p.g
         val canvas = p.canvas
         val theme = p.theme
@@ -944,6 +2230,10 @@ abstract class SpreadsheetGridSession : DocumentSession {
             typeface = Typeface.DEFAULT_BOLD
             textAlign = Paint.Align.CENTER
         }
+        val filteredRowColor = if (p.light) Color.rgb(0x05, 0x96, 0x69) else Color.rgb(0x00, 0xE6, 0x76)
+        val filteredRange = if (rt != null && (rt.columnFilters.isNotEmpty() || rt.customFilters.isNotEmpty() || rt.compositeFilters.isNotEmpty() || rt.externalActiveCols.isNotEmpty())) {
+            (rt.headerRow + 1)..rt.lastRow
+        } else null
         val fm = label.fontMetrics
         canvas.drawRect(0f, 0f, g.viewWidth, g.headerHeight, bg)
         canvas.drawRect(0f, g.headerHeight, g.headerWidth, g.viewHeight, bg)
@@ -962,15 +2252,18 @@ abstract class SpreadsheetGridSession : DocumentSession {
         canvas.restore()
         canvas.save()
         canvas.clipRect(0f, g.headerHeight, g.headerWidth, g.viewHeight)
-        for (r in startRow..endRow) {
-            val h = g.rowHeight(r)
+        for (vr in startRow..endRow) {
+            val h = g.rowHeight(vr)
             if (h <= 0f) continue
-            val y0 = g.screenY(g.rowTop(r))
+            val mr = modelRow(p.sheet, vr)
+            val y0 = g.screenY(g.rowTop(vr))
             if (h >= label.textSize * 0.8f) {
-                canvas.drawText("${r + 1}", g.headerWidth / 2f, y0 + (h - fm.ascent - fm.descent) / 2f, label)
+                label.color = if (filteredRange != null && mr in filteredRange) filteredRowColor else theme[5]
+                canvas.drawText("${mr + 1}", g.headerWidth / 2f, y0 + (h - fm.ascent - fm.descent) / 2f, label)
             }
             canvas.drawLine(0f, y0 + h, g.headerWidth, y0 + h, sep)
         }
+        label.color = theme[5]
         canvas.restore()
         canvas.drawLine(0f, g.headerHeight, g.viewWidth, g.headerHeight, sep)
         canvas.drawLine(g.headerWidth, 0f, g.headerWidth, g.viewHeight, sep)
@@ -979,27 +2272,29 @@ abstract class SpreadsheetGridSession : DocumentSession {
         canvas.drawLine(g.headerWidth, 0f, g.headerWidth, g.headerHeight, sep)
     }
 
-    private fun isEmptyForOverflow(sheet: SheetModel, r: Int, c: Int, cache: SheetCache, covered: Map<Long, MergedCellRegion>): Boolean {
+    private fun isEmptyForOverflow(sheet: SheetModel, visualRow: Int, dataRow: Int, c: Int, cache: SheetCache, covered: Map<Long, MergedCellRegion>): Boolean {
         if (c < 0 || c > 16383) return false
-        if (sheet.text(r, c).isNotEmpty()) return false
-        if (covered.containsKey(packCoord(r, c))) return false
-        if (cache.mergesByFirstRow.isNotEmpty() && cache.mergesByFirstRow.any { r in it.firstRow..it.lastRow && c in it.firstCol..it.lastCol }) return false
+        if (sheet.displayText(dataRow, c).isNotEmpty()) return false
+        if (covered.containsKey(packCoord(visualRow, c))) return false
+        if (cache.mergesByFirstRow.isNotEmpty() && cache.mergesByFirstRow.any { visualRow in it.firstRow..it.lastRow && c in it.firstCol..it.lastCol }) return false
         return true
     }
 
     private fun drawCellText(
         p: Painter, r0: Int, c0: Int, r1: Int, c1: Int, raw: String,
-        covered: Map<Long, MergedCellRegion>, cache: SheetCache
+        covered: Map<Long, MergedCellRegion>, cache: SheetCache,
+        dataRow: Int = r0,
+        rightInsetPx: Float = 0f
     ) {
         val sheet = p.sheet
         val g = p.g
         val canvas = p.canvas
         val zoom = p.zoom
-        val st = sheet.style(r0, c0)
-        val flags = sheet.flags(r0, c0)
-        val key = packCoord(r0, c0)
+        val st = sheet.style(dataRow, c0)
+        val flags = sheet.flags(dataRow, c0)
+        val key = packCoord(dataRow, c0)
         val x0 = g.screenX(g.colLeft(c0))
-        val x1 = g.screenX(g.colLeft(c1 + 1))
+        val x1 = (g.screenX(g.colLeft(c1 + 1)) - rightInsetPx).coerceAtLeast(x0)
         val y0 = g.screenY(g.rowTop(r0))
         val y1 = g.screenY(g.rowTop(r1 + 1))
         val cellW = x1 - x0
@@ -1007,7 +2302,7 @@ abstract class SpreadsheetGridSession : DocumentSession {
         if (cellW <= 0f || cellH <= 0f) return
         p.setFont(st)
         val paint = p.text
-        val cfColor = if (sheet.conditional.styles.isNotEmpty()) sheet.conditional.styles[key]?.textColor?.takeIf { it != sheet.baseStyle(r0, c0)?.textColor } else null
+        val cfColor = if (sheet.conditional.styles.isNotEmpty()) sheet.conditional.styles[key]?.textColor?.takeIf { it != sheet.baseStyle(dataRow, c0)?.textColor } else null
         paint.color = p.textColor(st, cfColor ?: sheet.formatColors[key], st?.fill)
         val isNumber = (flags and SheetCellFlags.NUMBER) != 0
         val isBoolOrErr = (flags and (SheetCellFlags.BOOL or SheetCellFlags.ERROR)) != 0
@@ -1161,26 +2456,26 @@ abstract class SpreadsheetGridSession : DocumentSession {
 
         var clipL = x0
         var clipR = x1
-        if (single && !isNumber && width > avail && sheet.fills[key] == null) {
+        if (single && rightInsetPx <= 0f && !isNumber && width > avail && sheet.fills[key] == null) {
             val need = width - avail
             when (h) {
                 SheetCellStyle.H_LEFT -> {
                     var c = c1 + 1
                     var gained = 0f
-                    while (gained < need && isEmptyForOverflow(sheet, r0, c, cache, covered)) { gained += g.colWidth(c); clipR = g.screenX(g.colLeft(c + 1)); c++ ; if (c > c1 + 512) break }
+                    while (gained < need && isEmptyForOverflow(sheet, r0, dataRow, c, cache, covered)) { gained += g.colWidth(c); clipR = g.screenX(g.colLeft(c + 1)); c++ ; if (c > c1 + 512) break }
                 }
                 SheetCellStyle.H_RIGHT -> {
                     var c = c0 - 1
                     var gained = 0f
-                    while (c >= 0 && gained < need && isEmptyForOverflow(sheet, r0, c, cache, covered)) { gained += g.colWidth(c); clipL = g.screenX(g.colLeft(c)); c--; if (c < c0 - 512) break }
+                    while (c >= 0 && gained < need && isEmptyForOverflow(sheet, r0, dataRow, c, cache, covered)) { gained += g.colWidth(c); clipL = g.screenX(g.colLeft(c)); c--; if (c < c0 - 512) break }
                 }
                 SheetCellStyle.H_CENTER, SheetCellStyle.H_CENTER_CONTINUOUS -> {
                     var l = c0 - 1
                     var rr = c1 + 1
                     var gained = 0f
                     while (gained < need) {
-                        val okL = l >= 0 && isEmptyForOverflow(sheet, r0, l, cache, covered)
-                        val okR = isEmptyForOverflow(sheet, r0, rr, cache, covered)
+                        val okL = l >= 0 && isEmptyForOverflow(sheet, r0, dataRow, l, cache, covered)
+                        val okR = isEmptyForOverflow(sheet, r0, dataRow, rr, cache, covered)
                         if (!okL || !okR) break
                         gained += 2 * min(g.colWidth(l), g.colWidth(rr))
                         clipL = g.screenX(g.colLeft(l))
@@ -1421,5 +2716,34 @@ abstract class SpreadsheetGridSession : DocumentSession {
             return
         }
         p.canvas.drawLine(ax, ay, bx, by, paint)
+    }
+}
+
+private fun appendSanitizedSingleLineCell(sb: StringBuilder, value: String) {
+    val len = value.length
+    var needsSanitize = false
+    for (i in 0 until len) {
+        val ch = value[i]
+        if (ch == '\n' || ch == '\r' || ch == '\t') {
+            needsSanitize = true
+            break
+        }
+    }
+    if (!needsSanitize) {
+        sb.append(value)
+        return
+    }
+    var i = 0
+    while (i < len) {
+        val ch = value[i]
+        if (ch == '\r') {
+            sb.append(' ')
+            if (i + 1 < len && value[i + 1] == '\n') i++
+        } else if (ch == '\n' || ch == '\t') {
+            sb.append(' ')
+        } else {
+            sb.append(ch)
+        }
+        i++
     }
 }

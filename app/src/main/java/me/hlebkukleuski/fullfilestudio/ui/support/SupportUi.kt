@@ -243,6 +243,31 @@ fun DrawerSupportSection(
             Text(ELITE_HAT_EMOJI, fontSize = 18.sp)
         }
         Spacer(Modifier.height(10.dp))
+    } else {
+        val palette = LocalAppPalette.current
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 44.dp),
+            shape = RoundedCornerShape(12.dp),
+            color = palette.surfaceElevated,
+            border = BorderStroke(1.dp, palette.border)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = strings.moreInfoWebsiteNotice,
+                    color = palette.secondaryText,
+                    fontSize = 13.sp,
+                    textAlign = TextAlign.Center
+                )
+            }
+        }
+        Spacer(Modifier.height(10.dp))
     }
 
     if (ratingStars == 0) {

@@ -145,7 +145,7 @@ class DocumentRendererEngineImpl : FileEngineProvider {
                 DetectedFormat.FB2, DetectedFormat.EPUB, DetectedFormat.ODT, DetectedFormat.MHTML
             ) || ext in setOf("fb2", "fbz", "epub", "odt", "ott", "mhtml", "mht") ->
                 EbookTextSession(dupFd, format, ext, password)
-            else -> PlainTextSession(dupFd)
+            else -> PlainTextSession(dupFd, ext)
         }
     }
 }

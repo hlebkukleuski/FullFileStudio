@@ -1,9 +1,9 @@
 {
   "applicationId": "me.hlebkukleuski.fullfilestudio",
   "license": "GPL-3.0-or-later",
-  "versionCode": 6,
-  "versionName": "1.0.1",
-  "apkUrl": "https://github.com/hlebkukleuski/FullFileStudio/releases/download/v1.0.1/fullfilestudio-v1.0.1-imp-release.apk",
-  "sha256": "1c633ba3777b409b4ff46f84b5380d62727c7974358a07e964f844be469dac41",
-  "releaseNotes": "minor legal changes"
+  "versionCode": 7,
+  "versionName": "1.0.2",
+  "apkUrl": "https://github.com/hlebkukleuski/FullFileStudio/releases/download/v1.0.2/fullfilestudio-v1.0.2-imp-release.apk",
+  "sha256": "c9c08695852b569f11aecca82074bdfdb4efaddae3ff4d7417aca659b038c793",
+  "releaseNotes": "Spreadsheet filters, DWG/3D fixes, faster OCR, landscape presentations and sandbox hardening."
 }

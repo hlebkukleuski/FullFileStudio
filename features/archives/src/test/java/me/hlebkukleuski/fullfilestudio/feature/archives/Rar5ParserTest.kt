@@ -115,4 +115,15 @@ class Rar5ParserTest {
             }
         }
     }
+
+    @Test
+    fun oversized256MbDictionaryIsRejectedBeforeAllocation() {
+        var rejected = false
+        try {
+            Rar5Parser.Rar5Unpacker(256L * 1024L * 1024L, 64L * 1024L * 1024L)
+        } catch (_: IllegalStateException) {
+            rejected = true
+        }
+        assertTrue("256 MB untrusted RAR5 dictionary must be rejected before allocation", rejected)
+    }
 }

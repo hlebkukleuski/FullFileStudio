@@ -223,4 +223,53 @@ class OdsOdpCsvEngineTest {
         assertNotNull(model.colWidthsPx)
         assertEquals(3, model.colWidthsPx!!.size)
     }
+
+    @Test
+    fun odpSlideTextWithBoxesUsesTightFontHeightsInsteadOfFullFrameStretch() {
+        val stylesXml = """<?xml version="1.0" encoding="UTF-8"?>
+<office:document-styles xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+  xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
+  xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0">
+  <office:automatic-styles>
+    <style:page-layout style:name="PM1">
+      <style:page-layout-properties fo:page-width="28cm" fo:page-height="20cm"/>
+    </style:page-layout>
+  </office:automatic-styles>
+  <office:master-styles>
+    <style:master-page style:name="Default" style:page-layout-name="PM1"/>
+  </office:master-styles>
+</office:document-styles>"""
+        val contentXml = """<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+  xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"
+  xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0"
+  xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+  xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
+  xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0">
+  <office:automatic-styles>
+    <style:style style:name="T20" style:family="text">
+      <style:text-properties fo:font-size="20pt"/>
+    </style:style>
+  </office:automatic-styles>
+  <office:body>
+    <office:presentation>
+      <draw:page draw:name="slide1" draw:master-page-name="Default">
+        <draw:frame svg:x="2cm" svg:y="2cm" svg:width="20cm" svg:height="14cm">
+          <draw:text-box>
+            <text:p><text:span text:style-name="T20">Single ODP Line</text:span></text:p>
+          </draw:text-box>
+        </draw:frame>
+      </draw:page>
+    </office:presentation>
+  </office:body>
+</office:document-content>"""
+        val doc = OdpEngine.parse(mapOf("styles.xml" to utf8(stylesXml), "content.xml" to utf8(contentXml)))!!
+        val boxed = OdpEngine.slideTextWithBoxes(doc, doc.slides[0])
+        val parsed = me.hlebkukleuski.fullfilestudio.core.document.NativeBoundsTagCodec.parseLine(boxed.trim())
+        assertNotNull("Expected boxed ODP line, got: $boxed", parsed)
+        assertEquals("Single ODP Line", parsed!!.text)
+        val boxH = parsed.blY - parsed.tlY
+        // 20pt * 1.25 / 28.3465 = 0.88cm / 20cm ≈ 0.044 (NOT 14cm / 20cm = 0.70!)
+        assertTrue("ODP single 20pt line in 14cm frame must keep tight height ($boxH), not stretch to 0.70", boxH in 0.025f..0.09f)
+    }
 }

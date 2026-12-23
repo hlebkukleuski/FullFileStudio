@@ -64,4 +64,12 @@ interface IIsolatedEngineService {
     SharedMemory parseAviIndexIsolated(in ParcelFileDescriptor pfd);
     SharedMemory extractSubtitlesIsolated(in ParcelFileDescriptor pfd, String extensionHint);
     SharedMemory parseExternalSubtitlesIsolated(in ParcelFileDescriptor pfd, String nameHint);
+    SharedMemory exportPageTextSharedMemory(int sessionId, int pageIndex);
+    void releasePageTextSharedMemory(int sessionId);
+    String getSheetFilterStateJson(int sessionId);
+    String getSheetFilterColumnValuesJson(int sessionId, int col);
+    boolean applySheetFilterCommand(int sessionId, String commandJson);
+    void configure3dCamera(int sessionId, float panX, float panY, boolean isOrtho2d, int modelColorOverride);
+    int get3dSceneCapabilities(int sessionId);
+    SharedMemory decodeImageBlobIsolated(in SharedMemory encodedBytes, int maxDimension);
 }

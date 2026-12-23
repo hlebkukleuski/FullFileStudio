@@ -548,6 +548,158 @@ class DatabaseInspectorEngineTest {
         }
     }
 
+    @Test(timeout = 15_000L)
+    fun sqliteGetPageTextEmitsRowsPast2000() {
+        val dbFile = File.createTempFile("db_page_text_2500_", ".sqlite")
+        dbFile.delete()
+        val jdbcUrl = "jdbc:sqlite:${dbFile.absolutePath}"
+        try {
+            DriverManager.getConnection(jdbcUrl).use { conn ->
+                conn.autoCommit = false
+                conn.createStatement().use { stmt ->
+                    stmt.execute("PRAGMA journal_mode = DELETE;")
+                    stmt.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL);")
+                }
+                conn.prepareStatement("INSERT INTO items (id, label) VALUES (?, ?);").use { ps ->
+                    for (i in 1..2600) {
+                        ps.setLong(1, i.toLong())
+                        ps.setString(2, "row_marker_$i")
+                        ps.addBatch()
+                    }
+                    ps.executeBatch()
+                }
+                conn.commit()
+            }
+
+            RandomAccessFile(dbFile, "r").use { raf ->
+                val reader = SqliteReader(SqlitePageSource { offset, dst, length ->
+                    raf.seek(offset)
+                    raf.read(dst, 0, length)
+                }, raf.length())
+                val session = SqliteDatabaseSession(null, null, SqliteConnection(reader))
+                try {
+                    session.waitForMetaForTesting(5_000L)
+                    val txt = session.getPageText(0)
+                    assertTrue("SQLite getPageText must emit rows past 2000", txt.contains("row_marker_2550"))
+                } finally {
+                    session.close()
+                }
+            }
+        } finally {
+            dbFile.delete()
+        }
+    }
+
+    @Test(timeout = 10_000L)
+    fun sqliteGetPageTextUsesCancellableBoundedQuery() {
+        val cancellableCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        val fakeConn = object : SqliteDbConnection {
+            override fun execSQL(sql: String) {}
+            override fun query(sql: String, args: Array<String>?): SqliteCursor {
+                return when {
+                    sql.contains("sqlite_master") && sql.contains("ORDER BY") ->
+                        singleRowCursor(arrayOf("name"), arrayOf("v_demo"))
+                    sql.contains("SELECT type FROM sqlite_master") ->
+                        singleRowCursor(arrayOf("type"), arrayOf("view"))
+                    sql.startsWith("PRAGMA table_info") ->
+                        singleRowCursor(arrayOf("name"), arrayOf("val"))
+                    else -> singleRowCursor(arrayOf("val"), arrayOf("fallback"))
+                }
+            }
+            override fun queryCancellable(
+                sql: String,
+                args: Array<String>?,
+                cancellationSignal: android.os.CancellationSignal?
+            ): SqliteCursor {
+                if (sql.contains("SELECT * FROM \"v_demo\" LIMIT")) {
+                    cancellableCalls.incrementAndGet()
+                    assertTrue("Expected non-null CancellationSignal", cancellationSignal != null)
+                    return singleRowCursor(arrayOf("val"), arrayOf("bounded_row"))
+                }
+                if (sql.contains("COUNT(*)")) {
+                    return singleLongCursor(1L)
+                }
+                return singleRowCursor(arrayOf("val"), arrayOf("v"))
+            }
+            override fun close() {}
+        }
+
+        val session = SqliteDatabaseSession(null, null, fakeConn)
+        try {
+            session.waitForMetaForTesting(5_000L)
+            val txt = session.getPageText(0)
+            assertEquals("bounded_row", txt)
+            assertTrue("getPageText must route through queryCancellable with CancellationSignal", cancellableCalls.get() >= 1)
+        } finally {
+            session.close()
+        }
+    }
+
+    @Test(timeout = 10_000L)
+    fun sqliteSearchEnforcesCumulativeTimeBudgetAcrossManyTables() {
+        val tablesQueried = java.util.concurrent.atomic.AtomicInteger(0)
+        val tableNames = (0 until 20).map { "v_$it" }
+        val fakeConn = object : SqliteDbConnection {
+            override fun execSQL(sql: String) {}
+            override fun query(sql: String, args: Array<String>?): SqliteCursor {
+                return when {
+                    sql.contains("sqlite_master") && sql.contains("ORDER BY") -> object : SqliteCursor {
+                        private var idx = -1
+                        override fun moveToNext(): Boolean {
+                            idx++
+                            return idx < tableNames.size
+                        }
+                        override fun moveToFirst(): Boolean {
+                            idx = 0
+                            return tableNames.isNotEmpty()
+                        }
+                        override val columnCount: Int = 1
+                        override val columnNames: Array<String> = arrayOf("name")
+                        override fun getColumnIndex(name: String): Int = 0
+                        override fun getType(colIdx: Int): Int = SqliteFieldType.STRING
+                        override fun getString(colIdx: Int): String = tableNames[idx]
+                        override fun getLong(colIdx: Int): Long = 0L
+                        override fun getDouble(colIdx: Int): Double = 0.0
+                        override fun getBlob(colIdx: Int): ByteArray? = null
+                        override fun close() {}
+                    }
+                    sql.contains("SELECT type FROM sqlite_master") ->
+                        singleRowCursor(arrayOf("type"), arrayOf("view"))
+                    sql.startsWith("PRAGMA table_info") ->
+                        singleRowCursor(arrayOf("name"), arrayOf("val"))
+                    else -> singleRowCursor(arrayOf("val"), arrayOf("x"))
+                }
+            }
+            override fun queryCancellable(
+                sql: String,
+                args: Array<String>?,
+                cancellationSignal: android.os.CancellationSignal?
+            ): SqliteCursor {
+                if (sql.contains("COUNT(*)")) return singleLongCursor(1L)
+                if (sql.contains("SELECT * FROM")) {
+                    tablesQueried.incrementAndGet()
+                    Thread.sleep(30)
+                }
+                return singleRowCursor(arrayOf("val"), arrayOf("nope"))
+            }
+            override fun close() {}
+        }
+
+        val session = SqliteDatabaseSession(null, null, fakeConn)
+        try {
+            session.waitForMetaForTesting(5_000L)
+            tablesQueried.set(0)
+            val result = session.searchWithBudget("needle_missing", 0, totalBudgetMs = 80L)
+            assertEquals(-1L, result)
+            assertTrue(
+                "Cumulative search budget must stop scanning early instead of querying all 20 slow views, queried=${tablesQueried.get()}",
+                tablesQueried.get() in 1..6
+            )
+        } finally {
+            session.close()
+        }
+    }
+
     private fun singleRowCursor(cols: Array<String>, vals: Array<String>): SqliteCursor {
         return object : SqliteCursor {
             private var pos = -1

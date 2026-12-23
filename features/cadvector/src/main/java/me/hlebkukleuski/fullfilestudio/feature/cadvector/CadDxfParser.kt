@@ -101,6 +101,11 @@ private fun Stl3dMeshSession.readBinaryDxfPairs(): List<Pair<Int, String>> {
         }
 
         when (code) {
+            in 310..319, 1004 -> {
+                if (pos + 1 > bytes.size) break
+                val len = bytes[pos++].toInt() and 0xFF
+                pos = (pos + len).coerceAtMost(bytes.size)
+            }
             in 0..9, in 100..105, in 300..369, in 390..399, in 410..419, in 430..439, in 470..481, in 999..1009 -> {
                 val start = pos
                 while (pos < bytes.size && bytes[pos].toInt() != 0) pos++
@@ -137,11 +142,6 @@ private fun Stl3dMeshSession.readBinaryDxfPairs(): List<Pair<Int, String>> {
                 if (pos + 1 > bytes.size) break
                 val b = bytes[pos++].toInt() and 0xFF
                 pairs.add(code to b.toString())
-            }
-            in 310..319, 1004 -> {
-                if (pos + 1 > bytes.size) break
-                val len = bytes[pos++].toInt() and 0xFF
-                pos = (pos + len).coerceAtMost(bytes.size)
             }
             else -> {
                 val start = pos
@@ -267,8 +267,7 @@ internal fun Stl3dMeshSession.parseDxf(stream: InputStream) {
 private fun Stl3dMeshSession.resolveEntityColor(layerName: String, aciCode: Int?, trueColorRgb: Int?, layerColors: Map<String, Int>): Int {
     if (trueColorRgb != null) return (0xFF shl 24) or (trueColorRgb and 0xFFFFFF)
     if (aciCode != null && aciCode in 1..255) {
-        val c = Stl3dMeshSession.aciToColor(aciCode)
-        if (c != 0) return c
+        return Stl3dMeshSession.aciToColor(aciCode)
     }
     return layerColors[layerName.uppercase(Locale.ROOT)] ?: 0
 }
@@ -381,6 +380,8 @@ private fun Stl3dMeshSession.parseSingleDxfEntity(
     val lwPointsX = ArrayList<Float>()
     val lwPointsY = ArrayList<Float>()
     var lwElevationZ = 0f
+    var hatchInBoundaryLoop = false
+    var hatchInSeedPoints = false
 
     val splineCtrlPts = ArrayList<Stl3dMeshSession.DxfPoint3D>()
     var curCtrlX: Float? = null; var curCtrlY: Float? = null; var curCtrlZ = 0f
@@ -395,10 +396,18 @@ private fun Stl3dMeshSession.parseSingleDxfEntity(
             8 -> layerName = rawVal
             62 -> aciColor = rawVal.toIntOrNull()
             420 -> trueColor = rawVal.toIntOrNull()
+            91 -> if (type == "HATCH") {
+                hatchInBoundaryLoop = (rawVal.toIntOrNull() ?: 0) > 0
+                hatchInSeedPoints = false
+            }
+            98 -> if (type == "HATCH") {
+                hatchInBoundaryLoop = false
+                hatchInSeedPoints = true
+            }
             10 -> {
                 val f = rawVal.toFloatOrNull() ?: 0f
                 x1 = f
-                if ((type == "LWPOLYLINE" || type == "HATCH") && lwPointsX.size < 100_000) lwPointsX.add(f)
+                if ((type == "LWPOLYLINE" || (type == "HATCH" && hatchInBoundaryLoop && !hatchInSeedPoints)) && lwPointsX.size < 100_000) lwPointsX.add(f)
                 if (type == "SPLINE") {
                     if (curCtrlX != null && curCtrlY != null && splineCtrlPts.size < 10_000) {
                         splineCtrlPts.add(Stl3dMeshSession.DxfPoint3D(curCtrlX, curCtrlY, curCtrlZ))
@@ -409,7 +418,7 @@ private fun Stl3dMeshSession.parseSingleDxfEntity(
             20 -> {
                 val f = rawVal.toFloatOrNull() ?: 0f
                 y1 = f
-                if ((type == "LWPOLYLINE" || type == "HATCH") && lwPointsY.size < 100_000) lwPointsY.add(f)
+                if ((type == "LWPOLYLINE" || (type == "HATCH" && hatchInBoundaryLoop && !hatchInSeedPoints)) && lwPointsY.size < 100_000) lwPointsY.add(f)
                 if (type == "SPLINE") curCtrlY = f
             }
             30 -> {
@@ -823,17 +832,29 @@ internal fun Stl3dMeshSession.evaluateBsplineCurve(controlPoints: List<Stl3dMesh
 
     val knotCount = n + p + 2
     val knots = FloatArray(knotCount)
-    for (i in 0 until knotCount) {
-        knots[i] = when {
-            i <= p -> 0f
-            i >= n + 1 -> (n - p + 1).toFloat()
-            else -> (i - p).toFloat()
+    val tMin: Float
+    val tMax: Float
+    if (isClosed) {
+        // Periodic uniform knot vector over wrapped control points closes the spline smoothly at [p, n + 1]
+        for (i in 0 until knotCount) {
+            knots[i] = i.toFloat()
         }
+        tMin = knots[p]
+        tMax = knots[n + 1]
+    } else {
+        for (i in 0 until knotCount) {
+            knots[i] = when {
+                i <= p -> 0f
+                i >= n + 1 -> (n - p + 1).toFloat()
+                else -> (i - p).toFloat()
+            }
+        }
+        tMin = 0f
+        tMax = knots[n + 1]
     }
 
-    val tMax = knots[n + 1]
     for (step in 0..totalSteps) {
-        val t = (step.toFloat() / totalSteps.toFloat()) * tMax
+        val t = tMin + (step.toFloat() / totalSteps.toFloat()) * (tMax - tMin)
         val k = if (t >= tMax) n else (p..n).firstOrNull { t >= knots[it] && t < knots[it + 1] } ?: p
         val d = Array(p + 1) { j -> pts[(k - p + j).coerceIn(0, n)] }
 

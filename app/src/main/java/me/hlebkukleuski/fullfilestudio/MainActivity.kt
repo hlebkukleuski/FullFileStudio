@@ -67,6 +67,27 @@ class MainActivity : ComponentActivity() {
 
     private var consumedIntentUri: String? = null
     private var isInPipMode by mutableStateOf(false)
+    private var launchedFromExternalIntent by mutableStateOf(false)
+
+    private fun handleBackFromExternalRoot() {
+        launchedFromExternalIntent = false
+        var cur: DocumentSession? = viewModel.uiState.value.currentSession
+        while (cur is UnwrappableDocumentSession) {
+            cur = cur.delegateSession
+        }
+        if (cur is MediaPlaybackSession || MediaPlaybackController.externalLaunchOwned) {
+            MediaPlaybackController.stop()
+        }
+        viewModel.releaseAllSessionsAndUnbind()
+        finish()
+    }
+
+    private fun exitApplication() {
+        launchedFromExternalIntent = false
+        MediaPlaybackController.stop()
+        viewModel.releaseAllSessionsAndUnbind()
+        finishAndRemoveTask()
+    }
 
     private fun resolveActiveVideoSession(): MediaPlaybackSession? {
         var cur: DocumentSession? = viewModel.uiState.value.currentSession
@@ -184,6 +205,8 @@ class MainActivity : ComponentActivity() {
         val snap = viewModel.uiState.value
         snap.lastOpenedUri?.toString()?.let { outState.putString(KEY_LAST_OPENED_URI, it) }
         consumedIntentUri?.let { outState.putString(KEY_CONSUMED_INTENT_URI, it) }
+        outState.putBoolean(KEY_LAUNCHED_FROM_EXTERNAL_INTENT, launchedFromExternalIntent)
+        outState.putBoolean(KEY_LAUNCH_INTENT_CONSUMED, consumedIntentUri != null)
     }
 
     private fun applyFrameRateMode(mode: AppFrameRateMode) {
@@ -224,13 +247,17 @@ class MainActivity : ComponentActivity() {
 
         val incomingUri = DocumentIntentResolver.extractIncomingIntentUri(intent)
         val previouslyConsumedUri = savedInstanceState?.getString(KEY_CONSUMED_INTENT_URI)
-        if (incomingUri != null && (savedInstanceState == null || incomingUri.toString() != previouslyConsumedUri)) {
+        val alreadyHandledLaunch = savedInstanceState?.getBoolean(KEY_LAUNCH_INTENT_CONSUMED, false) == true
+        if (incomingUri != null && !alreadyHandledLaunch && (savedInstanceState == null || incomingUri.toString() != previouslyConsumedUri)) {
             consumedIntentUri = incomingUri.toString()
+            launchedFromExternalIntent = true
+            MediaPlaybackController.externalLaunchOwned = true
             bootstrapper.skipFirstLaunch()
             DocumentIntentResolver.clearConsumedIntentPayload(intent)
             viewModel.dispatch(ReaderUiAction.OpenUri(incomingUri))
         } else if (savedInstanceState != null) {
             consumedIntentUri = previouslyConsumedUri
+            launchedFromExternalIntent = savedInstanceState.getBoolean(KEY_LAUNCHED_FROM_EXTERNAL_INTENT, false)
             val savedLastUri = savedInstanceState.getString(KEY_LAST_OPENED_URI)?.let(Uri::parse)
             viewModel.restoreSavedPendingState(savedLastUri)
         }
@@ -251,7 +278,11 @@ class MainActivity : ComponentActivity() {
                     ReaderRootScreen(
                         viewModel = viewModel,
                         onSyncSystemBars = ::syncImmersiveSystemBars,
-                        onApplyFrameRateMode = ::applyFrameRateMode
+                        onApplyFrameRateMode = ::applyFrameRateMode,
+                        isLaunchedFromExternalIntent = launchedFromExternalIntent,
+                        onInAppFilePicked = { launchedFromExternalIntent = false },
+                        onExitFromExternalRoot = ::handleBackFromExternalRoot,
+                        onExitApp = ::exitApplication
                     )
                 }
             }
@@ -265,6 +296,8 @@ class MainActivity : ComponentActivity() {
         setIntent(intent)
         if (uri != null) {
             consumedIntentUri = uri.toString()
+            launchedFromExternalIntent = true
+            MediaPlaybackController.externalLaunchOwned = true
             viewModel.bootstrapper.skipFirstLaunch()
             viewModel.dispatch(ReaderUiAction.OpenUri(uri))
         }
@@ -296,5 +329,7 @@ class MainActivity : ComponentActivity() {
     companion object {
         private const val KEY_LAST_OPENED_URI = "last_opened_uri"
         private const val KEY_CONSUMED_INTENT_URI = "consumed_intent_uri"
+        private const val KEY_LAUNCHED_FROM_EXTERNAL_INTENT = "launched_from_external_intent"
+        private const val KEY_LAUNCH_INTENT_CONSUMED = "launch_intent_consumed"
     }
 }

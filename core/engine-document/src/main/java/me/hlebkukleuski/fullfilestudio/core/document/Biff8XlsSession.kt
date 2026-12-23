@@ -72,7 +72,10 @@ class Biff8XlsSession(
         val defaultColWidthPx: Float = SpreadsheetCoordinateUtils.BASE_CELL_WIDTH,
         val defaultFontName: String? = null,
         val defaultFontSize: Float = 11f,
-        val conditional: List<CfBlock> = emptyList()
+        val conditional: List<CfBlock> = emptyList(),
+        val unhiddenRowHeightsPx: Map<Int, Float> = emptyMap(),
+        val initialHiddenRows: Set<Int> = emptySet(),
+        val autoFilter: SheetAutoFilter? = null
     )
 
     private class XlsSheetExtra(val charts: List<BiffChartRef>, val sourceIndex: Int)
@@ -80,6 +83,7 @@ class Biff8XlsSession(
     private val grids = mutableListOf<SheetGrid>()
     private val rawNumbers = ArrayList<Map<Long, Double>>()
     private val rawTexts = ArrayList<Map<Long, String>>()
+    private var workbook1904DateSystem = false
     private var chartXti: List<IntArray> = emptyList()
     private var chartPalette: Map<Int, Int> = emptyMap()
     private var chartTheme: DmlTheme? = null
@@ -245,6 +249,20 @@ class Biff8XlsSession(
         val colCount = gr.maxCol + 1
         val widths = if (colCount > 0) FloatArray(colCount) { c -> gr.colWidthsPx?.getOrNull(c) ?: gr.defaultColWidthPx } else null
         val heights = if (rowCount > 0) FloatArray(rowCount) { r -> gr.rowHeightsPx[r] ?: gr.defaultRowHeightPx } else null
+        val unhiddenHeights = if (rowCount > 0 && gr.unhiddenRowHeightsPx.isNotEmpty()) {
+            FloatArray(rowCount) { r -> gr.unhiddenRowHeightsPx[r] ?: gr.defaultRowHeightPx }
+        } else null
+        val numsForSheet = rawNumbers.getOrNull(gr.sourceIndex).orEmpty()
+        val numericOverrides = HashMap<Long, Double>()
+        if (numsForSheet.isNotEmpty()) {
+            for ((coordKey, d) in numsForSheet) {
+                val r = (coordKey ushr 32).toInt()
+                val c = (coordKey and 0xFFFFFFFFL).toInt()
+                val disp = rowLists.getOrNull(r)?.getOrNull(c).orEmpty()
+                val isDate = ((flagRows[r]?.getOrNull(c)?.toInt() ?: 0) and SheetCellFlags.DATE) != 0
+                putSparseNumericOverride(numericOverrides, coordKey, disp, d, force = isDate)
+            }
+        }
         val model = SheetModel(
             name = gr.name,
             rows = rowLists,
@@ -253,6 +271,8 @@ class Biff8XlsSession(
             mergedRegions = gr.mergedRegions,
             chartSheet = gr.isChartSheet && gr.charts.isNotEmpty(),
             rowHeightsPx = heights,
+            unhiddenRowHeightsPx = unhiddenHeights,
+            initialHiddenRows = gr.initialHiddenRows,
             flags = flagRows,
             formatColors = gr.formatColors,
             fills = gr.fills,
@@ -263,6 +283,9 @@ class Biff8XlsSession(
             defaultFontSize = gr.defaultFontSize,
             defaultRowHeightPx = gr.defaultRowHeightPx,
             defaultColWidthPx = gr.defaultColWidthPx,
+            autoFilter = gr.autoFilter,
+            numericValues = numericOverrides,
+            use1904DateSystem = workbook1904DateSystem,
             extra = XlsSheetExtra(gr.charts, gr.sourceIndex)
         )
         if (gr.conditional.isNotEmpty()) {
@@ -278,8 +301,14 @@ class Biff8XlsSession(
                 }
             }
             try {
-                SheetConditionalFormats.apply(gr.conditional, model.rowCount, model.colCount, cells, { r, c -> model.baseStyle(r, c) }, false, model.conditional) { v, code, _, _ ->
-                    ExcelNumberFormat.formatCode(v, code).text
+                SheetConditionalFormats.apply(gr.conditional, model.rowCount, model.colCount, cells, { r, c -> model.baseStyle(r, c) }, workbook1904DateSystem, model.conditional) { v, code, r, c ->
+                    val res = ExcelNumberFormat.formatCode(v, code, workbook1904DateSystem)
+                    val key = packCoord(r, c)
+                    putSparseNumericOverride(numericOverrides, key, res.text, v, force = res.isDate)
+                    val baseFl = model.flags(r, c)
+                    val updatedFl = if (res.isDate) (baseFl or SheetCellFlags.DATE) else (baseFl and SheetCellFlags.DATE.inv())
+                    if (updatedFl != baseFl) rowFlags(flagRows, r, c, updatedFl)
+                    res.text
                 }
             } catch (_: Exception) {}
         }
@@ -405,7 +434,7 @@ class Biff8XlsSession(
                                 if (col > maxC) maxC = col
                             }
                         }
-                        0x0005, 0x0008 -> if (recLen >= 16 && curR >= 0) {
+                        0x0005, 0x0009 -> if (recLen >= 16 && curR >= 0) {
                             val col = bb.getInt(dataStart)
                             val d = bb.getDouble(dataStart + 8)
                             if (col in 0 until MAX_BIFF_COLS && d.isFinite()) {
@@ -414,7 +443,7 @@ class Biff8XlsSession(
                                 if (col > maxC) maxC = col
                             }
                         }
-                        0x0006, 0x0009 -> if (recLen >= 12 && curR >= 0) {
+                        0x0006, 0x0008 -> if (recLen >= 12 && curR >= 0) {
                             val col = bb.getInt(dataStart)
                             val cch = bb.getInt(dataStart + 8)
                             if (col in 0 until MAX_BIFF_COLS && cch in 0..32768 && dataStart + 12 + cch * 2 <= dataStart + recLen) {
@@ -634,6 +663,14 @@ class Biff8XlsSession(
         val borderColorsTB: Int = 0
     )
 
+    private data class BiffAutoFilterColSpec(
+        val relCol: Int,
+        val matchAll: Boolean,
+        val criteria: List<SheetCustomFilterCriterion>,
+        val isSingleSimpleEq: Boolean,
+        val isTopN: Boolean
+    )
+
     private fun parseBiff8Workbook(wb: ByteArray) {
         val bb = ByteBuffer.wrap(wb).order(ByteOrder.LITTLE_ENDIAN)
         val sheetNames = mutableListOf<String>()
@@ -670,6 +707,12 @@ class Biff8XlsSession(
         val sheetNumbers = mutableListOf<MutableMap<Long, Double>>()
         val sheetCharts = mutableListOf<MutableList<BiffChartRef>>()
         val sheetRowHeights = mutableListOf<MutableMap<Int, Float>>()
+        val sheetBaseRowHeights = mutableListOf<MutableMap<Int, Float>>()
+        val sheetHiddenRows = mutableListOf<MutableSet<Int>>()
+        val filterDbRanges = HashMap<Int, IntArray>() // sheetIdx -> [rwFirst, rwLast, colFirst, colLast]
+        val pendingFilterDbByIxti = ArrayList<IntArray>() // [ixti, rwFirst, rwLast, colFirst, colLast]
+        val sheetAutoFilterCount = HashMap<Int, Int>()
+        val sheetBiffAutoFilterSpecs = HashMap<Int, ArrayList<BiffAutoFilterColSpec>>()
         val sheetFlags = mutableListOf<MutableMap<Long, Int>>()
         val sheetFmtColors = mutableListOf<MutableMap<Long, Int>>()
         val sheetFills = mutableListOf<MutableMap<Long, Int>>()
@@ -701,6 +744,8 @@ class Biff8XlsSession(
                 sheetMaxCols.add(-1)
                 sheetMergedRegions.add(ArrayList())
                 sheetRowHeights.add(HashMap())
+                sheetBaseRowHeights.add(HashMap())
+                sheetHiddenRows.add(HashSet())
                 sheetFlags.add(HashMap())
                 sheetFmtColors.add(HashMap())
                 sheetFills.add(HashMap())
@@ -846,7 +891,9 @@ class Biff8XlsSession(
             putNumber(row, col, d)
             val fmtIdx = xfRecords.getOrNull(xfIdx)?.numFmtIndex ?: 0
             val res = ExcelNumberFormat.format(d, fmtIdx, formatMap[fmtIdx], use1904DateSystem)
-            val kind = SheetCellFlags.NUMBER or (if (res.general) SheetCellFlags.GENERAL else 0)
+            val kind = SheetCellFlags.NUMBER or
+                (if (res.general) SheetCellFlags.GENERAL else 0) or
+                (if (res.isDate) SheetCellFlags.DATE else 0)
             putCell(row, col, res.text, xfIdx, kind, res.color, if (res.fillAt >= 0) (res.fillAt shl 16) or res.fillChar.code else -1)
             if (res.text.isBlank()) {
                 val targetIdx = currentSheetIdx.coerceIn(0, 64)
@@ -1094,6 +1141,164 @@ class Biff8XlsSession(
                         xtiList.add(intArrayOf(bb.getShort(q).toInt() and 0xFFFF, bb.getShort(q + 2).toInt() and 0xFFFF, bb.getShort(q + 4).toInt() and 0xFFFF))
                     }
                 }
+                0x0018 -> if (bofDepth == 0 && recLen >= 16) {
+                    // Lbl / NAME record: extract built-in _FilterDatabase (0x0D) range per sheet
+                    val grbit = bb.getShort(dataStart).toInt() and 0xFFFF
+                    val isBuiltin = (grbit and 0x0020) != 0
+                    val cch = wb[dataStart + 3].toInt() and 0xFF
+                    val cce = bb.getShort(dataStart + 4).toInt() and 0xFFFF
+                    val itab = bb.getShort(dataStart + 8).toInt() and 0xFFFF
+                    val nameFlagOff = dataStart + 14
+                    if (nameFlagOff < dataStart + recLen) {
+                        val fHigh = (wb[nameFlagOff].toInt() and 0x01) != 0
+                        val nameBytesLen = if (fHigh) cch * 2 else cch
+                        val nameStart = nameFlagOff + 1
+                        val rgceStart = nameStart + nameBytesLen
+                        if (rgceStart + cce <= dataStart + recLen) {
+                            val isFilterDb = if (isBuiltin && cch == 1 && nameStart < rgceStart) {
+                                val ch = if (fHigh && nameStart + 2 <= rgceStart) bb.getShort(nameStart).toInt() and 0xFFFF else wb[nameStart].toInt() and 0xFF
+                                ch == 0x0D
+                            } else if (cch > 0) {
+                                val nm = if (fHigh) String(wb, nameStart, nameBytesLen, StandardCharsets.UTF_16LE) else String(wb, nameStart, nameBytesLen, StandardCharsets.ISO_8859_1)
+                                nm.equals("_FilterDatabase", ignoreCase = true) || nm.equals("_xlnm._FilterDatabase", ignoreCase = true)
+                            } else false
+                            if (isFilterDb && cce >= 9) {
+                                val ptg = wb[rgceStart].toInt() and 0xFF
+                                var targetSheet = if (itab > 0) itab - 1 else -1
+                                var deferredIxti = -1
+                                var rwFirst = -1
+                                var rwLast = -1
+                                var colFirst = -1
+                                var colLast = -1
+                                when (ptg) {
+                                    0x3B, 0x5B, 0x7B -> if (cce >= 11) {
+                                        // PtgArea3d: ptg(1) + ixti(2) + rwFirst(2) + rwLast(2) + colFirst(2) + colLast(2)
+                                        val ixti = bb.getShort(rgceStart + 1).toInt() and 0xFFFF
+                                        if (targetSheet < 0) deferredIxti = ixti
+                                        rwFirst = bb.getShort(rgceStart + 3).toInt() and 0xFFFF
+                                        rwLast = bb.getShort(rgceStart + 5).toInt() and 0xFFFF
+                                        colFirst = bb.getShort(rgceStart + 7).toInt() and 0x00FF
+                                        colLast = bb.getShort(rgceStart + 9).toInt() and 0x00FF
+                                    }
+                                    0x25, 0x45, 0x65 -> {
+                                        // PtgArea: ptg(1) + rwFirst(2) + rwLast(2) + colFirst(2) + colLast(2)
+                                        if (targetSheet < 0) targetSheet = 0
+                                        rwFirst = bb.getShort(rgceStart + 1).toInt() and 0xFFFF
+                                        rwLast = bb.getShort(rgceStart + 3).toInt() and 0xFFFF
+                                        colFirst = bb.getShort(rgceStart + 5).toInt() and 0x00FF
+                                        colLast = bb.getShort(rgceStart + 7).toInt() and 0x00FF
+                                    }
+                                }
+                                if (rwFirst in 0 until MAX_BIFF_ROWS && colFirst in 0 until MAX_BIFF_COLS) {
+                                    val clampedRwLast = rwLast.coerceIn(rwFirst, MAX_BIFF_ROWS - 1)
+                                    val clampedColLast = colLast.coerceIn(colFirst, MAX_BIFF_COLS - 1)
+                                    if (targetSheet in 0..64) {
+                                        filterDbRanges[targetSheet] = intArrayOf(rwFirst, clampedRwLast, colFirst, clampedColLast)
+                                    } else if (deferredIxti >= 0) {
+                                        pendingFilterDbByIxti.add(intArrayOf(deferredIxti, rwFirst, clampedRwLast, colFirst, clampedColLast))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                0x009D -> if (bofDepth == 1 && chartStart < 0 && recLen >= 2) {
+                    // AUTOFILTERINFO: cEntries (number of filter dropdown columns)
+                    val targetIdx = currentSheetIdx.coerceIn(0, 64)
+                    val cEntries = bb.getShort(dataStart).toInt() and 0xFFFF
+                    if (cEntries > 0) sheetAutoFilterCount[targetIdx] = cEntries
+                }
+                0x009E -> if (bofDepth == 1 && chartStart < 0 && recLen >= 24) {
+                    // AUTOFILTER: iEntry(2), grbit(2), doper1(10), doper2(10), optional rgch1/rgch2
+                    val targetIdx = currentSheetIdx.coerceIn(0, 64)
+                    val iEntry = bb.getShort(dataStart).toInt() and 0xFFFF
+                    val grbit = bb.getShort(dataStart + 2).toInt() and 0xFFFF
+                    val matchAll = (grbit and 0x0003) == 0
+                    val fSimple1 = (grbit and 0x0004) != 0
+                    val fSimple2 = (grbit and 0x0008) != 0
+                    val fTopN = (grbit and 0x0010) != 0
+                    val d1Off = dataStart + 4
+                    val d2Off = dataStart + 14
+                    val vt1 = wb[d1Off].toInt() and 0xFF
+                    val vt2 = wb[d2Off].toInt() and 0xFF
+                    val cch1 = if (vt1 == 0x06) wb[d1Off + 6].toInt() and 0xFF else 0
+                    val cch2 = if (vt2 == 0x06) wb[d2Off + 6].toInt() and 0xFF else 0
+                    var strPos = dataStart + 24
+                    val recEnd = dataStart + recLen
+
+                    fun readNoCch(cch: Int): String {
+                        if (cch <= 0 || strPos >= recEnd) return ""
+                        val hi = (wb[strPos].toInt() and 0x01) != 0
+                        strPos++
+                        return if (hi) {
+                            val bytesLen = minOf(cch * 2, recEnd - strPos).coerceAtLeast(0) and -2
+                            val s = String(wb, strPos, bytesLen, StandardCharsets.UTF_16LE)
+                            strPos += bytesLen
+                            s
+                        } else {
+                            val bytesLen = minOf(cch, recEnd - strPos).coerceAtLeast(0)
+                            val s = String(wb, strPos, bytesLen, StandardCharsets.ISO_8859_1)
+                            strPos += bytesLen
+                            s
+                        }
+                    }
+
+                    val str1 = if (vt1 == 0x06) readNoCch(cch1) else ""
+                    val str2 = if (vt2 == 0x06) readNoCch(cch2) else ""
+
+                    fun decodeDoper(off: Int, strVal: String): SheetCustomFilterCriterion? {
+                        val vt = wb[off].toInt() and 0xFF
+                        val sign = wb[off + 1].toInt() and 0xFF
+                        val op = when (sign) {
+                            1 -> "lessThan"
+                            2 -> "equal"
+                            3 -> "lessThanOrEqual"
+                            4 -> "greaterThan"
+                            5 -> "notEqual"
+                            6 -> "greaterThanOrEqual"
+                            else -> "equal"
+                        }
+                        return when (vt) {
+                            0x00 -> null
+                            0x02 -> {
+                                val v = decodeRkValue(bb.getInt(off + 2))
+                                if (v.isFinite()) SheetCustomFilterCriterion(op, ExcelNumberFormat.general(v)) else null
+                            }
+                            0x04 -> {
+                                val v = Double.fromBits(bb.getLong(off + 2))
+                                if (v.isFinite()) SheetCustomFilterCriterion(op, ExcelNumberFormat.general(v)) else null
+                            }
+                            0x06 -> SheetCustomFilterCriterion(op, strVal)
+                            0x08 -> {
+                                val valByte = wb[off + 2].toInt() and 0xFF
+                                val isErr = (wb[off + 3].toInt() and 0xFF) != 0
+                                val txt = if (isErr) errorText(valByte) else if (valByte != 0) "TRUE" else "FALSE"
+                                SheetCustomFilterCriterion(op, txt)
+                            }
+                            0x0C -> SheetCustomFilterCriterion("empty", "")
+                            0x0E -> SheetCustomFilterCriterion("notEmpty", "")
+                            else -> null
+                        }
+                    }
+
+                    val c1 = decodeDoper(d1Off, str1)
+                    val c2 = decodeDoper(d2Off, str2)
+                    val criteria = listOfNotNull(c1, c2)
+                    val isSingleSimpleEq = fSimple1 && !fSimple2 && !fTopN && criteria.size == 1 &&
+                        criteria[0].operator == "equal" &&
+                        !criteria[0].value.contains('*') && !criteria[0].value.contains('?') && !criteria[0].value.contains('~')
+                    if (criteria.isNotEmpty() || fTopN) {
+                        sheetBiffAutoFilterSpecs.getOrPut(targetIdx) { ArrayList() }.add(
+                            BiffAutoFilterColSpec(
+                                relCol = iEntry,
+                                matchAll = matchAll,
+                                criteria = criteria,
+                                isSingleSimpleEq = isSingleSimpleEq,
+                                isTopN = fTopN
+                            )
+                        )
+                    }
+                }
                 0x0085 -> {
                     if (recLen >= 8 && sheetNames.size < 64) {
                         val nameLen = wb[dataStart + 6].toInt() and 0xFF
@@ -1103,7 +1308,7 @@ class Biff8XlsSession(
                         val sName = if (isUtf16 && strStart + nameLen * 2 <= dataStart + recLen) {
                             String(wb, strStart, nameLen * 2, StandardCharsets.UTF_16LE)
                         } else if (!isUtf16 && strStart + nameLen <= dataStart + recLen) {
-                            String(wb, strStart, nameLen, PlainTextSession.CP1251)
+                            String(wb, strStart, nameLen, StandardCharsets.ISO_8859_1)
                         } else "Sheet${sheetNames.size + 1}"
                         sheetNames.add(sName)
                     }
@@ -1142,8 +1347,14 @@ class Biff8XlsSession(
                         val grbit = bb.getShort(dataStart + 12).toInt() and 0xFFFF
                         val ixfe = bb.getShort(dataStart + 14).toInt() and 0x0FFF
                         if (row < MAX_BIFF_ROWS) {
-                            if ((grbit and 0x20) != 0) sheetRowHeights[targetIdx][row] = 0f
-                            else if ((miyRw and 0x8000) == 0 && (miyRw and 0x7FFF) > 0) sheetRowHeights[targetIdx][row] = (miyRw and 0x7FFF) / 20f * PX_PER_PT
+                            val explicitPx = if ((miyRw and 0x8000) == 0 && (miyRw and 0x7FFF) > 0) (miyRw and 0x7FFF) / 20f * PX_PER_PT else -1f
+                            if (explicitPx > 0f) sheetBaseRowHeights[targetIdx][row] = explicitPx
+                            if ((grbit and 0x20) != 0) {
+                                sheetRowHeights[targetIdx][row] = 0f
+                                sheetHiddenRows[targetIdx].add(row)
+                            } else if (explicitPx > 0f) {
+                                sheetRowHeights[targetIdx][row] = explicitPx
+                            }
                             if ((grbit and 0x80) != 0) resolveBiffStyle(ixfe)?.let { sheetRowStyles[targetIdx][row] = it }
                         }
                     }
@@ -1409,6 +1620,18 @@ class Biff8XlsSession(
             pos = dataStart + recLen
         }
 
+        for (entry in pendingFilterDbByIxti) {
+            val xti = xtiList.getOrNull(entry[0])
+            val targetSheet = when {
+                xti != null -> xti[1]
+                xtiList.isEmpty() -> 0
+                else -> -1
+            }
+            if (targetSheet in 0..64 && targetSheet !in filterDbRanges) {
+                filterDbRanges[targetSheet] = intArrayOf(entry[1], entry[2], entry[3], entry[4])
+            }
+        }
+
         val count = maxOf(sheetNames.size, sheetMaps.size)
         for (i in 0 until count) {
             val name = sheetNames.getOrElse(i) { "Sheet${i + 1}" }
@@ -1427,6 +1650,88 @@ class Biff8XlsSession(
             } else null
             val charts = sheetCharts.getOrNull(i).orEmpty()
             val isChartSheet = i in chartSheetFlags
+            val afBounds = filterDbRanges[i] ?: sheetAutoFilterCount[i]?.let { cnt ->
+                if (mr >= 0 && mc >= 0) {
+                    val scanRows = minOf(mr, 25)
+                    var detectedHeader = -1
+                    var firstNonEmptyRow = -1
+                    for (r in 0..scanRows) {
+                        var nonBlank = 0
+                        for (c in 0..mc) {
+                            if (map[packCellCoord(r, c)]?.isNotBlank() == true) {
+                                nonBlank++
+                                if (nonBlank >= 2) break
+                            }
+                        }
+                        if (nonBlank >= 2) {
+                            detectedHeader = r
+                            break
+                        }
+                        if (nonBlank > 0 && firstNonEmptyRow < 0) firstNonEmptyRow = r
+                    }
+                    val headerRow = when {
+                        detectedHeader >= 0 -> detectedHeader
+                        firstNonEmptyRow >= 0 -> firstNonEmptyRow
+                        else -> 0
+                    }
+                    var firstCol = 0
+                    for (c in 0..mc) {
+                        if (map[packCellCoord(headerRow, c)]?.isNotBlank() == true) {
+                            firstCol = c
+                            break
+                        }
+                    }
+                    val lastCol = minOf(mc, firstCol + cnt - 1).coerceAtLeast(firstCol)
+                    intArrayOf(headerRow, mr, firstCol, lastCol)
+                } else null
+            }
+            val parsedAutoFilter = if (afBounds != null && !isChartSheet) {
+                val hRow = afBounds[0]
+                val lRow = afBounds[1]
+                val fCol = afBounds[2]
+                val lCol = afBounds[3]
+                val colVals = HashMap<Int, Set<String>>()
+                val colCustom = HashMap<Int, SheetCustomFilterRule>()
+                val extCols = HashSet<Int>()
+                val nums = sheetNumbers.getOrNull(i).orEmpty()
+                for (spec in sheetBiffAutoFilterSpecs[i].orEmpty()) {
+                    val absCol = fCol + spec.relCol
+                    if (absCol !in fCol..lCol) continue
+                    if (spec.isTopN && spec.criteria.isEmpty()) {
+                        extCols.add(absCol)
+                    } else if (spec.isSingleSimpleEq) {
+                        val rawTarget = spec.criteria[0].value
+                        val resolvedSet = LinkedHashSet<String>()
+                        resolvedSet.add(rawTarget)
+                        val targetNum = rawTarget.trim().toDoubleOrNull()
+                        val dataEnd = if (lRow > hRow) lRow else mr
+                        for (r in (hRow + 1)..dataEnd.coerceAtMost(mr)) {
+                            val key = packCellCoord(r, absCol)
+                            val disp = map[key].orEmpty()
+                            if (disp.equals(rawTarget, ignoreCase = true)) {
+                                resolvedSet.add(disp)
+                            } else if (targetNum != null) {
+                                val rn = nums[key]
+                                if (rn != null && abs(rn - targetNum) < 1e-9) {
+                                    resolvedSet.add(disp)
+                                }
+                            }
+                        }
+                        colVals[absCol] = resolvedSet
+                    } else if (spec.criteria.isNotEmpty()) {
+                        colCustom[absCol] = SheetCustomFilterRule(spec.matchAll, spec.criteria)
+                    }
+                }
+                SheetAutoFilter(
+                    headerRow = hRow,
+                    lastRow = lRow,
+                    firstCol = fCol,
+                    lastCol = lCol,
+                    initialColumnValues = colVals,
+                    initialCustomFilters = colCustom,
+                    initialActiveCols = extCols
+                )
+            } else null
             if (mr >= 0 || mc >= 0 || count == 1 || i < sheetNames.size || charts.isNotEmpty()) {
                 grids.add(
                     SheetGrid(
@@ -1442,7 +1747,10 @@ class Biff8XlsSession(
                         defaultColWidthPx = defCol,
                         defaultFontName = baseFont?.name,
                         defaultFontSize = baseSizePt,
-                        conditional = sheetCf.getOrNull(i).orEmpty().map { CfBlock(it.first, it.second) }.filter { it.rules.isNotEmpty() }
+                        conditional = sheetCf.getOrNull(i).orEmpty().map { CfBlock(it.first, it.second) }.filter { it.rules.isNotEmpty() },
+                        unhiddenRowHeightsPx = sheetBaseRowHeights.getOrNull(i).orEmpty(),
+                        initialHiddenRows = sheetHiddenRows.getOrNull(i).orEmpty(),
+                        autoFilter = parsedAutoFilter
                     )
                 )
             }
@@ -1457,6 +1765,7 @@ class Biff8XlsSession(
         chartPalette = HashMap(paletteMap)
         chartTheme = BiffChartParser.theme(themeVersion, themeBuf.toByteArray())
         chartFontSizes = fonts.map { it.heightTwips / 20f }
+        workbook1904DateSystem = use1904DateSystem
         if (grids.isEmpty()) {
             lastErrorMsg = "No data sheets found in XLS file."
         }
@@ -1526,7 +1835,7 @@ class Biff8XlsSession(
                 } else {
                     val canReadChars = minOf(charsRemaining, availBytes)
                     if (canReadChars <= 0) break
-                    sb.append(String(wb, curPos, canReadChars, PlainTextSession.CP1251))
+                    sb.append(String(wb, curPos, canReadChars, StandardCharsets.ISO_8859_1))
                     curPos += canReadChars
                     charsRemaining -= canReadChars
                 }
@@ -1553,7 +1862,7 @@ class Biff8XlsSession(
         val charCount = bb.getShort(offset).toInt() and 0xFFFF
         if (offset + 3 > limit) {
             val bytesLen = minOf(charCount, limit - (offset + 2)).coerceAtLeast(0)
-            return String(wb, offset + 2, bytesLen, PlainTextSession.CP1251)
+            return String(wb, offset + 2, bytesLen, StandardCharsets.ISO_8859_1)
         }
         val flags = wb[offset + 2].toInt() and 0xFF
         val isUtf16 = (flags and 0x01) != 0
@@ -1568,7 +1877,7 @@ class Biff8XlsSession(
             String(wb, start, bytesLen and -2, StandardCharsets.UTF_16LE)
         } else {
             val bytesLen = minOf(charCount, limit - start).coerceAtLeast(0)
-            String(wb, start, bytesLen, PlainTextSession.CP1251)
+            String(wb, start, bytesLen, StandardCharsets.ISO_8859_1)
         }
     }
 

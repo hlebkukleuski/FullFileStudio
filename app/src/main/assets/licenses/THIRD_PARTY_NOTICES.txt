@@ -25,21 +25,36 @@ LICENSING.md in the repository root.
 ========================================================================
 
 ------------------------------------------------------------------------
-1.1 PaddleOCR & PaddlePaddle Models (PP-OCRv4 / PP-OCRv5)
+1.1 PaddleOCR, PaddlePaddle & paddleocr-hebrew Models (PP-OCRv5 / PP-OCRv6)
 ------------------------------------------------------------------------
 Copyright (c) 2020-2026 PaddlePaddle Authors. All Rights Reserved.
+Copyright (c) 2026 paddleocr-hebrew contributors (Rivok Labs).
 License: Apache License, Version 2.0 (licenses/Apache-2.0.txt)
-Components: Pre-trained PP-OCRv4 (det/inference.onnx, rec/inference.onnx)
-  and PP-OCRv5 (rec/eslav_ppocrv5_rec.onnx, rec/latin_ppocrv5_rec.onnx)
-  ONNX models and dictionaries (ppocrv5_dict.txt, eslav_ppocrv5_dict.txt,
-  latin_ppocrv5_dict.txt, ppocr_keys_v1.txt, multilingual_keys.txt).
-  These unmodified pre-trained neural model weights are bundled as
-  separate Apache-2.0 data assets alongside FullFileStudio's GPL-3.0
-  application code; model conversion script: scripts/prepare_paddleocr_onnx.py.
+Components: Pre-trained PP-OCRv6 (det/ppocrv6_tiny_det.onnx,
+  rec/ppocrv6_small_rec.onnx), PP-LCNet textline orientation classifier
+  (cls/textline_ori.onnx), PP-OCRv5 multilingual recognition ONNX models
+  (rec/eslav_ppocrv5_rec.onnx, rec/latin_ppocrv5_rec.onnx,
+  rec/arabic_ppocrv5_rec.onnx, rec/korean_ppocrv5_rec.onnx,
+  rec/el_ppocrv5_rec.onnx, rec/devanagari_ppocrv5_rec.onnx,
+  rec/th_ppocrv5_rec.onnx), paddleocr-hebrew mobile CTC ONNX model
+  (rec/hebrew_ppocrv5_rec.onnx), and their corresponding character
+  dictionaries (*_dict.txt).
+  Modification Notice (Apache-2.0 §4(b)): All 11 bundled .onnx inference
+  graphs were modified in 2026 via scripts/prepare_paddleocr_onnx.py
+  (optimize_onnx_weight_fp16) from upstream Apache-2.0 exports by converting
+  eligible FP32 weight tensors to FP16 storage with injected Cast(to=FLOAT)
+  nodes, pruning dead Constant/initializer nodes, removing deprecated
+  BatchNormalization spatial attributes, and normalizing ONNX IR/opset
+  metadata for mobile ONNX Runtime; character dictionaries were extracted
+  from upstream inference.yml / charset_v2f.txt files. These neural model
+  weights and dictionaries are bundled as separate Apache-2.0 data assets
+  alongside FullFileStudio's GPL-3.0-or-later application code.
 
 NOTICE:
 This product includes software developed at PaddlePaddle
-(https://github.com/PaddlePaddle/PaddleOCR).
+(https://github.com/PaddlePaddle/PaddleOCR) and Hebrew recognition
+weights fine-tuned from PaddleOCR by paddleocr-hebrew contributors
+(https://github.com/RivoksLab/paddleocr-hebrew), both under Apache-2.0.
 
 ------------------------------------------------------------------------
 1.2 ONNX Runtime (and statically linked native dependencies)
@@ -97,7 +112,7 @@ License: BSD Zero Clause License / 0BSD (licenses/0BSD.txt)
 Component: org.tukaani:xz:1.12
 
 ------------------------------------------------------------------------
-1.5 Brotli Decoder for Java (transitive dependency of Commons Compress)
+1.5 Brotli Decoder for Java (declared directly for Commons Compress Brotli decompression)
 ------------------------------------------------------------------------
 Copyright (c) 2015 Google Inc. All rights reserved.
 License: MIT License (licenses/MIT.txt)

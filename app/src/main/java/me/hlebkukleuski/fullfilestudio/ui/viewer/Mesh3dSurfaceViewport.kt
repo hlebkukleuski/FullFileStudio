@@ -47,6 +47,10 @@ private data class Direct3dFrameParams(
     val scene: MeshScene,
     val yawDeg: Float,
     val pitchDeg: Float,
+    val panX: Float,
+    val panY: Float,
+    val isOrtho2d: Boolean,
+    val modelColorOverride: Int,
     val zoomPermille: Int,
     val isLight: Boolean,
     val width: Int,
@@ -73,15 +77,15 @@ internal fun Mesh3dSurfaceViewport(
     val orbit3d = controller.orbit3d
     val transform = controller.transform
 
-    val glExecutor = remember(scene) {
+    val glExecutor = remember {
         Executors.newSingleThreadExecutor { runnable ->
             Thread(runnable, "ffs-gles30-viewport").apply { isDaemon = true }
         }
     }
-    val overlayRenderer = remember(scene) { MeshSceneRenderer() }
-    val pendingParams = remember(scene) { AtomicReference<Direct3dFrameParams?>(null) }
+    val overlayRenderer = remember { MeshSceneRenderer() }
+    val pendingParams = remember { AtomicReference<Direct3dFrameParams?>(null) }
 
-    val glState = remember(scene) {
+    val glState = remember {
         object {
             var windowContext: Gles30WindowContext? = null
             var meshRenderer: Gles30MeshRenderer? = null
@@ -110,7 +114,7 @@ internal fun Mesh3dSurfaceViewport(
         }
     }
 
-    DisposableEffect(scene) {
+    DisposableEffect(Unit) {
         onDispose {
             pendingParams.set(null)
             try {
@@ -122,13 +126,17 @@ internal fun Mesh3dSurfaceViewport(
         }
     }
 
-    val zoomPermille = (transform.scale * 1000f).toInt().coerceIn(100, 8_000)
+    val zoomPermille = (transform.scale * 1000f).toInt().coerceIn(100, 40_000)
     val isLight = !palette.isDark
 
     LaunchedEffect(
         scene,
         orbit3d.yaw,
         orbit3d.pitch,
+        orbit3d.panX,
+        orbit3d.panY,
+        orbit3d.is2dMode,
+        orbit3d.modelColorOverride,
         zoomPermille,
         isLight,
         orbit3d.animTime,
@@ -142,6 +150,10 @@ internal fun Mesh3dSurfaceViewport(
             scene = scene,
             yawDeg = orbit3d.yaw,
             pitchDeg = orbit3d.pitch,
+            panX = orbit3d.panX,
+            panY = orbit3d.panY,
+            isOrtho2d = orbit3d.is2dMode,
+            modelColorOverride = orbit3d.modelColorOverride,
             zoomPermille = zoomPermille,
             isLight = isLight,
             width = surfaceWidth,
@@ -171,7 +183,11 @@ internal fun Mesh3dSurfaceViewport(
                         zoomPermille = req.zoomPermille,
                         isLight = req.isLight,
                         width = req.width,
-                        height = req.height
+                        height = req.height,
+                        panX = req.panX,
+                        panY = req.panY,
+                        ortho = req.isOrtho2d,
+                        modelColorOverride = req.modelColorOverride
                     )
                 }
             }
@@ -254,7 +270,10 @@ internal fun Mesh3dSurfaceViewport(
                 pitchDeg = orbit3d.pitch,
                 zoomPermille = zoomPermille,
                 isLight = isLight,
-                langOrdinal = activeLang.ordinal
+                langOrdinal = activeLang.ordinal,
+                panX = orbit3d.panX,
+                panY = orbit3d.panY,
+                ortho = orbit3d.is2dMode
             )
         }
     }
